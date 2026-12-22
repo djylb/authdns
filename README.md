@@ -1,0 +1,246 @@
+# authdns
+
+Embed an authoritative DNS server in Go or run a persistent zone with the
+standalone `authdnsd` command.
+
+Publish a whole zone in one operation while queries keep using the previous
+snapshot. Serve the same records everywhere, or choose answers from local
+health, location and latency data. Sign answers at the edge or distribute
+a signed zone to read replicas.
+
+Requires Go 1.27 or later.
+
+## Run a zone
+
+From a fresh checkout, use a POSIX shell with Go and OpenSSL on your path.
+Create the command workspace once, then start the server.
+The sample configuration uses loopback ports 1053 for DNS and 8053 for
+management. The command generates a fresh management credential for this run.
+
+```sh
+cd cmd/authdnsd
+export GOWORK="$PWD/go.work" GOFLAGS=
+go work init .
+base=github.com/djylb/authdns
+go work edit -replace="$base=../.." -replace="$base/management=../../management" -replace="$base/sqlite=../../sqlite"
+export AUTHDNS_ADMIN_TOKEN="$(openssl rand -hex 32)"
+go run . -config authdns.json
+```
+
+For subsequent starts in the same shell, repeat only the last two commands.
+In a second terminal, run this from the repository root with `dig` and `jq`.
+Look for the `aa` flag and the SOA record in the answer.
+
+```sh
+config=cmd/authdnsd/authdns.json
+dig @"$(jq -r '.dns | split(":")[0]' "$config")" -p 1053 "$(jq -r .origin "$config")" SOA +norecurse
+```
+
+The first start imports [the sample zone](cmd/authdnsd/example.zone).
+Subsequent starts read the committed SQLite state. To edit a live zone,
+authenticate with the generated bearer credential, read the zone at
+`/v1/zones/{origin}` and send its quoted ETag in `If-Match` with your PUT.
+Advance the SOA serial when replacing the zone. A 412 response means you
+should read the latest version and review the edit again. Preserve
+`maxAliasHops` and `validUntil` if you want to keep the existing policy.
+
+For `/v1/catalogs/{origin}`, PUT the full records returned by GET or supply
+authority records and a `members` array. Each member's `Groups` field has one
+array per TXT record. For example, `[["blue"], ["west", "edge"]]` encodes
+two groups. The second group contains two character strings.
+
+For encrypted listeners, set `certificate` and `privateKeyFile` in
+[the configuration](cmd/authdnsd/authdns.json), then choose one or more of
+`dot`, `doh` and `doq`. Relative paths start at the working directory.
+
+Use authenticated `GET /v1/status` to compare `revision` and
+`algorithmVersion` across nodes. Include `algorithmVersion` in health reports.
+An explicit mismatch returns HTTP 409 with both versions. Readers of shared
+health images can match `smart.ErrAlgorithmVersion` with `errors.Is`.
+Coordinate upgrades before enabling shared routing decisions.
+
+## Embed in Go
+
+In your application module, run `go get github.com/djylb/authdns`.
+This program reads a zone from standard input and answers an SOA query
+in memory. Pass the zone origin as its only argument.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/djylb/authdns"
+	"github.com/miekg/dns"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("expected a zone origin")
+	}
+	origin := dns.Fqdn(os.Args[1])
+	records, err := authdns.ParseZone(os.Stdin, origin, authdns.ImportLimits{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	zone, err := authdns.Compile(authdns.ZoneConfig{Origin: origin, Records: records})
+	if err != nil {
+		log.Fatal(err)
+	}
+	server := authdns.New(authdns.Config{})
+	if err := server.Publish(zone); err != nil {
+		log.Fatal(err)
+	}
+	query := new(dns.Msg).SetQuestion(origin, dns.TypeSOA)
+	fmt.Println(server.Answer(context.Background(), query, authdns.Client{}))
+}
+```
+
+Use `Answer` for trusted in-process queries. For network traffic,
+`ListenAndServe` starts UDP and TCP together. Use `Serve` for sockets you
+already opened or `AppendReply` for a packet loop that supplies the peer address.
+
+Set `Client.Transport` to `UDP` (the zero value), `TCP`, `DoT`, `DoH` or
+`DoQ`. `IsStream` selects the message budget. `IsEncrypted` controls padding.
+`AppendReply` accepts overlapping slices, including `packet[:0]` as the
+destination. Use a dedicated address for injected packet sockets. A wildcard
+UDP listener needs a native UDP socket with destination and interface control
+messages so that replies leave from the address queried.
+
+Reserve port 853 for encrypted DNS and port 53 for plaintext DNS. Use
+`ServeTLS` for DoT. Peers may agree on alternative ports. With a custom
+listener whose address hides the port, enforce the port rules at bind time.
+Use `errors.Is(err, authdns.ErrConfig)` to diagnose configuration errors.
+
+## Capabilities
+
+| Area | Library features |
+| --- | --- |
+| Zones | Master files, wildcards, delegations, CNAME and DNAME, apex flattening, ZONEMD |
+| Transports | UDP, TCP, DNS over TLS, HTTPS and QUIC |
+| Traffic policy | EDNS Client Subnet, DNS Cookies, per-prefix budgets and response rate limiting |
+| Routing | Weighted answers, geographic rules, latency, health checks supplied by the application and failover |
+| DNSSEC | Online signing, verified signed imports, key rollover, CDS and CDNSKEY, NSEC and NSEC3 with opt-out |
+| Replication | TSIG-authenticated AXFR, IXFR and NOTIFY, catalog zones and revisioned snapshots |
+| Updates | RFC 2136 with TSIG or SIG(0), HTTP dynamic updates and transactional commits |
+| Operations | Independent views, readiness checks, counters, metrics and bounded query logging |
+
+### Publish across nodes
+
+For a shared store, open one writer and read replicas with `authdns.Open`.
+Commit against the revision you read. On `ErrRevision`, sync and reconsider
+the edit. Call `Sync` on replicas after each change notification.
+[The transactional example](transactional_example_test.go) shows a writer
+and a replica that verifies the signed image using a public trust anchor.
+
+For DNS secondaries, serve `TransferView` through `transfer.Config.Current`
+and send NOTIFY after a commit. A dynamic RRset needs a static default of
+the same name and type. Secondaries receive that default. Capture a single
+immutable view with `Config.Capture` to keep dynamic answers consistent
+through a CNAME chain.
+
+SQLite and bbolt update the live checkpoint and journal in one transaction.
+Set `Store.Retention` before serving to choose the number of recent revisions
+to keep (default 64). Cold starts and readers behind the retained window use
+the checkpoint. After a checkpoint load, a missing IXFR base triggers AXFR.
+Keep an independent audit archive if you need a permanent history.
+
+Bind `Secondary.Notify` to `transfer.Config.OnNotify` to acknowledge promptly
+and share one refresh per zone with `Secondary.Run`. An expired lease stops
+answers. An unchanged IXFR response can renew the lease while the signatures
+remain valid. Changed signatures require a new serial. Cancel the service
+context and use `WaitRefresh` before closing the store. Set `transfer.Limits`
+on both the handler and the fetcher for concurrent operations, message and
+transfer sizes, record count and duration. For catalog consumers, persist
+`Consumer.Checkpoint()` with the corresponding catalog snapshots. Use
+`catalogzone.Restore` to resume pending ownership changes.
+
+### Authenticate updates
+
+Call `server.NewUpdateHandler` with an `UpdateOptions` value and install the
+result in `NetworkOptions.Updates`. Bind each rule to a key, source prefix
+and zone. Use `Secrets` for TSIG or `PublicKeys` for SIG(0). Choose disjoint
+key names when using both. Set `ResponseKey` to a server KEY and signing
+handle for signed SIG(0) responses. Verify the transaction using the exact
+request bytes. Assemble any EDNS options before signing a request.
+The last accepted addition sets the TTL for its entire RRset. Automatic SOA
+increments skip zero on wraparound.
+
+### Keep signatures fresh
+
+Publish the DS records returned by `Signer.DS` at the parent. Keep private
+signing handles outside the zone. On a transactional writer, use `RunSigner`
+to refresh signatures and advance the serial. For manual publication,
+distribute the complete `ExportSnapshot` image before `RefreshAt`, allowing
+time for retries. Renewing a signature on a query only updates the local cache.
+
+Use `dnssec.ZoneSigner` for online answers and `dnssec.Publisher` for
+scheduled exports. `dnssec.RRSigner` is the signing operation alone.
+`CompileSigned` infers the denial mode and verifies the supplied NSEC or
+NSEC3 chain, including the external salt, iterations and opt-out intervals.
+For direct chain construction, call `dnssec.Prepare(origin, records, mode)`
+and read `DenialRecords()`. Local NSEC3 generation uses zero extra iterations
+and an empty salt. Use opt-out only when omitting insecure delegations is
+appropriate. The denial TTL is the smaller of the SOA TTL and MINIMUM.
+
+Transactional writers retain editable inputs separately from signed images.
+An expired zone stops answering and transferring while other zones remain
+available. Start `RunSigner` or call `Resign` on the writer, then `Sync` on
+replicas. Keep the trust anchors needed to verify stored publications.
+
+Choose one owner for apex ZONEMD. Set `SigningPolicy.ZoneMD` for automatic
+digests and omit ZONEMD from the input. This also covers re-signing and
+dynamic updates. For unsigned zones or complete pre-signed imports, you can
+supply matching digests manually on every publication, including serial
+changes. Publication checks all supported digests. The standalone
+`VerifyZoneDigest` check succeeds if any supported, unique digest matches.
+
+### Size a routing policy
+
+Set `smart.Config.Limits` to override the defaults of 4,096 candidates,
+4,096 rules, 256 addresses per endpoint, 4,096 answers and a maximum
+weight of 1,000,000. Small selections reuse inline storage. Larger plans
+use slices. Read results with `Answer.Choices()` and diagnostics with
+`Mask.Contains`. `Query.RuleWords` extends `MatchedRules` from rule 64.
+
+Set `ZoneConfig.MaxAliasHops` to change the default of 16 and
+`Config.MaxDynamicRecords` to bound a resolver result. A response must fit
+the DNS message size after signatures. Oversized required data produces
+SERVFAIL. The first dynamic lookup calls `Capture` once for the query.
+Static queries skip it.
+
+## Modules
+
+| Module | Use |
+| --- | --- |
+| [authdns](https://pkg.go.dev/github.com/djylb/authdns) | Server, DNSSEC, routing, transfers and transactional storage |
+| [cmd/authdnsd](cmd/authdnsd) | Standalone server with a persistent zone store |
+| [management](management) | HTTP API for zones, RRsets, catalogs, key references and health |
+| [sqlite](sqlite) | SQLite storage for zones, registry entries and health |
+| [pkcs11](pkcs11) | External signing keys through PKCS#11 |
+| [prometheus](prometheus) | Metrics collector |
+| [dnstap](dnstap) | Authoritative response events over Frame Streams |
+| [benchcmp](benchcmp) | DNS message codec benchmarks and wire equivalence tests |
+
+## Performance
+
+Static A and AAAA hits take **0 heap allocations per query** in the
+in-memory `AppendReply` test with a reused output buffer. The test checks
+18- and 255-octet wire names, including mixed case, over 1,000 calls per
+case. It compares the reply bytes with the general path.
+
+Run the allocation check and compare execution times from the repository
+root in module mode. These measurements exclude zone compilation and network I/O.
+
+```sh
+GOWORK=off go test -v -run '^TestFastMaximumNameNoAllocation$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkQuery/(StaticFast|StaticFastAAAA|StaticGeneral)$' -benchmem -benchtime=20000x -count=3 .
+```
+
+## License
+
+[Apache License 2.0](LICENSE) · [Notice](NOTICE)

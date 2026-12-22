@@ -1,0 +1,479 @@
+package flatten
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/djylb/authdns"
+	"github.com/djylb/timeshim"
+	"github.com/miekg/dns"
+)
+
+func response(tb testing.TB, name string, qtype uint16, records ...string) *dns.Msg {
+	tb.Helper()
+	request := new(dns.Msg)
+	request.SetQuestion(name, qtype)
+	message := new(dns.Msg)
+	message.SetReply(request)
+	for _, text := range records {
+		record, err := dns.NewRR(text)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		message.Answer = append(message.Answer, record)
+	}
+	return message
+}
+
+func positive(name string, qtype uint16, ttl uint32, suffix byte) *dns.Msg {
+	request := new(dns.Msg)
+	request.SetQuestion(name, qtype)
+	message := new(dns.Msg)
+	message.SetReply(request)
+	header := dns.RR_Header{Name: name, Rrtype: qtype, Class: dns.ClassINET, Ttl: ttl}
+	if qtype == dns.TypeA {
+		message.Answer = []dns.RR{&dns.A{Hdr: header, A: net.IP{192, 0, 2, suffix}}}
+	} else {
+		address := net.ParseIP("2001:db8::")
+		address[15] = suffix
+		message.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: address}}
+	}
+	return message
+}
+
+func newCache(tb testing.TB, clock *timeshim.Fake, resolver TargetResolver) *Cache {
+	tb.Helper()
+	cache, err := New(Config{Origin: "example.", Target: "target.example.net.", Clock: clock, Resolver: resolver})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return cache
+}
+
+func query(now time.Time, qtype uint16) authdns.Query {
+	return authdns.Query{Name: "example.", Owner: "example.", Origin: "example.", Now: now, Type: qtype}
+}
+
+func TestConfig(t *testing.T) {
+	resolver := LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		return positive(name, qtype, 60, 1), nil
+	})
+	base := Config{Origin: "EXAMPLE", Target: "target.EXAMPLE.net", Resolver: resolver, PolicyEpoch: 42}
+	cache, err := New(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache.Key() != (Key{Origin: "example.", Target: "target.example.net.", PolicyEpoch: 42}) {
+		t.Fatal(cache.Key())
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   error
+	}{
+		{name: "missing origin", mutate: func(c *Config) { c.Origin = "" }, want: ErrConfig},
+		{name: "missing target", mutate: func(c *Config) { c.Target = "" }, want: ErrConfig},
+		{name: "missing resolver", mutate: func(c *Config) { c.Resolver = nil }, want: ErrConfig},
+		{name: "root origin", mutate: func(c *Config) { c.Origin = "." }, want: ErrConfig},
+		{name: "root target", mutate: func(c *Config) { c.Target = "." }, want: ErrConfig},
+		{name: "wildcard", mutate: func(c *Config) { c.Target = "*.example.net." }, want: ErrConfig},
+		{name: "self escaped", mutate: func(c *Config) { c.Target = `\101XAMPLE.` }, want: ErrLoop},
+		{name: "depth below bound", mutate: func(c *Config) { c.MaxDepth = -1 }, want: ErrConfig},
+		{name: "depth above bound", mutate: func(c *Config) { c.MaxDepth = 33 }, want: nil},
+		{name: "records below bound", mutate: func(c *Config) { c.MaxRecords = -1 }, want: ErrConfig},
+		{name: "records above bound", mutate: func(c *Config) { c.MaxRecords = 4097 }, want: nil},
+		{name: "negative timeout", mutate: func(c *Config) { c.Timeout = -time.Second }, want: ErrConfig},
+		{name: "invalid max TTL", mutate: func(c *Config) { c.MaxTTL = 1 << 31 }, want: ErrConfig},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			config := base
+			test.mutate(&config)
+			if _, newErr := New(config); !errors.Is(newErr, test.want) {
+				t.Fatalf("New error %v, want %v", newErr, test.want)
+			}
+		})
+	}
+}
+
+func TestChainTTLAndCopiedExports(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	clock := timeshim.NewFake(start)
+	var calls int
+	resolver := LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		calls++
+		if calls == 1 {
+			clock.Advance(2 * time.Second)
+		}
+		if name == "target.example.net." {
+			return response(t, name, qtype, "target.example.net. 90 IN CNAME middle.example.net."), nil
+		}
+		if qtype == dns.TypeA {
+			return response(t, name, qtype,
+				"middle.example.net. 30 IN CNAME end.example.net.",
+				"end.example.net. 60 IN A 192.0.2.2",
+				"end.example.net. 80 IN A 192.0.2.1",
+				"end.example.net. 60 IN A 192.0.2.2"), nil
+		}
+		return response(t, name, qtype,
+			"middle.example.net. 30 IN CNAME end.example.net.",
+			"end.example.net. 20 IN AAAA 2001:db8::1"), nil
+	})
+	cache := newCache(t, clock, resolver)
+	update, err := cache.Refresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := update.Snapshot
+	if !update.Changed || view.Generation != 1 || calls != 4 ||
+		!view.NextRefresh.Equal(start.Add(20*time.Second)) ||
+		!view.A.ValidUntil.Equal(start.Add(30*time.Second)) ||
+		len(view.A.Records) != 2 || view.A.Records[0].Header().Ttl != 28 ||
+		view.AAAA.Records[0].Header().Ttl != 18 {
+		t.Fatalf("incorrect chain publication: %+v calls=%d", update, calls)
+	}
+	if view.A.Records[0].(*dns.A).A.String() != "192.0.2.1" || view.A.Records[0].Header().Name != "example." {
+		t.Fatal("flattening did not normalize owner and address order")
+	}
+	view.A.Records[0].(*dns.A).A[3] = 99
+	view.A.Records[0].Header().Ttl = 999
+	defaults, err := cache.DefaultRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults[0].(*dns.A).A[3] = 88
+	answer, err := cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA))
+	if err != nil || answer.Records[0].(*dns.A).A.String() != "192.0.2.1" ||
+		!answer.ValidUntil.Equal(start.Add(30*time.Second)) || answer.Scope != 0 {
+		t.Fatalf("export mutated cache: %+v %v", answer, err)
+	}
+	second, err := cache.Refresh(t.Context())
+	if err != nil || second.Changed || second.Snapshot.Generation != 2 {
+		t.Fatalf("same data must renew without content change: %+v %v", second, err)
+	}
+	if clock.Pending() != 0 {
+		t.Fatal("completed refresh leaked timer")
+	}
+}
+
+func TestFailureNeverExtendsPreviousGeneration(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	failAAAA := false
+	address := byte(1)
+	resolver := LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		if failAAAA && qtype == dns.TypeAAAA {
+			return nil, errors.New("upstream unavailable")
+		}
+		return positive(name, qtype, 10, address), nil
+	})
+	cache := newCache(t, clock, resolver)
+	first, err := cache.Refresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(5 * time.Second)
+	failAAAA, address = true, 2
+	if _, refreshErr := cache.Refresh(t.Context()); refreshErr == nil {
+		t.Fatal("expected AAAA refresh to fail")
+	}
+	failed := cache.Snapshot()
+	if failed.Generation != first.Snapshot.Generation ||
+		!failed.A.ValidUntil.Equal(first.Snapshot.A.ValidUntil) {
+		t.Fatalf("failed refresh changed generation or expiry: %+v", failed)
+	}
+	answer, err := cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA))
+	if err != nil || answer.Records[0].(*dns.A).A.String() != "192.0.2.1" {
+		t.Fatal("partial A update escaped", answer, err)
+	}
+	clock.Advance(5 * time.Second)
+	if _, err = cache.Refresh(t.Context()); err == nil {
+		t.Fatal("refresh unexpectedly succeeded")
+	}
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA)); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("expired prior success resurrected", err)
+	}
+	if _, err = cache.DefaultRecords(); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("expired data exported", err)
+	}
+	failAAAA = false
+	recovered, err := cache.Refresh(t.Context())
+	if err != nil || !recovered.Changed || recovered.Snapshot.Generation != 2 {
+		t.Fatal("complete refresh did not recover", recovered, err)
+	}
+}
+
+func TestAtomicPublicationAndOverlap(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	var second atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	resolver := LookupFunc(func(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		address := byte(1)
+		if second.Load() {
+			address = 2
+			if qtype == dns.TypeAAAA {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
+		return positive(name, qtype, 60, address), nil
+	})
+	cache := newCache(t, clock, resolver)
+	if _, err := cache.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	second.Store(true)
+	type result struct {
+		update Update
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		update, err := cache.Refresh(t.Context())
+		done <- result{update: update, err: err}
+	}()
+	<-entered
+	if _, err := cache.Refresh(t.Context()); !errors.Is(err, ErrBusy) {
+		t.Fatal("overlapping refresh accepted", err)
+	}
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for range 50 {
+				view := cache.Snapshot()
+				if view.Generation != 1 || view.A.Records[0].(*dns.A).A[3] != 1 ||
+					view.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 1 {
+					t.Error("partial generation became visible")
+				}
+			}
+		})
+	}
+	readers.Wait()
+	close(release)
+	completed := <-done
+	if completed.err != nil || completed.update.Snapshot.Generation != 2 ||
+		completed.update.Snapshot.A.Records[0].(*dns.A).A[3] != 2 ||
+		completed.update.Snapshot.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 2 {
+		t.Fatal("publication did not replace both families", completed)
+	}
+}
+
+func TestInjectedTimeout(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	entered := make(chan struct{})
+	cache := newCache(t, clock, LookupFunc(func(ctx context.Context, _ string, _ uint16) (*dns.Msg, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}))
+	done := make(chan error, 1)
+	go func() {
+		_, err := cache.Refresh(t.Context())
+		done <- err
+	}()
+	<-entered
+	clock.Advance(5 * time.Second)
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("injected timeout not enforced", err)
+	}
+	if cache.Snapshot().Generation != 0 || clock.Pending() != 0 {
+		t.Fatal("timeout published data or leaked timer")
+	}
+}
+
+func TestExpiryRecoveryAndSubsecondTTL(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		return positive(name, qtype, 1, 1), nil
+	}))
+	if _, err := cache.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(500 * time.Millisecond)
+	view := cache.Snapshot()
+	if len(view.A.Records) != 1 || view.A.Records[0].Header().Ttl != 0 {
+		t.Fatal("subsecond remaining TTL must floor to zero", view)
+	}
+	clock.Advance(500 * time.Millisecond)
+	if _, err := cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA)); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("expiry boundary is inclusive", err)
+	}
+	update, err := cache.Refresh(t.Context())
+	if err != nil || !update.Changed || len(update.Snapshot.A.Records) != 1 {
+		t.Fatal("same-data recovery must signal publication", update, err)
+	}
+}
+
+func TestLateResolverCannotPublishAfterDeadline(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		clock.Advance(6 * time.Second)
+		return positive(name, qtype, 60, 1), nil
+	}))
+	if _, err := cache.Refresh(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("late successful response bypassed timeout", err)
+	}
+	if cache.Snapshot().Generation != 0 {
+		t.Fatal("late response published a generation")
+	}
+}
+
+func negative(tb testing.TB, name string, qtype uint16, rcode int) *dns.Msg {
+	tb.Helper()
+	message := response(tb, name, qtype)
+	message.Rcode = rcode
+	soa, err := dns.NewRR("example.net. 60 IN SOA ns.example.net. hostmaster.example.net. 1 60 60 600 15")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	message.Ns = []dns.RR{soa}
+	return message
+}
+
+func TestNegativeIsUnavailableAndHasBoundedDeadline(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	allNegative := false
+	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		if allNegative || qtype == dns.TypeAAAA {
+			return negative(t, name, qtype, dns.RcodeSuccess), nil
+		}
+		return positive(name, qtype, 60, 1), nil
+	}))
+	update, err := cache.Refresh(t.Context())
+	if err != nil || !update.Snapshot.AAAA.Negative ||
+		!update.Snapshot.NextRefresh.Equal(clock.Now().Add(15*time.Second)) {
+		t.Fatal("negative TTL not bounded by SOA", update, err)
+	}
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("negative response became local NODATA", err)
+	}
+	defaults, err := update.Snapshot.DefaultRecords()
+	if err != nil || len(defaults) != 1 || defaults[0].Header().Rrtype != dns.TypeA {
+		t.Fatal("wrong positive defaults", defaults, err)
+	}
+	allNegative = true
+	update, err = cache.Refresh(t.Context())
+	if err != nil || !update.Changed || !update.Snapshot.A.Negative {
+		t.Fatal("negative did not replace old addresses", update, err)
+	}
+	if _, err = cache.DefaultRecords(); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("all-negative cache exported addresses", err)
+	}
+}
+
+func TestResolveNeverLooksUpClientNames(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	calls := 0
+	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		calls++
+		return positive(name, qtype, 60, 1), nil
+	}))
+	if _, err := cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA)); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("uninitialized resolver returned data")
+	}
+	if calls != 0 {
+		t.Fatal("Resolve invoked upstream")
+	}
+	if _, err := cache.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*authdns.Query){
+		func(q *authdns.Query) { q.Name = "arbitrary.invalid." },
+		func(q *authdns.Query) { q.Owner = "*.example." },
+		func(q *authdns.Query) { q.Origin = "another.example." },
+		func(q *authdns.Query) { q.Type = dns.TypeTXT },
+		func(q *authdns.Query) { q.Now = q.Now.Add(-time.Second) },
+	} {
+		request := query(clock.Now(), dns.TypeA)
+		mutate(&request)
+		if _, err := cache.Resolve(t.Context(), request); !errors.Is(err, authdns.ErrUnavailable) {
+			t.Fatal("mismatched query accepted", request, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatal("query path performed additional lookups", calls)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := cache.Resolve(ctx, query(clock.Now(), dns.TypeA)); !errors.Is(err, context.Canceled) {
+		t.Fatal("canceled query accepted", err)
+	}
+}
+
+func BenchmarkResolve(b *testing.B) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	cache := newCache(b, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		return positive(name, qtype, 60, 1), nil
+	}))
+	if _, err := cache.Refresh(b.Context()); err != nil {
+		b.Fatal(err)
+	}
+	request := query(clock.Now(), dns.TypeA)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := cache.Resolve(b.Context(), request); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestMaterializeApex(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1700000000, 0))
+	cache, err := New(Config{Origin: "example.", Target: "target.test.", Clock: clock, Resolver: LookupFunc(func(ctx context.Context, name string, kind uint16) (*dns.Msg, error) {
+		return positive(name, kind, 60, 4), nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = cache.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	alias, err := dns.NewRR("example. 20 IN CNAME target.test.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := authdns.ZoneConfig{Origin: "example.", Records: []dns.RR{alias}}
+	output, err := cache.Materialize(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(output.Records) != 2 || output.Records[0].Header().Ttl != 20 || output.Records[1].Header().Ttl != 20 || !output.ValidUntil.Equal(clock.Now().Add(time.Minute)) {
+		t.Fatal(output)
+	}
+	input.Records = nil
+	output, err = cache.Materialize(input)
+	if err != nil || output.Records[0].Header().Ttl != 60 {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Minute)
+	if _, err = cache.Materialize(input); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+func TestRefreshWorker(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1700000000, 0))
+	c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+		return positive(name, kind, 30, 12), nil
+	}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	called := false
+	err := c.Run(ctx, time.Second, func(_ context.Context, update Update) error {
+		called = update.Changed && update.Snapshot.Generation == 1
+		cancel()
+		return nil
+	}, nil)
+	if !called || !errors.Is(err, context.Canceled) {
+		t.Fatal(called, err)
+	}
+}

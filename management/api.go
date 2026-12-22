@@ -1,0 +1,364 @@
+// Package management provides an authenticated, versioned JSON control plane
+// for a single transactional authdns view. Mount one handler per tenant.
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/djylb/authdns"
+	"github.com/djylb/authdns/catalogzone"
+	"github.com/djylb/authdns/dnssec"
+	"github.com/djylb/authdns/smart"
+	"github.com/djylb/authdns/transfer"
+	"github.com/miekg/dns"
+)
+
+// Registry stores opaque key references with CAS. Missing keys start at zero.
+// Save must increment the revision even when writing a nil tombstone.
+type Registry interface {
+	Load(ctx context.Context, key string) ([]byte, uint64, error)
+	Save(ctx context.Context, key string, expected uint64, body []byte) error
+}
+
+// Options requires authorization on every request, including reads.
+// Authorize returns an audit identity, or an empty string to deny access.
+type Options struct {
+	Health    *HealthOptions
+	Server    *authdns.Server
+	Registry  Registry
+	Authorize func(*http.Request) string
+	MaxBytes  int64
+}
+
+// Zone carries master-file lines and optional publication settings. For a
+// catalog PUT, supply either a full catalog as returned by GET or authority
+// records and an explicit Members array (empty for an empty catalog).
+type Zone struct {
+	MaxAliasHops int                  `json:"maxAliasHops,omitempty"`
+	Records      []string             `json:"records"`
+	Members      []catalogzone.Member `json:"members,omitzero"`
+	ValidUntil   time.Time            `json:"validUntil,omitzero"`
+}
+
+// Reference names an external credential. Private keys and shared secrets
+// belong to the configured secret provider. Rotation requires policy activation.
+type Reference struct {
+	Ref       string `json:"ref"`
+	Algorithm string `json:"algorithm"`
+}
+
+type api struct{ Options }
+
+const (
+	zones    = "zones"
+	catalogs = "catalogs"
+	records  = "records"
+	tsig     = "tsig"
+	keys     = "keys"
+)
+
+// New returns a handler rooted at /v1. Mutations require a strong If-Match
+// containing the exact ETag obtained by reading the resource (including 404).
+func New(o Options) (http.Handler, error) {
+	if o.Authorize == nil || o.Server == nil || o.Registry == nil || o.MaxBytes < 0 {
+		return nil, authdns.ErrConfig
+	}
+	if o.Health != nil && o.Health.Store == nil {
+		return nil, authdns.ErrConfig
+	}
+	if o.MaxBytes == 0 {
+		o.MaxBytes = 32 << 20
+	}
+	return &api{o}, nil
+}
+
+func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	actor := a.Authorize(r)
+	if actor == "" {
+		failure(w, http.StatusForbidden)
+		return
+	}
+	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
+		respond(w, struct {
+			Revision         uint64 `json:"revision"`
+			AlgorithmVersion int    `json:"algorithmVersion"`
+		}{a.Server.Revision(), smart.AlgorithmVersion})
+		return
+	}
+	if r.URL.Path == "/v1/zones" && r.Method == http.MethodGet {
+		names, rev := a.Server.Origins()
+		tag(w, rev)
+		respond(w, names)
+		return
+	}
+	if a.Health != nil && r.URL.Path == "/v1/health" {
+		a.health(w, r, actor)
+		return
+	}
+	parts := strings.Split(r.URL.Path, "/")
+	if len(parts) != 4 || parts[0] != "" || parts[1] != "v1" || parts[3] == "" {
+		failure(w, http.StatusNotFound)
+		return
+	}
+	name, err := authdns.Name(parts[3])
+	if err != nil {
+		failure(w, http.StatusBadRequest)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodPut, http.MethodDelete:
+	default:
+		w.Header().Set("Allow", "GET, PUT, DELETE")
+		failure(w, http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, a.MaxBytes)
+	switch parts[2] {
+	case keys, tsig:
+		a.reference(w, r, parts[2], name)
+	case zones, catalogs, records:
+		a.zone(w, r, parts[2], name, actor)
+	default:
+		failure(w, http.StatusNotFound)
+	}
+}
+
+func tag(w http.ResponseWriter, v uint64) string {
+	value := `"` + strconv.FormatUint(v, 10) + `"`
+	w.Header().Set("ETag", value)
+	return value
+}
+
+func check(w http.ResponseWriter, r *http.Request, v uint64) bool {
+	current := tag(w, v)
+	if r.Method == http.MethodGet {
+		return true
+	}
+	if r.Header.Get("If-Match") == "" {
+		failure(w, http.StatusPreconditionRequired)
+		return false
+	}
+	if len(r.Header.Values("If-Match")) != 1 || r.Header.Get("If-Match") != current {
+		failure(w, http.StatusPreconditionFailed)
+		return false
+	}
+	return true
+}
+
+func failure(w http.ResponseWriter, status int) {
+	w.WriteHeader(status)
+	respond(w, map[string]string{"error": http.StatusText(status)})
+}
+func respond(w http.ResponseWriter, v any) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func finish(w http.ResponseWriter, v uint64, err error) {
+	switch {
+	case err == nil:
+		tag(w, v+1)
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, authdns.ErrRevision):
+		w.Header().Del("ETag")
+		failure(w, http.StatusPreconditionFailed)
+	case errors.Is(err, transfer.ErrSerial):
+		failure(w, http.StatusConflict)
+	case errors.Is(err, authdns.ErrZone), errors.Is(err, authdns.ErrName), errors.Is(err, transfer.ErrSnapshot), errors.Is(err, catalogzone.ErrCatalog):
+		failure(w, http.StatusBadRequest)
+	default:
+		failure(w, http.StatusInternalServerError)
+	}
+}
+
+func decode(r *http.Request, target any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if d.Decode(target) != nil || d.Decode(new(any)) != io.EOF {
+		return authdns.ErrZone
+	}
+	return nil
+}
+
+func (a *api) zone(w http.ResponseWriter, r *http.Request, kind, name, actor string) {
+	z, v, found := a.Server.ZoneInput(name)
+	if !check(w, r, v) {
+		return
+	}
+	if !found && (r.Method != http.MethodPut || kind == records) {
+		failure(w, http.StatusNotFound)
+		return
+	}
+	if kind == catalogs && found {
+		snap, err := transfer.NewSnapshot(name, z.Records)
+		if err != nil {
+			failure(w, http.StatusConflict)
+			return
+		}
+		if _, err = catalogzone.Parse(snap); err != nil {
+			failure(w, http.StatusConflict)
+			return
+		}
+	}
+	if kind == records {
+		a.rrset(w, r, z, actor, v)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		respond(w, document(z))
+	case http.MethodDelete:
+		finish(w, v, a.Server.Delete(r.Context(), v, actor, name))
+	case http.MethodPut:
+		var input Zone
+		if decode(r, &input) != nil || kind != catalogs && input.Members != nil {
+			failure(w, http.StatusBadRequest)
+			return
+		}
+		data, err := parse(input.Records, name)
+		if err == nil && kind == catalogs {
+			var snap *transfer.Snapshot
+			if input.Members == nil {
+				snap, err = transfer.NewSnapshot(name, data)
+				if err == nil {
+					_, err = catalogzone.Parse(snap)
+				}
+			} else {
+				snap, err = catalogzone.Build(name, data, input.Members)
+				if err == nil {
+					data = snap.Records()
+				}
+			}
+		}
+		if err != nil || input.MaxAliasHops < 0 {
+			failure(w, http.StatusBadRequest)
+			return
+		}
+		finish(w, v, a.Server.Commit(r.Context(), v, actor, authdns.ZoneConfig{Origin: name, Records: data, ValidUntil: input.ValidUntil, MaxAliasHops: input.MaxAliasHops}))
+	}
+}
+
+func parse(lines []string, name string) ([]dns.RR, error) {
+	return authdns.ParseZone(strings.NewReader(strings.Join(lines, "\n")+"\n"), name, authdns.ImportLimits{})
+}
+
+func document(z authdns.ZoneConfig) Zone {
+	result := Zone{ValidUntil: z.ValidUntil, MaxAliasHops: z.MaxAliasHops, Records: make([]string, 0, len(z.Records))}
+	for _, rr := range z.Records {
+		result.Records = append(result.Records, rr.String())
+	}
+	return result
+}
+
+func (a *api) rrset(w http.ResponseWriter, r *http.Request, z authdns.ZoneConfig, actor string, v uint64) {
+	q := r.URL.Query()
+	owner, err := authdns.Name(q.Get("name"))
+	kind := dns.StringToType[strings.ToUpper(q.Get("type"))]
+	if err != nil || !dns.IsSubDomain(z.Origin, owner) || kind == 0 || kind == dns.TypeSOA {
+		failure(w, http.StatusBadRequest)
+		return
+	}
+	matches := func(rr dns.RR) bool { return rr.Header().Name == owner && rr.Header().Rrtype == kind }
+	var set []dns.RR
+	for _, rr := range z.Records {
+		if matches(rr) {
+			set = append(set, rr)
+		}
+	}
+	if len(set) == 0 && r.Method != http.MethodPut {
+		failure(w, http.StatusNotFound)
+		return
+	}
+	if r.Method == http.MethodGet {
+		respond(w, document(authdns.ZoneConfig{Records: set}))
+		return
+	}
+	z.Records = slices.DeleteFunc(z.Records, matches)
+	if r.Method == http.MethodPut {
+		var input struct {
+			Records []string `json:"records"`
+		}
+		if decode(r, &input) != nil {
+			failure(w, http.StatusBadRequest)
+			return
+		}
+		data, e := parse(input.Records, z.Origin)
+		if e != nil || len(data) == 0 || slices.ContainsFunc(data, func(rr dns.RR) bool { return !matches(rr) }) {
+			failure(w, http.StatusBadRequest)
+			return
+		}
+		z.Records = append(z.Records, data...)
+	}
+	for _, rr := range z.Records {
+		if soa, ok := rr.(*dns.SOA); ok {
+			soa.Serial = transfer.NextSerial(soa.Serial)
+		}
+	}
+	finish(w, v, a.Server.Commit(r.Context(), v, actor, z))
+}
+
+func validRef(kind string, input Reference) bool {
+	if strings.TrimSpace(input.Ref) == "" {
+		return false
+	}
+	if kind == keys {
+		id, ok := dns.StringToAlgorithm[strings.ToUpper(input.Algorithm)]
+		return ok && dnssec.SupportedAlgorithm(id)
+	}
+	switch dns.CanonicalName(input.Algorithm) {
+	case dns.HmacSHA224, dns.HmacSHA256, dns.HmacSHA384, dns.HmacSHA512, dns.HmacSHA1:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *api) reference(w http.ResponseWriter, r *http.Request, kind, name string) {
+	id := kind + "/" + name
+	raw, v, err := a.Registry.Load(r.Context(), id)
+	if err != nil {
+		failure(w, http.StatusInternalServerError)
+		return
+	}
+	if !check(w, r, v) {
+		return
+	}
+	if raw == nil && r.Method != http.MethodPut {
+		failure(w, http.StatusNotFound)
+		return
+	}
+	var ref Reference
+	switch r.Method {
+	case http.MethodGet:
+		if json.Unmarshal(raw, &ref) != nil || !validRef(kind, ref) {
+			failure(w, http.StatusInternalServerError)
+			return
+		}
+		respond(w, ref)
+		return
+	case http.MethodPut:
+		if decode(r, &ref) != nil || !validRef(kind, ref) {
+			failure(w, http.StatusBadRequest)
+			return
+		}
+		raw, err = json.Marshal(ref)
+		if err != nil {
+			failure(w, http.StatusInternalServerError)
+			return
+		}
+	case http.MethodDelete:
+		raw = nil
+	}
+	finish(w, v, a.Registry.Save(r.Context(), id, v, raw))
+}

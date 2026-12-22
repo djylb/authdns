@@ -1,0 +1,8 @@
+{
+  "dns": "127.0.0.1:1053",
+  "admin": "127.0.0.1:8053",
+  "database": "authdns.sqlite",
+  "view": "public",
+  "origin": "example.",
+  "zoneFile": "example.zone"
+}

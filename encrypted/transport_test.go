@@ -1,0 +1,195 @@
+package encrypted
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djylb/authdns"
+	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+)
+
+func TestEncryptedTransports(t *testing.T) {
+	records, err := authdns.ParseZone(strings.NewReader("@ 300 IN SOA ns.example. hostmaster.example. 1 60 30 300 60\n@ 300 IN NS ns.example.\nns 300 IN A 192.0.2.1\n"), "example.", authdns.ImportLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone, err := authdns.Compile(authdns.ZoneConfig{Origin: "example.", Records: records})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := new(authdns.ResponseCounters)
+	server := authdns.New(authdns.Config{Metrics: metrics})
+	if err = server.Publish(zone); err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewTLSServer(HTTPS(server))
+	defer httpServer.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(httpServer.Certificate())
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "127.0.0.1"}
+	srv := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: httpServer.TLS.Certificates}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	query := new(dns.Msg).SetQuestion("ns.example.", dns.TypeA).SetEdns0(1232, false)
+	query.Id = 0
+	query.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_PADDING{Padding: []byte{0}}}
+	wire, err := query.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(packet []byte) {
+		m := new(dns.Msg)
+		if e := m.Unpack(packet); e != nil || len(packet)%468 != 0 || m.Id != 0 || len(m.Answer) != 1 || m.Rcode != 0 {
+			t.Fatalf("length=%d %v %v", len(packet), m, e)
+		}
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		url := httpServer.URL + "/dns-query"
+		var body io.Reader
+		if method == http.MethodGet {
+			url += "?dns=" + base64.RawURLEncoding.EncodeToString(wire)
+		} else {
+			body = bytes.NewReader(wire)
+		}
+		request, e := http.NewRequestWithContext(ctx, method, url, body)
+		if e != nil {
+			t.Fatal(e)
+		}
+		request.Header.Set("Content-Type", mediaType)
+		res, e := httpServer.Client().Do(request)
+		if e != nil {
+			t.Fatal(e)
+		}
+		packet, e := io.ReadAll(res.Body)
+		if closeErr := res.Body.Close(); closeErr != nil || e != nil || res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != mediaType {
+			t.Fatal(closeErr, e, res.StatusCode)
+		}
+		check(packet)
+	}
+	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	go func() { done <- server.ServeTLS(ctx, tcp, srv, authdns.NetworkOptions{}) }()
+	go func() { done <- ServeQUIC(ctx, server, udp, srv, QUICOptions{}) }()
+	defer func() {
+		cancel()
+		for range 2 {
+			if e := <-done; !errors.Is(e, context.Canceled) {
+				t.Error(e)
+			}
+		}
+	}()
+	dot := cfg.Clone()
+	dot.NextProtos = []string{"dot"}
+	client := dns.Client{Net: "tcp-tls", TLSConfig: dot}
+	response, _, err := client.ExchangeContext(ctx, query, tcp.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response == nil {
+		t.Fatal("missing TLS response")
+	}
+	if opt := response.IsEdns0(); len(response.Answer) != 1 || opt == nil || len(opt.Option) != 1 {
+		t.Fatal(response, err)
+	}
+	cfg.NextProtos = []string{"doq"}
+	conn, err := quic.DialAddr(ctx, udp.LocalAddr().String(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	for range 2 {
+		stream, e := conn.OpenStreamSync(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		frame := binary.BigEndian.AppendUint16(nil, uint16(len(wire)))
+		frame = append(frame, wire...)
+		if _, e = stream.Write(frame); e != nil {
+			t.Fatal(e)
+		}
+		if e = stream.Close(); e != nil {
+			t.Fatal(e)
+		}
+		reply, e := io.ReadAll(stream)
+		if e != nil || len(reply) < 2 || int(binary.BigEndian.Uint16(reply)) != len(reply)-2 {
+			t.Fatal(e, len(reply))
+		}
+		check(reply[2:])
+	}
+	for tr, n := range map[authdns.Transport]uint64{authdns.DoT: 1, authdns.DoQ: 2, authdns.DoH: 2} {
+		if totals := metrics.Totals(tr); totals.Success != n || totals.Bytes != n*468 {
+			t.Fatal(tr, totals)
+		}
+	}
+	ln, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	hc, stop := context.WithCancel(ctx)
+	complete := make(chan error, 1)
+	go func() { complete <- ServeHTTPS(hc, ln, srv, HTTPS(server), HTTPSOptions{}) }()
+	defer func() {
+		stop()
+		if serveErr := <-complete; !errors.Is(serveErr, context.Canceled) {
+			t.Error(serveErr)
+		}
+	}()
+	transport := &http.Transport{TLSClientConfig: cfg.Clone(), ForceAttemptHTTP2: true}
+	transport.TLSClientConfig.NextProtos = nil
+	defer transport.CloseIdleConnections()
+	request, e := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+ln.Addr().String()+"/dns-query?dns="+base64.RawURLEncoding.EncodeToString(wire), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	res, e := (&http.Client{Transport: transport}).Do(request)
+	if e != nil {
+		t.Fatal(e)
+	}
+	data, e := io.ReadAll(res.Body)
+	if res.Body.Close() != nil || e != nil || res.ProtoMajor != 2 {
+		t.Fatal(e, res.Proto)
+	}
+	check(data)
+}
+
+func TestHTTPValidation(t *testing.T) {
+	handler := HTTPS(authdns.New(authdns.Config{}))
+	for _, test := range []struct {
+		method, query, content string
+		size, status           int
+	}{
+		{http.MethodGet, "?dns=AA&dns=AA", "", 0, http.StatusBadRequest},
+		{http.MethodGet, "?dns=AA==", "", 0, http.StatusBadRequest},
+		{http.MethodPost, "", "text/plain", 1, http.StatusUnsupportedMediaType},
+		{http.MethodPost, "", mediaType, dns.MaxMsgSize + 1, http.StatusRequestEntityTooLarge},
+		{http.MethodDelete, "", "", 0, http.StatusMethodNotAllowed},
+	} {
+		request := httptest.NewRequestWithContext(t.Context(), test.method, "https://example.test/dns-query"+test.query, bytes.NewReader(make([]byte, test.size)))
+		request.Header.Set("Content-Type", test.content)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, request)
+		if w.Code != test.status {
+			t.Fatal(w.Code, test)
+		}
+	}
+}

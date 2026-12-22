@@ -1,0 +1,199 @@
+package smart
+
+import "net/netip"
+
+const (
+	inlineCandidates = 64
+	inlineAddresses  = 4
+	inlineAnswers    = 8
+	defaultWeight    = 1_000_000
+	// AlgorithmVersion identifies the deterministic weighted permutation.
+	AlgorithmVersion = 1
+)
+
+// Limits bounds policy compilation. Zero selects 4096 candidates, 4096 rules,
+// 256 addresses per endpoint, 4096 answers and a weight of one million.
+type Limits struct {
+	MaxCandidates int
+	MaxRules      int
+	MaxAddresses  int
+	MaxAnswers    int
+	MaxWeight     uint32
+}
+
+// Mask holds a set of canonical candidate indices.
+type Mask struct {
+	first uint64
+	extra *[]uint64
+}
+
+func (m *Mask) add(i, n int) {
+	if i < 64 {
+		m.first |= uint64(1) << i
+		return
+	}
+	if m.extra == nil {
+		words := make([]uint64, (n-1)/64)
+		m.extra = &words
+	}
+	(*m.extra)[i/64-1] |= uint64(1) << (i % 64)
+}
+
+// Contains reports whether the candidate at index i is in the set.
+func (m *Mask) Contains(i int) bool {
+	if i < 0 {
+		return false
+	}
+	if i < 64 {
+		return m.first&(uint64(1)<<i) != 0
+	}
+	return m.extra != nil && i/64 <= len(*m.extra) && (*m.extra)[i/64-1]&(uint64(1)<<(i%64)) != 0
+}
+
+// Family identifies the address family requested by an A or AAAA query.
+type Family uint8
+
+// Supported address families.
+const (
+	IPv4 Family = 4
+	IPv6 Family = 6
+)
+
+// State is the effective health classification of one address generation.
+type State uint8
+
+// Health states distinguish missing evidence from confirmed failure.
+const (
+	Unknown State = iota
+	Up
+	Down
+)
+
+// Reason is a bitset describing why a candidate is excluded.
+type Reason uint32
+
+// Exclusion reasons distinguish policy, health and runtime observations.
+const (
+	Ineligible Reason = 1 << iota
+	ZeroWeight
+	NoAddress
+	KnownDown
+	UnknownExpired
+	Saturated
+	AuthorityExpired
+)
+
+// Availability deadlines are exclusive. LastGoodUntil never permits a Down
+// endpoint to return. It is a fixed deadline derived from an actual success,
+// not a sliding deadline renewed by queries, restarts, or control disconnects.
+type Availability struct {
+	State         State
+	FreshUntil    int64
+	LastGoodUntil int64
+}
+
+// Address binds one public address generation to its hard deadline and health.
+type Address struct {
+	Addr       netip.Addr
+	TargetID   uint64 // stable identity of this health target generation
+	ValidUntil int64  // exclusive publication deadline for this address
+	Health     Availability
+}
+
+// Endpoint lists the addresses of one family offered by one node.
+type Endpoint struct{ Addresses []Address }
+
+// Candidate describes one weighted node and its publication eligibility.
+type Candidate struct {
+	NodeID     uint64
+	ValidUntil int64 // exclusive publication deadline for this candidate
+	Weight     uint32
+	Priority   uint16 // smaller numbers are preferred; equal values are active/active
+	Eligible   bool   // set by the caller; health and load cannot override it
+	Full       bool
+	LoadUntil  int64 // freshness of Full; expired load is unknown, not full
+	V4, V6     Endpoint
+}
+
+// Rule i is matched when Query.MatchedRules has bit i set. The adapter computes
+// this bitset using a versioned set of source or geographic rules. An empty
+// usable row is skipped. Unmatched traffic uses all nodes.
+type Rule struct{ Nodes []uint64 }
+
+// Config contains the immutable plan copied by Compile. Deadlines are exclusive
+// Unix milliseconds; zero deadlines never grant publication authority.
+type Config struct {
+	Limits                   Limits
+	Candidates               []Candidate
+	Rules                    []Rule
+	Generation               uint64
+	Seed                     uint64
+	ValidUntil               int64
+	Answers                  int
+	MinActive                int
+	TTLSeconds               uint32
+	AllowRegionFallbackToMin bool
+	AllowLastGood            bool
+	RequireRuntime           bool
+}
+
+// Query fixes time, family, source bucket, and geographic rule matches for one
+// selection. All fields must come from one request and captured runtime view.
+type Query struct {
+	Routing      *Routing
+	Prefix       netip.Prefix
+	Now          int64
+	Family       Family
+	Bucket       uint64
+	MatchedRules uint64
+	// RuleWords extends MatchedRules, starting with rule 64.
+	RuleWords []uint64
+}
+
+// Choice is one selected node and unique address.
+type Choice struct {
+	NodeID  uint64
+	Address netip.Addr
+}
+
+// AnswerStatus reports whether address selection could be completed.
+type AnswerStatus uint8
+
+// Selection outcomes describe service availability, never DNS name existence.
+const (
+	AnswerOK AnswerStatus = iota
+	NoEligible
+	ViewExpired
+	InvalidQuery
+	RuntimeUnavailable
+)
+
+// Answer owns its results and diagnostics. Masks use canonical NodeID order.
+type Answer struct {
+	inline                                                           [inlineAnswers]Choice
+	large                                                            *[]Choice
+	Count                                                            int
+	Generation                                                       uint64
+	RuntimeGeneration                                                uint64
+	TTLSeconds                                                       uint32
+	Status                                                           AnswerStatus
+	MatchedRule                                                      int // -1 is the default/global route
+	UsedLastGood, IgnoredFull, RegionExpanded, UnderMin, LoadUnknown bool
+	HealthyMask, LastGoodMask, EligibleMask, RouteMask               Mask
+}
+
+// Choices returns the selected results, valid until the answer is reused.
+func (a *Answer) Choices() []Choice {
+	if a.large != nil {
+		return (*a.large)[:a.Count]
+	}
+	return a.inline[:a.Count]
+}
+
+// Explanation is intended for a preview/API request, not per-query logging.
+type Explanation struct {
+	Answer  Answer
+	NodeIDs []uint64
+	Reasons []Reason
+	Count   int
+}
