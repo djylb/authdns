@@ -97,8 +97,19 @@ type SigningObservation struct {
 	// At is when the observer collected the answers. Reports can arrive in
 	// any order. Without it the time of the request counts, which is right
 	// only for an observer that reports at once and one report at a time.
+	//
+	// A time more than a minute ahead of the clock of this service is
+	// refused. The latest At is the present for all waits: a wrong time in
+	// the future would end them early and make every correct report late
+	// until that time has come. A minute is far more than two synchronized
+	// clocks differ and less than any TTL in use. A report can be as old as
+	// it likes.
 	At time.Time `json:"at,omitzero"`
-	// Epoch counts the corrections of the clock that gives At.
+	// Epoch counts the corrections of the clock that gives At. Once a report
+	// had one, every report needs the current one. A report without it
+	// belongs to epoch 0 and is late: it can end a confirmation and starts
+	// none, so the change makes no progress. An adoption with a lower epoch
+	// is refused.
 	Epoch uint64 `json:"epoch,omitempty"`
 	// Parent has one entry for each server of the parent zone.
 	Parent []SigningParent `json:"parent,omitempty"`
@@ -107,6 +118,10 @@ type SigningObservation struct {
 	// Latest is the highest step that any server publishes. Zero means Applied.
 	Latest uint64 `json:"latest,omitempty"`
 }
+
+// signingAhead is how far SigningObservation.At may be ahead of the clock
+// of the service.
+const signingAhead = time.Minute
 
 // SigningParent is the JSON form of dnssec.ParentServer.
 type SigningParent struct {
@@ -244,6 +259,9 @@ func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, 
 	observation := dnssec.Observation{Now: now}
 	if q.Observation != nil {
 		if !q.Observation.At.IsZero() {
+			if q.Observation.At.Sub(now) > signingAhead {
+				return state, nil, none, fmt.Errorf("%w: observation is more than %v ahead of the clock of this service", authdns.ErrConfig, signingAhead)
+			}
 			observation.Now = q.Observation.At
 		}
 		observation.Epoch = q.Observation.Epoch

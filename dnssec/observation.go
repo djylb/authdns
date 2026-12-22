@@ -40,7 +40,7 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		s.AdoptedUntil = now.Add(seconds(ttl))
 	}
 	confirm(&s.AppliedAt, at, applied, o.Applied < s.Step)
-	if !s.AppliedAt.IsZero() && len(s.Keys) != 0 && now.Sub(s.AppliedAt) >= seconds(s.Keys[0].DNSKEY.Hdr.Ttl) {
+	if !s.AppliedAt.IsZero() && len(s.Keys) != 0 && now.Sub(s.AppliedAt) >= seconds(s.keyTTL()) {
 		for i := range s.Keys {
 			s.Keys[i].Known = true
 		}
@@ -149,10 +149,7 @@ func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 		return s, true
 	}
 	now := o.Now
-	longest := max(t.MaxTTL, ttl)
-	if len(s.Keys) > 0 {
-		longest = max(longest, s.Keys[0].DNSKEY.Hdr.Ttl)
-	}
+	longest := max(t.recordTTL(s.keyTTL()), ttl)
 	// Times of another epoch cannot be compared with now. Neither can
 	// times before a gap that no cache lifetime explains.
 	epoch := o.Epoch > s.Epoch

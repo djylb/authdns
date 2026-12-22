@@ -322,7 +322,9 @@ func TestAdoptWithdrawnDelegation(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := now.Add(2 * time.Hour)
-	if state, wait := advanceState(t, state, Observation{Now: until.Add(-time.Second), Applied: state.Step}, timing); wait != (Wait{For: WaitCaches, Until: until.Add(299 * time.Second)}) || len(state.Keys) != 3 {
+	// The key set stays in caches for its own TTL of an hour, which is more
+	// than MaxTTL.
+	if state, wait := advanceState(t, state, Observation{Now: until.Add(-time.Second), Applied: state.Step}, timing); wait != (Wait{For: WaitCaches, Until: until.Add(3599 * time.Second)}) || len(state.Keys) != 3 {
 		t.Error("the caches were ignored", wait)
 	}
 	state, _ = advanceState(t, state, Observation{Now: now, Applied: state.Step}, timing)
@@ -706,7 +708,10 @@ func TestDropDuringParentReplacement(t *testing.T) {
 	m.forget()
 }
 
-func TestStateClockReset(t *testing.T) {
+// A new clock epoch starts the wait for caches again, and answers of only
+// some parent servers neither shorten the wait nor renew evidence that has
+// become too old.
+func TestStateEpochRestartsWaits(t *testing.T) {
 	m := newZoneModel(t, 1380, modelTiming())
 	m.change(m.key(dns.ED25519, Combined))
 	m.settle()

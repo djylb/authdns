@@ -32,6 +32,13 @@ const maxStep = 1 << 62
 // zero if the servers know no steps. The result always has a higher Step, also
 // if s seems to be current: s cannot show what the servers publish.
 //
+// ErrKey means that a server publishes a key which s records as dropped.
+// Usually one server is behind the step that removed the key: let it catch up
+// with the others or stop it, then call Adopt again. If every server publishes
+// the key, an earlier takeover without the record has brought it back: note
+// the Exposure of s, adopt the zone on the zero State and Drop the key again.
+// The zero State forgets all dropped keys of s, as Takeover.Behind describes.
+//
 // The result is Stable and assumes the least about the past, which the present
 // keys do not show: any key may have signed data in another role, may be
 // missing from cached DNSKEY RRsets, and may have had a DS record whose

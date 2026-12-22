@@ -100,8 +100,10 @@ type worldConfig struct {
 	keySets, dsValid time.Duration
 }
 
+// timing states the bounds as a caller does: MaxTTL is the TTL of the data,
+// and the DNSKEY TTL is in the keys.
 func (c worldConfig) timing() Timing {
-	return Timing{MaxTTL: max(c.keyTTL, c.dataTTL), DSTTL: c.dsTTL, KeySetValidity: c.keySets, DSValidity: c.dsValid}
+	return Timing{MaxTTL: c.dataTTL, DSTTL: c.dsTTL, KeySetValidity: c.keySets, DSValidity: c.dsValid}
 }
 
 // publication is what the answering servers and the parent get for one step.
@@ -269,19 +271,19 @@ func (w *world) sync(n *worldNode, apply func()) {
 func (w *world) tick() {
 	w.t.Helper()
 	w.now = w.now.Add(w.cfg.tick)
-	highest := uint64(0)
 	for i := range w.servers {
 		n := &w.servers[i]
 		if !w.manual {
 			w.sync(n, func() { n.step = w.head })
 		}
 		w.answered[n.step] = w.now
-		highest = max(highest, n.step)
 	}
 	for i := range w.parents {
 		n := &w.parents[i]
 		if !w.manual {
-			w.sync(n, func() { n.ds = w.steps[highest].ds })
+			// A parent server follows the request of any one server,
+			// also of one that is behind.
+			w.sync(n, func() { n.ds = w.steps[w.servers[w.rng.IntN(len(w.servers))].step].ds })
 		}
 		w.delegated[fmt.Sprint(n.ds)] = servedDS{last: w.now, records: n.ds}
 	}
@@ -647,6 +649,42 @@ func (w *world) follow() {
 	}
 }
 
+// pace lets n ticks pass by hand: every server has the newest step, and the
+// coordinator gets one prompt observation per tick.
+func (w *world) pace(n int) {
+	w.t.Helper()
+	for range n {
+		w.follow()
+		w.tick()
+		w.observe(w.sample())
+	}
+}
+
+// restore takes over with a backup, or with nothing, as Adopt tells an
+// operator to: if the published keys are refused, the servers that are
+// behind catch up first.
+func (w *world) restore(backup []byte) (uint64, error) {
+	w.t.Helper()
+	behind, err := w.adopt(backup)
+	if err == nil {
+		return behind, nil
+	}
+	for i := range w.servers {
+		w.servers[i].frozen = false
+	}
+	w.follow()
+	return w.adopt(backup)
+}
+
+// harmless reports that no drop on record affects validation any more, so
+// that a takeover without the record leaves nothing unannounced.
+func (w *world) harmless() bool {
+	w.t.Helper()
+	clock := w.now.Add(w.skews[w.reported])
+	e, err := w.state().Exposure(clock, w.timing())
+	return err == nil && e.Settled && !clock.Before(e.FailUntil)
+}
+
 // hold gives every parent server the same DS set.
 func (w *world) hold(ds []dns.DS) {
 	for i := range w.parents {
@@ -656,13 +694,6 @@ func (w *world) hold(ds []dns.DS) {
 			w.parents[i].ds = append(w.parents[i].ds, record)
 		}
 	}
-}
-
-// delegates reports whether a parent server has a DS record for key.
-func (w *world) delegates(key *dns.DNSKEY) bool {
-	return slices.ContainsFunc(w.parents, func(n worldNode) bool {
-		return slices.ContainsFunc(n.ds, func(ds dns.DS) bool { return names(&ds, key, true) })
-	})
 }
 
 // tolerated reports an error that a random request may meet.

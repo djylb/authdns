@@ -1,6 +1,7 @@
 package dnssec
 
 import (
+	"errors"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -156,35 +157,147 @@ func TestWorldAdoptedStandby(t *testing.T) {
 }
 
 // A DS record that left the caches can still be replayed while the
-// signature of the parent is valid.
+// signature of the parent is valid. The key stays published after the parent
+// and the caches have dropped its record, and is then compromised.
 func TestWorldWithdrawnDelegationStaysReplayable(t *testing.T) {
-	w := newWorld(t, 3, caseConfig(10*time.Second, 200))
+	w := newWorld(t, 3, caseConfig(time.Second, 10))
 	first, data := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning)
 	w.mustChange(first, data)
 	w.settle()
-	w.mustChange(w.key(dns.ED25519, KeySigning), data)
-	last := &w.servers[len(w.servers)-1]
-	for range 400 {
-		w.tick()
-		// One server does not get the step that asks for the new DS record,
-		// so that the old key stays published.
-		if !slices.ContainsFunc(w.steps[w.head].ds, func(ds dns.DS) bool { return names(&ds, &first.DNSKEY, true) }) {
-			last.frozen = last.step != w.head
-		}
-		if last.frozen && !w.delegates(&first.DNSKEY) {
+	second := w.key(dns.ED25519, KeySigning)
+	w.mustChange(second, data)
+	w.manual = true
+	requested := func() bool {
+		ds := w.steps[w.head].ds
+		return len(ds) == 1 && names(&ds[0], &second.DNSKEY, false)
+	}
+	for range 2000 {
+		if requested() {
 			break
 		}
+		w.pace(1)
 	}
-	if !last.frozen || w.delegates(&first.DNSKEY) {
-		t.Fatal("the parent keeps the old DS record")
+	if !requested() {
+		t.Fatal("no DS record requested for the new key alone")
 	}
-	w.run(250 * time.Second)
+	// The parent removes the old record and does not add the new one yet,
+	// so that the change cannot finish.
+	w.hold(nil)
+	w.pace(30)
 	if err := w.drop(first.DNSKEY, nil); err != nil {
 		t.Fatal(err)
 	}
-	last.frozen = false
+	w.manual = false
 	w.run(1600 * time.Second)
 	w.settle()
+}
+
+// The previous operator can have withdrawn a DS record shortly before the
+// takeover. Once caches have dropped it, nothing at the parent or in the
+// keys shows that its signature can still be replayed.
+func TestWorldAdoptedWithdrawnDelegation(t *testing.T) {
+	w := newWorld(t, 9, caseConfig(time.Second, 10))
+	w.manual = true
+	first, second := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+	w.foreign(delegation(first, second), first, second, w.key(dns.ED25519, ZoneSigning))
+	w.follow()
+	w.hold(delegation(first, second))
+	w.run(400 * time.Second)
+	w.hold(delegation(second))
+	w.run(30 * time.Second)
+	if _, err := w.adopt(nil); err != nil {
+		t.Fatal(err)
+	}
+	w.manual, w.lag = false, 0
+	// One DS TTL after the takeover no cache has the record.
+	w.run(15 * time.Second)
+	if err := w.drop(first.DNSKEY, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.run(1600 * time.Second)
+	w.settle()
+}
+
+// A successor gets its DS record at once. While caches hold key sets without
+// it, it is no replacement for a second key-signing key that is dropped,
+// although every cached DS RRset names it.
+func TestWorldSuccessorMissingFromCachedKeySets(t *testing.T) {
+	w := newWorld(t, 10, caseConfig(time.Second, 10))
+	first, second := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+	w.mustChange(first, second, w.key(dns.ED25519, ZoneSigning))
+	w.settle()
+	w.lag = 0
+	// Every cached DS RRset names both keys, so that the second one takes
+	// the place of the first without a failure.
+	w.run(30 * time.Second)
+	successor := w.key(dns.ED25519, KeySigning)
+	if err := w.drop(first.DNSKEY, &successor); err != nil {
+		t.Fatal(err)
+	}
+	// Three DS TTLs later every cached DS RRset names the successor, and
+	// less than one DNSKEY TTL has passed.
+	w.run(30 * time.Second)
+	if err := w.drop(second.DNSKEY, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.run(600 * time.Second)
+	w.settle()
+}
+
+// A standby key of an adopted zone is in every cached key set and signed
+// none of them. When it is put to use and gets its DS record at once, because
+// the only delegated key is dropped, the failure announced for that drop
+// covers the key sets without its signature, also for a later drop that the
+// key seems to back.
+func TestWorldPromotedStandby(t *testing.T) {
+	w := newWorld(t, 11, caseConfig(time.Second, 10))
+	w.manual = true
+	first, spare, data := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning)
+	idle := spare
+	idle.Role = Standby
+	w.foreign(delegation(first), first, idle, data)
+	w.follow()
+	w.hold(delegation(first))
+	w.run(400 * time.Second)
+	if _, err := w.adopt(nil); err != nil {
+		t.Fatal(err)
+	}
+	w.manual, w.lag = false, 0
+	w.run(400 * time.Second)
+	w.settle()
+	w.mustChange(first, spare, data)
+	w.run(3 * time.Second)
+	successor := w.key(dns.ED25519, KeySigning)
+	if err := w.drop(first.DNSKEY, &successor); err != nil {
+		t.Fatal(err)
+	}
+	w.run(30 * time.Second)
+	if err := w.drop(successor.DNSKEY, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.run(600 * time.Second)
+	w.settle()
+}
+
+// The DNSKEY RRset can stay in caches for longer than every other record.
+// Timing.MaxTTL states the TTL of the data alone.
+func TestWorldKeySetOutlivesData(t *testing.T) {
+	for _, name := range []string{"algorithm", "disable and enable"} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t, 1, worldConfig{tick: 10 * time.Second, keyTTL: 300, dataTTL: 50, dsTTL: 50, keySets: 500 * time.Second, dsValid: 1400 * time.Second})
+			w.lag = 0
+			w.mustChange(w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning))
+			w.settle()
+			if name == "algorithm" {
+				w.mustChange(w.key(dns.ECDSAP256SHA256, KeySigning), w.key(dns.ECDSAP256SHA256, ZoneSigning))
+			} else {
+				w.disable()
+				w.settle()
+				w.mustChange(w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning))
+			}
+			w.settle()
+		})
+	}
 }
 
 // A stored state of another format does not say what its servers publish.
@@ -370,21 +483,26 @@ func TestWorldHistories(t *testing.T) {
 				backups = append(backups, backup{raw: slices.Clone(w.stored), drops: len(w.stolen)})
 			case 5:
 				from := backups[w.rng.IntN(len(backups))]
-				if from.drops < len(w.stolen) {
-					// The record of a drop is lost with the backup. Take one
-					// only when that drop has no effect on validation left.
-					clock := w.now.Add(w.skews[w.reported])
-					e, err := w.state().Exposure(clock, w.timing())
-					if err != nil || !e.Settled || clock.Before(e.FailUntil) {
+				// The record of a drop is lost with the backup. Take one
+				// only when that drop has no effect on validation left.
+				if from.drops < len(w.stolen) && !w.harmless() {
+					break
+				}
+				behind, err := w.restore(from.raw)
+				if errors.Is(err, ErrKey) {
+					// Every server publishes a key that the backup has as
+					// dropped: an earlier takeover without that record
+					// brought it back. The way out forgets all records,
+					// which the judge can follow only when none of them
+					// still announces a failure.
+					if !w.harmless() {
 						break
 					}
+					from = backup{}
+					behind, err = w.restore(nil)
 				}
-				behind, err := w.adopt(from.raw)
 				if err != nil {
-					if !tolerated(err) {
-						t.Fatal(err)
-					}
-					break
+					t.Fatal(err)
 				}
 				adoptions.Add(1)
 				if from.drops < len(w.stolen) {

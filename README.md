@@ -253,6 +253,8 @@ type, or one that names a key which is not a key-signing key, confirms nothing
 and holds back every withdrawal until the parent has dropped it. `Wait` tells
 what is missing. Pass its `Until` as `Config.NextChange` to have `RefreshAt`
 include it. `Advance` and `Exposure` return `ErrConfig` for a negative `Timing`.
+`Timing.MaxTTL` is the largest TTL of the zone's data. The DNSKEY TTL is read
+from the keys, and every wait for cached answers takes the larger of the two.
 
 Set `Observation.Now` to the time at which the answers were collected.
 Observations may arrive late, twice and in any order: one that is older than
@@ -260,6 +262,12 @@ the newest can end a confirmation and starts none. Parent answers start a
 confirmation only when every answering server publishes the current step.
 Whenever the observer's clock is corrected, in either direction, increase
 `Observation.Epoch`, which restarts all waits.
+
+Once no server publishes an older request, the state relies on the parent not
+to return to one. RFC 7344 section 6.2 obliges a parent that follows CDS or
+CDNSKEY to keep an old RRset, for example from a cache, from replacing a newer
+one, and no wait in the zone can stand in for that. If your parent does not
+check this, set its DS records by hand and publish no `Signals`.
 
 If secondaries transfer the zone, publish each step with a new SOA serial. A
 secondary publishes the step once it serves that serial.
@@ -276,6 +284,13 @@ those steps are no longer on record: keep them out of use yourself until the
 `MisuseUntil` that `Drop` returned. A stored state carries a format number. One
 of another format is refused with `dnssec.ErrFormat`: adopt the zone from the
 zero `State`.
+
+`Adopt` returns `ErrKey` when a server still publishes a key that the state
+records as dropped. Usually that server is behind the step which removed the
+key: let it catch up with the others or stop it, then adopt again. If every
+server publishes the key, an earlier takeover without the record has brought
+it back. Then note the `Exposure` of the state, adopt the zone from the zero
+`State`, which forgets all dropped keys, and drop the key again.
 
 If somebody else may hold a key, call `State.Drop` in any phase. The key stops
 signing and leaves the key set in the next step, and its successor takes over
@@ -300,6 +315,14 @@ POST `/v1/signing/{origin}`. A POST contains one of these, with public keys only
   highest as `latest`, for each `parent` server its `ds` records and whether
   they are `known`, the time `at` which this was collected, and the `epoch`
   of the observer's clock
+
+An `at` more than one minute ahead of the service's own clock is answered with
+400. The newest `at` is the present for all waits, so a wrong time in the
+future would end them early and make every correct report late until that time
+has come. One minute is far more than synchronized clocks differ. Once a report
+had an `epoch`, send the current one with every report: one without it counts
+as epoch 0, can end a confirmation and starts none, so the change stops
+advancing until reports carry the epoch again.
 
 The answer shows the step, the keys, the DS records for the parent and, where
 they apply, the wait and the exposure. `SigningOptions.Changed` tells your
@@ -345,6 +368,16 @@ A signer is the only source of apex CDS and CDNSKEY: pass them as
 `dnssec.Config.Signals` or let `dnssec.State` publish them. A signed zone
 refuses them in its input, and a dynamic update that names them or the
 generated ZONEMD is answered REFUSED.
+
+Earlier versions accepted these records in the input of a signed zone. When
+you upgrade a transactional writer, remove them from every signed zone: take
+the records of `ZoneInput`, leave out the apex CDS and CDNSKEY, advance the SOA
+serial and `Commit`, or delete both RRsets with a dynamic update. Until then
+the zone answers with its present signatures, but `Resign`, `RunSigner` and
+every other update return `ErrSignalInput`, and the zone stops answering when
+its signatures run out. `RunSigner` reports this when it starts, and an
+update is answered SERVFAIL. Nothing is removed for you: pass the records you
+still want as `Signals`.
 
 Choose one owner for apex ZONEMD. Set `SigningPolicy.ZoneMD` for automatic
 digests and omit ZONEMD from the input. This also covers re-signing and

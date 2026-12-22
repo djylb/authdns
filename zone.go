@@ -237,6 +237,21 @@ func isSignal(record dns.RR) bool {
 	return kind == dns.TypeCDS || kind == dns.TypeCDNSKEY
 }
 
+// signals reports whether input holds apex CDS or CDNSKEY records.
+func (z *Zone) signals(input []dns.RR) bool {
+	return slices.ContainsFunc(input, func(rr dns.RR) bool { return isSignal(rr) && rr.Header().Name == z.origin })
+}
+
+// stored turns the refusal of a generated record type into ErrSignalInput
+// if input, which is what the zone has stored, already holds apex CDS or
+// CDNSKEY records: then no request added them.
+func (z *Zone) stored(err error, input []dns.RR) error {
+	if errors.Is(err, errGenerated) && z.signals(input) {
+		return fmt.Errorf("%w: zone %s", ErrSignalInput, z.origin)
+	}
+	return err
+}
+
 func (z *Zone) add(record dns.RR, generated bool, seen map[rrkey]map[string]struct{}) error {
 	if rrcheck.IsNil(record) {
 		return fmt.Errorf("%w: nil record", ErrZone)

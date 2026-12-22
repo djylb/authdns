@@ -98,6 +98,10 @@ func TestSigning(t *testing.T) {
 	if document.Step != 41 || document.Phase != "stable" || len(document.Keys) != 2 || !document.Keys[1].Leaving || len(document.Parent) != 1 {
 		t.Fatalf("%+v", document)
 	}
+	ahead := &SigningObservation{At: clock.Now().Add(time.Minute + time.Second), Applied: document.Step}
+	post(SigningRequest{Observation: ahead}, http.StatusBadRequest)
+	ahead.At = clock.Now().Add(time.Minute)
+	post(SigningRequest{Observation: ahead}, http.StatusOK)
 	call(http.MethodGet, "", "", http.StatusOK)
 	state, _, err := SigningState(t.Context(), registry, "EXAMPLE.")
 	if err != nil || state.Step != document.Step || published[len(published)-1] != state.Step {

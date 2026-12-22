@@ -170,6 +170,9 @@ func (h *Handler) Packet(ctx context.Context, raw []byte, peer netip.Addr) ([]by
 // Stream answers a request on an ordered transport and emits each response
 // message with a chained TSIG. The caller provides framing, deadlines and
 // stream cancellation, and closes the stream when Stream returns an error.
+// One of them is ErrSnapshot, when the signatures of the image leave their
+// validity during the transfer: the messages sent so far do not end the
+// transfer, and the peer discards them when the stream closes.
 func (h *Handler) Stream(ctx context.Context, raw []byte, peer netip.Addr, send func([]byte) error) error {
 	if send == nil {
 		return ErrConfig

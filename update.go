@@ -412,7 +412,9 @@ func parseUpdateRecord(origin string, rr dns.RR, prerequisite bool) int {
 
 // CommitUpdate is the UpdateConfig.Commit callback of a server created with
 // Open. It evaluates the prerequisites again if another local publication
-// wins.
+// wins. It returns ErrSignalInput, which is answered with SERVFAIL, while the
+// stored input of a signed zone holds apex CDS or CDNSKEY records, unless the
+// update deletes them.
 func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error {
 	if s.db == nil {
 		return ErrZone
@@ -448,6 +450,11 @@ func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error 
 		err := s.commit(ctx, view.revision, request.KeyName, ZoneConfig{Origin: request.Origin, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
 		if errors.Is(err, ErrRevision) && s.view.Load() != view && ctx.Err() == nil {
 			continue
+		}
+		// The stored input has what only the signer may supply, and the
+		// request did not remove it.
+		if err = zone.stored(err, input); errors.Is(err, ErrSignalInput) {
+			return err
 		}
 		// The policy generates an RRset that the request adds.
 		if errors.Is(err, errGenerated) {

@@ -46,9 +46,11 @@ type CacheState uint8
 const (
 	// CachedNone means no ordinary data.
 	CachedNone CacheState = iota
-	// CachedSome means that the key signed data during the last MaxTTL.
+	// CachedSome means that the key signed data during the longest TTL of the
+	// zone, which is the larger of Timing.MaxTTL and the DNSKEY TTL.
 	CachedSome
-	// CachedAll means that the key signed all data during the last MaxTTL.
+	// CachedAll means that the key signed all data during that time and is
+	// in every cached DNSKEY RRset.
 	CachedAll
 )
 
@@ -77,8 +79,8 @@ type StateKey struct {
 	// Delegated reports that the parent may have held a DS record for this
 	// key at any time. Its signature can outlive the record in caches.
 	Delegated bool `json:"delegated"`
-	// Known reports that every cached DNSKEY RRset has this key in its
-	// present role.
+	// Known reports that every cached DNSKEY RRset contains this key: all
+	// servers have published it for a DNSKEY TTL.
 	Known bool `json:"known"`
 	// Cached describes the data that caches may hold.
 	Cached CacheState `json:"cached"`
@@ -148,8 +150,9 @@ type State struct {
 	Phase Phase  `json:"phase"`
 	// Unverified means a DS without an eligible signer may still be cached.
 	Unverified bool `json:"unverified"`
-	// Full makes the Introduced phase wait for all record TTLs instead of the
-	// DNSKEY TTL, because cached data may lack a signature by these algorithms.
+	// Full makes the Introduced phase wait for the longest TTL of the zone
+	// instead of the DNSKEY TTL, because cached data may lack a signature by
+	// these algorithms.
 	Full bool `json:"full"`
 }
 
@@ -183,6 +186,13 @@ type Observation struct {
 	// confirmation: before, the parent can still follow an older request. A
 	// single known answer can refute one. Missing answers and an empty list
 	// leave unexpired confirmations unchanged.
+	//
+	// Once no server publishes an older request, the parent must not return
+	// to one: RFC 7344 section 6.2 obliges it to keep an old CDS or CDNSKEY
+	// RRset, for example from a cache, from replacing a newer one. No wait on
+	// this side can stand in for that. A confirmation by a parent that takes
+	// requests from a cache without this check proves nothing: with such a
+	// parent, set its DS records by hand and publish no Signals.
 	Parent []ParentServer
 	// Applied is the lowest State.Step that any answering server publishes,
 	// including secondaries. Omit a server only when it can no longer answer. One
@@ -205,7 +215,9 @@ type Timing struct {
 	// DSValidity is the longest validity of the parent's signatures over DS
 	// records. Drop and Exposure use it.
 	DSValidity time.Duration
-	// MaxTTL covers every record of the zone, including negative answers.
+	// MaxTTL covers every record of the zone, including negative answers. The
+	// DNSKEY RRset has its own TTL, which the keys state: a smaller MaxTTL is
+	// raised to it.
 	MaxTTL uint32
 	// DSTTL covers the DS records at the parent.
 	DSTTL uint32
@@ -229,6 +241,18 @@ func (t Timing) Validate() (Timing, error) {
 		t.DSValidity = 30 * 24 * time.Hour
 	}
 	return t, nil
+}
+
+// recordTTL is how long a cache can keep any record of a zone whose DNSKEY
+// RRset has the TTL keyTTL. Every wait for cached answers of the zone uses it.
+func (t Timing) recordTTL(keyTTL uint32) uint32 { return max(t.MaxTTL, keyTTL) }
+
+// keyTTL is the TTL of the DNSKEY RRset, or zero for an unsigned zone.
+func (s State) keyTTL() uint32 {
+	if len(s.Keys) == 0 {
+		return 0
+	}
+	return s.Keys[0].DNSKEY.Hdr.Ttl
 }
 
 // WaitReason tells what a State needs before its next step.
@@ -414,11 +438,14 @@ func (s *State) UnmarshalJSON(data []byte) error {
 }
 
 func (s State) advance(now time.Time, t Timing) (State, Wait) {
+	// A key set that lacks a key or its signature stays cached for the DNSKEY
+	// TTL, data without a signature for MaxTTL.
+	records := t.recordTTL(s.keyTTL())
 	if s.Phase != Stable && s.Unverified {
 		return s, Wait{For: WaitParent}
 	}
 	if s.Phase == Stable {
-		if !s.AppliedAt.IsZero() && !now.Before(s.AppliedAt.Add(seconds(t.MaxTTL))) {
+		if !s.AppliedAt.IsZero() && !now.Before(s.AppliedAt.Add(seconds(records))) {
 			s.renewed()
 		}
 		return s, s.dropWait(now, t)
@@ -429,13 +456,13 @@ func (s State) advance(now time.Time, t Timing) (State, Wait) {
 	until := s.AppliedAt
 	switch s.Phase {
 	case Introduced:
-		ttl := t.MaxTTL
+		ttl := records
 		if !s.Full {
-			ttl = s.Keys[0].DNSKEY.Hdr.Ttl
+			ttl = s.keyTTL()
 		}
 		until = until.Add(seconds(ttl))
 	case Switched:
-		until = until.Add(seconds(t.MaxTTL))
+		until = until.Add(seconds(records))
 	default:
 		if s.ConfirmedAt.IsZero() {
 			return s, Wait{For: WaitParent}
@@ -500,14 +527,6 @@ func (s State) publish(next State) State {
 	}) {
 		next.Step++
 		next.AppliedAt = time.Time{}
-		// Cached key sets lack a new key and the signatures of a new role.
-		next.Keys = slices.Clone(next.Keys)
-		for i := range next.Keys {
-			k := &next.Keys[i]
-			if !slices.ContainsFunc(s.Keys, func(old StateKey) bool { return old.DNSKEY == k.DNSKEY && old.Active == k.Active }) {
-				k.Known = false
-			}
-		}
 	}
 	return next
 }

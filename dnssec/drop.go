@@ -198,7 +198,11 @@ func (s State) drop(k StateKey, kept []StateKey, setsUntil time.Time) DroppedKey
 
 // backed reports that a kept key of the algorithm takes the place of the
 // dropped one in every chain: each cached DS RRset names it, and each cached
-// DNSKEY RRset contains it with its signature (RFC 4035 section 5.2).
+// DNSKEY RRset contains it with its signature (RFC 4035 section 5.2). A key
+// signs every key set that contains it, except a standby key of an adopted
+// zone. Once that is used, its DS record is requested after the wait of the
+// step that made it sign, which covers the DNSKEY TTL, or by a Drop that
+// severs the delegation and announces a failure for at least as long.
 func backed(dropped *dns.DNSKEY, kept []StateKey) bool {
 	return slices.ContainsFunc(kept, func(k StateKey) bool {
 		return k.DNSKEY.Algorithm == dropped.Algorithm && k.Target && k.Requested && k.eligible() && !k.HeldFrom.IsZero() && k.Known
@@ -328,7 +332,7 @@ func (d DroppedKey) limits(now time.Time, t Timing) (failing, misuse time.Time) 
 	keyTTL := d.DNSKEY.Hdr.Ttl
 	dsTTL := seconds(max(d.DSTTL, t.DSTTL))
 	if d.Signed {
-		failing = replaced.Add(seconds(max(t.MaxTTL, keyTTL)))
+		failing = replaced.Add(seconds(t.recordTTL(keyTTL)))
 	}
 	if d.Severed {
 		failing = latest(failing, latest(replaced.Add(seconds(keyTTL)), gone.Add(dsTTL)))

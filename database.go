@@ -504,7 +504,8 @@ func (s *Server) RefreshAt(origin string) time.Time {
 }
 
 // Resign obtains the latest policy, advances the SOA and commits a signed
-// generation. Supply the view revision used to schedule this change.
+// generation. Supply the view revision used to schedule this change. It
+// returns ErrSignalInput for a stored input with apex CDS or CDNSKEY records.
 func (s *Server) Resign(ctx context.Context, expected uint64, actor, origin string) error {
 	if s.db == nil {
 		return ErrZone
@@ -528,7 +529,8 @@ func (s *Server) Resign(ctx context.Context, expected uint64, actor, origin stri
 			break
 		}
 	}
-	return s.commit(ctx, expected, actor, ZoneConfig{Origin: name, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
+	err = s.commit(ctx, expected, actor, ZoneConfig{Origin: name, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
+	return zone.stored(err, records)
 }
 
 // Notify sends the current SOA of a zone that offers transfers to one explicitly authorized target.
