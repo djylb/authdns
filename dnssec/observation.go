@@ -34,11 +34,20 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		at = now
 	}
 	applied := !late && o.Applied >= s.Step
-	// While a server publishes an older step, the parent can still follow
-	// its request and return to the content that the evidence denies.
-	complete := o.complete() && applied
+	recent := !late && o.complete()
+	if recent {
+		s.ParentAt = now
+	}
+	// A lagging server still lets us see the parent, but it can lead
+	// the parent back to an older request before withdrawal completes.
+	complete := applied && recent
+	if complete {
+		s.ParentThrough = latest(s.ParentThrough, cacheDeadlines(time.Time{}, now, 0, 0, s.DSTTL).through)
+	}
 	if adopting {
 		s.AdoptedAt = now
+	} else if elapsed(now, s.adoptionDeadline()) {
+		s.AdoptedAt = time.Time{}
 	}
 	restarting := s.AppliedAt.IsZero()
 	confirm(&s.AppliedAt, at, applied, o.Applied < s.Step)
@@ -46,9 +55,6 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		// Restart only outstanding waits. Answers that had already expired
 		// before the interruption cannot reappear in caches.
 		s.inherit(previous.ObservedAt, previous.deadlines())
-	}
-	if complete {
-		s.ParentAt = now
 	}
 	matching, clean := true, true
 	for i := range s.Keys {
@@ -106,7 +112,7 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		confirm(&s.CleanAt, at, complete, !clean)
 	}
 	confirm(&s.ConfirmedAt, at, complete, !matching || s.unverified())
-	return s.track(o, t, at, late, complete)
+	return s.track(o, t, previous.ObservedAt, at, late, complete)
 }
 
 // confirm starts a continuous run only on current and complete evidence.
@@ -123,7 +129,7 @@ func confirm(since *time.Time, at time.Time, establish, refuted bool) {
 // Only a full observation can finish a run of parent evidence. A partial
 // answer can break it, but cannot turn it into proof by the passage of time.
 func (s State) confirmed(start time.Time) bool {
-	return elapsed(s.ParentAt, s.dsDeadline(start))
+	return elapsed(s.ParentThrough, start)
 }
 
 func (s State) unverified() bool {
@@ -141,15 +147,17 @@ func (s State) fresh(now time.Time) bool {
 // increasing it for a newly observed TTL.
 func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 	s.Keys, s.Dropped = slices.Clone(s.Keys), slices.Clone(s.Dropped)
-	s.MaxTTL = max(s.MaxTTL, t.MaxTTL)
 	s.CurrentTTL = max(s.CurrentTTL, t.MaxTTL)
+	if !elapsed(s.ObservedAt, s.deadlines().data) {
+		s.MaxTTL = max(s.MaxTTL, s.CurrentTTL)
+	}
 	if o.Epoch < s.Epoch || o.Epoch == s.Epoch && o.Now.Before(s.ObservedAt) {
 		// What a late observation shows can only add to the risk.
 		s.DSTTL = ttl
 		return s, true
 	}
 	now := o.Now
-	gap := cacheDeadlines(s.ObservedAt, s.ObservedAt, s.keyTTL(), s.MaxTTL, ttl)
+	gap := cacheDeadlines(s.ObservedAt, s.ObservedAt, s.keyTTL(), max(s.MaxTTL, s.CurrentTTL), ttl)
 	epoch := o.Epoch > s.Epoch
 	reset := epoch || !s.ObservedAt.IsZero() && now.After(latest(gap.data, gap.ds))
 	stale := reset || !s.fresh(now)
@@ -162,21 +170,18 @@ func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 			k.Seen = s.anchored(*k)
 			k.PresentAt, k.AbsentAt = time.Time{}, time.Time{}
 		}
-		s.ParentAt, s.ConfirmedAt, s.CleanAt = time.Time{}, time.Time{}, time.Time{}
+		s.ParentAt, s.ParentThrough = time.Time{}, time.Time{}
+		s.ConfirmedAt, s.CleanAt = time.Time{}, time.Time{}
 	}
 	if reset {
 		s.AppliedAt = time.Time{}
 		if !s.AdoptedAt.IsZero() {
-			if s.ObservedAt.Before(s.adoptionDeadline()) {
-				s.AdoptedAt = now
-			} else {
-				s.AdoptedAt = time.Time{}
-			}
+			s.AdoptedAt = now
 		}
 	}
 	for i := range s.Dropped {
 		d := &s.Dropped[i]
-		previous := cacheDeadlines(d.ReplacedAt, d.ReplacedAt, d.DNSKEY.Hdr.Ttl, max(d.MaxTTL, s.MaxTTL), max(d.DSTTL, ttl))
+		previous := cacheDeadlines(d.ReplacedAt, d.ReplacedAt, d.DNSKEY.Hdr.Ttl, d.MaxTTL, d.DSTTL)
 		if epoch || reset && s.ObservedAt.Before(latest(previous.data, previous.ds)) {
 			d.ReplacedAt = time.Time{}
 		}

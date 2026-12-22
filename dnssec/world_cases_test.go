@@ -290,6 +290,11 @@ func TestWorldKeySetOutlivesData(t *testing.T) {
 			w := newWorld(t, 1, worldConfig{tick: 10 * time.Second, keyTTL: 300, dataTTL: 50, dsTTL: 50, keySets: 500 * time.Second, dsValid: 1400 * time.Second})
 			w.lag = 0
 			w.mustChange(w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning))
+			w.tick()
+			want := w.clock().Add(ttl(w.cfg.keyTTL))
+			if w.wait.For != WaitCaches || !w.wait.Until.Equal(want) {
+				t.Fatalf("got %v, want caches until %v", w.wait, want)
+			}
 			w.settle()
 			if name == "algorithm" {
 				w.mustChange(w.key(dns.ECDSAP256SHA256, KeySigning), w.key(dns.ECDSAP256SHA256, ZoneSigning))
@@ -309,8 +314,7 @@ func TestWorldStateOfOtherFormat(t *testing.T) {
 	w.mustChange(w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning))
 	w.settle()
 	old := string(w.stored)
-	old = strings.Replace(old, `"format":2`, `"format":1`, 1)
-	old = strings.ReplaceAll(old, `"requested":true,`, "")
+	old = strings.Replace(old, `"format":3`, `"format":2`, 1)
 	if err := json.Unmarshal([]byte(old), new(State)); !errors.Is(err, ErrFormat) {
 		t.Fatal("accepted a different state format", err)
 	}
@@ -454,18 +458,207 @@ func TestWorldTTLChange(t *testing.T) {
 // Answers issued just before a shorter TTL took effect can outlive the
 // step that served them. Drop must still cover those signatures.
 func TestWorldTTLChangeBeforeDrop(t *testing.T) {
-	w := newWorld(t, 15, caseConfig(10*time.Second, 50))
-	w.lag = 0
-	data := w.key(dns.ED25519, ZoneSigning)
-	w.mustChange(w.key(dns.ED25519, KeySigning), data)
-	w.run(300 * time.Second)
-	w.cfg.dataTTL = 50
-	w.settle()
-	next := w.key(dns.ED25519, ZoneSigning)
-	if err := w.drop(data.DNSKEY, &next); err != nil {
-		t.Fatal(err)
+	for _, when := range []string{"during wait", "after wait"} {
+		t.Run(when, func(t *testing.T) {
+			w := newWorld(t, 15, caseConfig(10*time.Second, 50))
+			w.lag = 0
+			data := w.key(dns.ED25519, ZoneSigning)
+			w.mustChange(w.key(dns.ED25519, KeySigning), data)
+			w.run(300 * time.Second)
+			if when == "after wait" {
+				w.settle()
+				w.run(400 * time.Second)
+				w.cfg.dataTTL = 500
+				w.observe(w.sample())
+				w.tick()
+			}
+			w.cfg.dataTTL = 50
+			w.settle()
+			next := w.key(dns.ED25519, ZoneSigning)
+			if err := w.drop(data.DNSKEY, &next); err != nil {
+				t.Fatal(err)
+			}
+			w.settle()
+		})
 	}
-	w.settle()
+}
+
+// An unsigned interval can be shorter than the life of the last signed
+// key set. The next DS must work with every key set still in caches.
+func TestWorldShorterDNSKEYTTL(t *testing.T) {
+	cfg := caseConfig(10*time.Second, 60)
+	cfg.keyTTL, cfg.dataTTL = 1000, 50
+	for _, source := range []string{"current", "backup"} {
+		t.Run(source, func(t *testing.T) {
+			w := newWorld(t, 21, cfg)
+			w.mustChange(w.key(dns.ED25519, Combined))
+			backup := w.state()
+			w.settle()
+			w.disable()
+			w.settle()
+			if source == "backup" {
+				// The backup still has the DNSKEY TTL of the last signed zone.
+				next, _, err := adoptState(backup, w.published(), w.stamp(w.sample()), w.timing())
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.save(next)
+			}
+			w.cfg.keyTTL = 100
+			w.mustChange(w.key(dns.ED25519, Combined))
+			w.settle()
+		})
+	}
+}
+
+func TestWorldLaggingServerWithBackupKey(t *testing.T) {
+	for _, lag := range []string{"before drop", "after drop"} {
+		t.Run(lag, func(t *testing.T) {
+			w := newWorld(t, 22, caseConfig(10*time.Second, 60))
+			a, b := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+			w.mustChange(a, b, w.key(dns.ED25519, ZoneSigning))
+			w.settle()
+			w.run(200 * time.Second)
+			w.servers[0].frozen = true
+			if lag == "before drop" {
+				w.mustChange(a, b, w.key(dns.ED25519, ZoneSigning))
+				w.run(200 * time.Second)
+			}
+			if err := w.drop(a.DNSKEY, nil); err != nil {
+				t.Fatal(err)
+			}
+			if lag == "after drop" {
+				w.run(200 * time.Second)
+			}
+			e := stateExposure(t, w.state(), w.clock(), w.timing())
+			if e.Parent != ParentAlso || !e.FailUntil.IsZero() || e.Settled {
+				t.Fatalf("the remaining key still validates every answer: %+v", e)
+			}
+			w.settle()
+		})
+	}
+}
+
+// Once every cached answer has the current signatures, an increase in
+// either TTL cannot put older answers back in circulation.
+func TestWorldLongerTTLAfterAdoption(t *testing.T) {
+	for _, record := range []string{"data", "DS"} {
+		t.Run(record, func(t *testing.T) {
+			w := newWorld(t, 23, caseConfig(10*time.Second, 60))
+			k := w.key(dns.ED25519, KeySigning)
+			w.mustChange(k, w.key(dns.ED25519, ZoneSigning))
+			w.settle()
+			if _, err := w.restore(nil); err != nil {
+				t.Fatal(err)
+			}
+			w.run(500 * time.Second)
+			if record == "DS" {
+				w.cfg.dsTTL = 5000
+			} else {
+				w.cfg.dataTTL = 5000
+			}
+			w.observe(w.sample())
+			w.mustChange(k, w.key(dns.ED25519, ZoneSigning))
+			w.manual = true
+			w.pace(1)
+			want := w.clock().Add(ttl(w.cfg.keyTTL))
+			if w.wait.For != WaitCaches || !w.wait.Until.Equal(want) {
+				t.Fatalf("got %v, want only the DNSKEY wait until %v", w.wait, want)
+			}
+		})
+	}
+}
+
+// Raising the DS TTL cannot put previously expired records back in caches.
+func TestWorldLongerDSTTL(t *testing.T) {
+	t.Run("presence", func(t *testing.T) {
+		w := newWorld(t, 24, caseConfig(10*time.Second, 60))
+		a, b := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+		w.mustChange(a, b, w.key(dns.ED25519, ZoneSigning))
+		w.settle()
+		w.run(100 * time.Second)
+		w.cfg.dsTTL = 5000
+		if err := w.drop(a.DNSKEY, nil); err != nil {
+			t.Fatal(err)
+		}
+		e := stateExposure(t, w.state(), w.clock(), w.timing())
+		if e.Parent != ParentAlso || !e.FailUntil.IsZero() {
+			t.Fatalf("lost the backup delegation: %+v", e)
+		}
+	})
+	t.Run("absence", func(t *testing.T) {
+		w := newWorld(t, 25, caseConfig(10*time.Second, 60))
+		w.manual = true
+		a, b := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+		w.foreign(delegation(a), a, b, w.key(dns.ED25519, ZoneSigning))
+		w.follow()
+		w.hold(delegation(a))
+		if _, err := w.adopt(nil); err != nil {
+			t.Fatal(err)
+		}
+		w.hold(delegation(a, b))
+		w.pace(1)
+		w.hold(delegation(a))
+		w.pace(40)
+		w.cfg.dsTTL = 5000
+		next := w.key(dns.ED25519, KeySigning)
+		if err := w.drop(b.DNSKEY, &next); err != nil {
+			t.Fatal(err)
+		}
+		if ds := w.steps[w.head].ds; len(ds) != 1 || !names(&ds[0], &a.DNSKEY, false) {
+			t.Fatalf("requested the successor before its key set propagated: %v", ds)
+		}
+	})
+	t.Run("unknown digest", func(t *testing.T) {
+		w := newWorld(t, 26, caseConfig(10*time.Second, 60))
+		key := w.key(dns.ED25519, Combined)
+		w.mustChange(key)
+		w.settle()
+		w.manual = true
+		ds := delegation(key, key)
+		ds[1].DigestType = 255
+		w.hold(ds)
+		w.pace(1)
+		w.hold(ds[:1])
+		w.pace(7)
+		w.cfg.dsTTL = 5000
+		w.observe(w.sample())
+		if w.wait.For != WaitNothing {
+			t.Fatalf("expired unknown DS blocked progress: %v", w.wait)
+		}
+	})
+}
+
+// A drop record can outlive its failure window while old signatures can
+// still be replayed. New TTLs must not reopen that window.
+func TestWorldLongerTTLAfterDrop(t *testing.T) {
+	for _, role := range []Role{KeySigning, ZoneSigning} {
+		t.Run(role.String(), func(t *testing.T) {
+			w := newWorld(t, 27, caseConfig(10*time.Second, 60))
+			k, z := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning)
+			w.mustChange(k, z)
+			w.settle()
+			old := k
+			if role == ZoneSigning {
+				old = z
+			}
+			next := w.key(dns.ED25519, role)
+			if err := w.drop(old.DNSKEY, &next); err != nil {
+				t.Fatal(err)
+			}
+			w.settle()
+			before := stateExposure(t, w.state(), w.clock(), w.timing())
+			if !w.clock().Before(before.MisuseUntil) || w.clock().Before(before.FailUntil) {
+				t.Fatalf("expected only replay risk: %+v", before)
+			}
+			w.cfg.dataTTL, w.cfg.dsTTL = 5000, 5000
+			w.observe(w.sample())
+			after := stateExposure(t, w.state(), w.clock(), w.timing())
+			if w.wait.For != WaitNothing || after != before {
+				t.Fatalf("TTL increase changed exposure from %+v to %+v, wait %v", before, after, w.wait)
+			}
+		})
+	}
 }
 
 func TestWorldClockStep(t *testing.T) {
@@ -566,10 +759,14 @@ func modelRuns(t *testing.T, start, count uint64, run func(*testing.T, uint64)) 
 }
 
 // TestWorldHistories lets requests, emergencies, restores, clock corrections
-// and unreliable observations follow each other at random.
+// TTL changes and unreliable observations follow each other at random.
 func TestWorldHistories(t *testing.T) {
 	var drops, adoptions, lost, corrections, late atomic.Uint64
+	var dataChanges, keyChanges, dsChanges atomic.Uint64
 	defer func() {
+		if modelSeeds(200) >= 200 && (dataChanges.Load() == 0 || keyChanges.Load() == 0 || dsChanges.Load() == 0) {
+			t.Error("untested TTL changes", dataChanges.Load(), keyChanges.Load(), dsChanges.Load())
+		}
 		if modelSeeds(200) >= 200 && (drops.Load() == 0 || adoptions.Load() == 0 || lost.Load() == 0 || corrections.Load() == 0 || late.Load() == 0) {
 			t.Error("untested operation", drops.Load(), adoptions.Load(), lost.Load(), corrections.Load(), late.Load())
 		}
@@ -607,7 +804,7 @@ func TestWorldHistories(t *testing.T) {
 		for range 5 + w.rng.IntN(6) {
 			w.chaos = w.rng.IntN(2) == 0
 			w.lag = w.rng.IntN(9)
-			operation := w.rng.IntN(10)
+			operation := w.rng.IntN(13)
 			t.Logf("%v operation %d at step %d, %d keys", w.clock().Format(time.DateTime), operation, w.head, len(w.steps[w.head].keys))
 			switch operation {
 			case 0, 1:
@@ -679,6 +876,29 @@ func TestWorldHistories(t *testing.T) {
 			case 7:
 				n := &w.servers[w.rng.IntN(len(w.servers))]
 				n.frozen = !n.frozen
+			case 8, 9:
+				bound, count := &w.cfg.dataTTL, &dataChanges
+				if operation == 9 {
+					bound, count = &w.cfg.dsTTL, &dsChanges
+				}
+				old := *bound
+				*bound = randomTTL(w.rng)
+				if *bound > old {
+					w.observe(w.sample()) // Report the increase before serving it.
+				}
+				if *bound != old {
+					count.Add(1)
+				}
+			case 10:
+				// A signed zone cannot mix DNSKEY TTLs.
+				w.disable()
+				w.settle()
+				old := w.cfg.keyTTL
+				w.cfg.keyTTL = randomTTL(w.rng)
+				w.mustChange(pick()...)
+				if w.cfg.keyTTL != old {
+					keyChanges.Add(1)
+				}
 			default:
 				w.settle()
 			}

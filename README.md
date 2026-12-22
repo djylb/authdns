@@ -263,13 +263,20 @@ parent servers for the largest configured or observed DS TTL.
 
 Report TTL increases before serving longer-lived answers. Lowering a TTL
 cannot shorten a wait already in progress. The next step still has to cover
-the longest-lived answers served by the previous one. Store the result of
-every `Advance`, even when `Step` stays the same.
+the longest-lived answers served by the previous one, including a DNSKEY
+set cached across an unsigned interval. A longer data or DS TTL can extend
+a pending cache wait. Once `Advance` records that the wait has ended, a
+TTL increase cannot reopen it. Store the result of every `Advance`, even
+when `Step` stays the same.
 
 Set `Observation.Now` to the time at which the answers were collected.
 Observations may arrive late, twice and in any order: one that is older than
 the newest can end a confirmation and starts none. Parent answers start a
 confirmation only when every answering server publishes the current step.
+While a server lags, a complete parent observation still tells `Exposure`
+whether the parent was seen recently. It cannot start or finish a withdrawal
+confirmation.
+
 Whenever the observer's clock is corrected, in either direction, increase
 `Observation.Epoch`, which restarts all waits. After a gap longer than every
 cache lifetime, the next observation also restarts outstanding waits. Obtain
@@ -293,8 +300,12 @@ it assumes that each of them may have signed data, may be missing from cached
 key sets and may have had a DS record. `Takeover.Behind` counts the steps that
 the servers published after the adopted state. Keys that `Drop` removed during
 those steps are no longer on record: keep them out of use yourself until the
-`MisuseUntil` that `Drop` returned. The only accepted state format
-is version 2. On `dnssec.ErrFormat`, adopt the zone from the zero `State`.
+`MisuseUntil` that `Drop` returned.
+
+The only accepted state format is version 3. On `dnssec.ErrFormat`, adopt
+the zone from the zero `State`. When adopting, include the lifetimes of
+answers still in circulation in `Timing`, including any older DNSKEY sets
+in `MaxTTL` and older DS records in `DSTTL`.
 
 `Adopt` returns `ErrKey` when a server still publishes a key that the state
 records as dropped. Usually that server is behind the step which removed the

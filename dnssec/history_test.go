@@ -63,7 +63,7 @@ func (m *whiteBox) misdate() {
 	state := m.state
 	state.Keys = slices.Clone(state.Keys)
 	state.Dropped = slices.Clone(state.Dropped)
-	times := []*time.Time{&state.AppliedAt, &state.ConfirmedAt, &state.ObservedAt, &state.ParentAt, &state.CleanAt, &state.AdoptedAt}
+	times := []*time.Time{&state.AppliedAt, &state.ConfirmedAt, &state.ObservedAt, &state.ParentAt, &state.ParentThrough, &state.CleanAt, &state.AdoptedAt}
 	for i := range state.Keys {
 		times = append(times, &state.Keys[i].PresentAt, &state.Keys[i].AbsentAt)
 	}

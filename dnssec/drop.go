@@ -187,7 +187,7 @@ func (s State) drop(k StateKey, kept []StateKey, setsUntil time.Time) DroppedKey
 	// A DS record that has left the caches can be replayed for as long as the
 	// parent's signature is valid (RFC 4035 section 5.3.3), so the record of a
 	// past delegation outlives the dependence of caches on it.
-	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, MaxTTL: s.MaxTTL, DSTTL: s.DSTTL, Delegated: k.Delegated || s.trusted(k, now), GoneAt: k.AbsentAt}
+	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, MaxTTL: s.carryTTL(), DSTTL: s.DSTTL, Delegated: k.Delegated || s.trusted(k, now), GoneAt: k.AbsentAt}
 	// Data fails if it is cached with a signature by this key only and a cached
 	// DS record demands its algorithm.
 	d.Signed = (k.Active.signsData() || k.Prior != CachedNone) && among(s.Keys, func(other StateKey) bool { return s.trusted(other, now) }) &&
@@ -296,12 +296,10 @@ func (s State) dropped(key *dns.DNSKEY) bool {
 }
 
 // track records the progress of dropped keys and forgets harmless ones.
-func (s State) track(o Observation, t Timing, at time.Time, late, complete bool) State {
+func (s State) track(o Observation, t Timing, previous, at time.Time, late, complete bool) State {
 	pending := s.Dropped[:0]
 	for _, d := range s.Dropped {
 		confirm(&d.ReplacedAt, at, !late, o.Applied < d.Step)
-		d.DSTTL = max(d.DSTTL, s.DSTTL)
-		d.MaxTTL = max(d.MaxTTL, t.MaxTTL)
 		seen := slices.ContainsFunc(o.Parent, func(server ParentServer) bool {
 			return server.Known && slices.ContainsFunc(server.DS, func(ds dns.DS) bool {
 				_, possible := compareDS(&ds, &d.DNSKEY)
@@ -313,6 +311,7 @@ func (s State) track(o Observation, t Timing, at time.Time, late, complete bool)
 		if seen && !s.backed(&d.DNSKEY, s.Keys) {
 			d.Severed = true
 		}
+		d = d.withBounds(previous, t.MaxTTL, s.DSTTL)
 		failing, misuse := d.limits(s.ObservedAt, t)
 		if !d.settled() || s.ObservedAt.Before(failing) || s.ObservedAt.Before(misuse) {
 			pending = append(pending, d)
@@ -326,6 +325,19 @@ func (d DroppedKey) settled() bool {
 	return !d.ReplacedAt.IsZero() && (!d.Delegated || !d.GoneAt.IsZero())
 }
 
+// withBounds extends only outstanding cache waits. Once Advance has
+// recorded expiry, new answers cannot carry the old signatures or DS.
+func (d DroppedKey) withBounds(observed time.Time, dataTTL, dsTTL uint32) DroppedKey {
+	cache := cacheDeadlines(d.ReplacedAt, d.GoneAt, d.DNSKEY.Hdr.Ttl, d.MaxTTL, d.DSTTL)
+	if !elapsed(observed, cache.data) {
+		d.MaxTTL = max(d.MaxTTL, dataTTL)
+	}
+	if !elapsed(observed, cache.ds) {
+		d.DSTTL = max(d.DSTTL, dsTTL)
+	}
+	return d
+}
+
 // limits assumes that whatever is missing happens now.
 func (d DroppedKey) limits(now time.Time, t Timing) (failing, misuse time.Time) {
 	replaced, gone := d.ReplacedAt, d.GoneAt
@@ -335,7 +347,7 @@ func (d DroppedKey) limits(now time.Time, t Timing) (failing, misuse time.Time) 
 	if gone.IsZero() {
 		gone = now
 	}
-	cache := cacheDeadlines(replaced, gone, d.DNSKEY.Hdr.Ttl, max(d.MaxTTL, t.MaxTTL), max(d.DSTTL, t.DSTTL))
+	cache := cacheDeadlines(replaced, gone, d.DNSKEY.Hdr.Ttl, d.MaxTTL, d.DSTTL)
 	if d.Signed {
 		failing = cache.data
 	}
@@ -379,6 +391,7 @@ func (s State) exposure(now time.Time, t Timing) Exposure {
 		if d.Delegated && !s.fresh(now) {
 			d.GoneAt, d.Severed = time.Time{}, true
 		}
+		d = d.withBounds(s.ObservedAt, t.MaxTTL, t.DSTTL)
 		failing, misuse := d.limits(now, t)
 		e.FailUntil, e.MisuseUntil = latest(e.FailUntil, failing), latest(e.MisuseUntil, misuse)
 		e.Settled = e.Settled && d.settled()

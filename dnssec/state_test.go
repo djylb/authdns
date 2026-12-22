@@ -258,7 +258,7 @@ func (m *whiteBox) checkTimes(next State, now time.Time) {
 			}
 		}
 	}
-	check(next.ObservedAt, next.ParentAt, next.AppliedAt, next.ConfirmedAt, next.CleanAt, next.AdoptedAt)
+	check(next.ObservedAt, next.ParentAt, next.ParentThrough, next.AppliedAt, next.ConfirmedAt, next.CleanAt, next.AdoptedAt)
 	for _, k := range next.Keys {
 		check(k.PresentAt, k.AbsentAt)
 	}

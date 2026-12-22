@@ -121,7 +121,7 @@ type worldNode struct {
 }
 
 type servedStep struct {
-	last, dataUntil time.Time
+	last, keysUntil, dataUntil time.Time
 }
 
 type servedDS struct {
@@ -154,12 +154,13 @@ func newWorld(t *testing.T, seed uint64, cfg worldConfig) *world {
 
 // randomConfig varies the order of the three TTLs and of the signature validities.
 func randomConfig(rng *rand.Rand) worldConfig {
-	ttl := func() uint32 { return uint32(20 + 10*rng.IntN(29)) }
 	return worldConfig{
-		tick: 10 * time.Second, keyTTL: ttl(), dataTTL: ttl(), dsTTL: ttl(),
+		tick: 10 * time.Second, keyTTL: randomTTL(rng), dataTTL: randomTTL(rng), dsTTL: randomTTL(rng),
 		keySets: time.Duration(300+100*rng.IntN(5)) * time.Second, dsValid: time.Duration(300+100*rng.IntN(9)) * time.Second,
 	}
 }
+
+func randomTTL(rng *rand.Rand) uint32 { return uint32(20 + 10*rng.IntN(29)) }
 
 func (w *world) clock() time.Time { return w.now.Add(w.skew) }
 
@@ -285,6 +286,11 @@ func (w *world) tick() {
 		if until := w.now.Add(ttl(w.cfg.dataTTL)); until.After(answer.dataUntil) {
 			answer.dataUntil = until
 		}
+		// Negative answers have the TTL of ordinary data.
+		answer.keysUntil = answer.dataUntil
+		if keys := w.steps[n.step].keys; len(keys) != 0 {
+			answer.keysUntil = w.now.Add(ttl(keys[0].DNSKEY.Hdr.Ttl))
+		}
 		w.answered[n.step] = answer
 	}
 	for i := range w.parents {
@@ -293,6 +299,13 @@ func (w *world) tick() {
 			// A parent server follows the request of any one server,
 			// also of one that is behind.
 			w.sync(n, func() { n.ds = w.steps[w.servers[w.rng.IntN(len(w.servers))].step].ds })
+		}
+		// The parent chooses its own TTL, even for an older request.
+		if len(n.ds) > 0 && n.ds[0].Hdr.Ttl != w.cfg.dsTTL {
+			n.ds = slices.Clone(n.ds)
+			for j := range n.ds {
+				n.ds[j].Hdr.Ttl = w.cfg.dsTTL
+			}
 		}
 		w.delegated[fmt.Sprint(n.ds)] = servedDS{last: w.now, records: n.ds}
 	}
@@ -455,7 +468,7 @@ func ttl(seconds uint32) time.Duration { return time.Duration(seconds) * time.Se
 // and is signed by a key that a replayed DS record names.
 func (w *world) forges(key *dns.DNSKEY) bool {
 	for _, served := range w.delegated {
-		if !within(served.last, max(w.cfg.dsValid, ttl(w.cfg.dsTTL)), w.now) {
+		if len(served.records) == 0 || !within(served.last, max(w.cfg.dsValid, ttl(served.records[0].Hdr.Ttl)), w.now) {
 			continue
 		}
 		trusted := func(k *dns.DNSKEY) bool {
@@ -466,7 +479,7 @@ func (w *world) forges(key *dns.DNSKEY) bool {
 		}
 		for step, answer := range w.answered {
 			set := w.steps[step].keys
-			if within(answer.last, max(w.cfg.keySets, ttl(w.cfg.keyTTL)), w.now) &&
+			if (within(answer.last, w.cfg.keySets, w.now) || w.now.Before(answer.keysUntil)) &&
 				slices.ContainsFunc(set, func(k Key) bool { return k.DNSKEY.PublicKey == key.PublicKey }) &&
 				slices.ContainsFunc(set, func(k Key) bool { return signsKeys(k.Role) && trusted(&k.DNSKEY) }) {
 				return true
@@ -486,16 +499,11 @@ func (w *world) judge() {
 		w.t.Fatal(err)
 	}
 	for id, served := range w.delegated {
-		if len(served.records) == 0 || !within(served.last, ttl(w.cfg.dsTTL), w.now) {
+		if len(served.records) == 0 || !within(served.last, ttl(served.records[0].Hdr.Ttl), w.now) {
 			continue
 		}
 		for published, answer := range w.answered {
-			until := answer.last.Add(ttl(w.cfg.keyTTL))
-			if len(w.steps[published].keys) == 0 {
-				// The denial of the key set has the TTL of ordinary data.
-				until = answer.dataUntil
-			}
-			if !w.now.Before(until) {
+			if !w.now.Before(answer.keysUntil) {
 				continue
 			}
 			for signed, data := range w.answered {
@@ -630,7 +638,21 @@ func (w *world) adopt(backup []byte) (uint64, error) {
 		}
 	}
 	keys := w.published()
-	next, behind, err := adoptState(s, keys, w.stamp(w.sample()), w.timing())
+	// The backup can predate a TTL change. Supply bounds for answers
+	// still in circulation that a new coordinator cannot know about.
+	timing := w.timing()
+	remaining := func(until time.Time) uint32 {
+		return uint32(max(0, until.Sub(w.now)/time.Second))
+	}
+	for _, a := range w.answered {
+		timing.MaxTTL = max(timing.MaxTTL, remaining(a.dataUntil), remaining(a.keysUntil))
+	}
+	for _, d := range w.delegated {
+		if len(d.records) != 0 {
+			timing.DSTTL = max(timing.DSTTL, remaining(d.last.Add(ttl(d.records[0].Hdr.Ttl))))
+		}
+	}
+	next, behind, err := adoptState(s, keys, w.stamp(w.sample()), timing)
 	if err != nil {
 		return 0, err
 	}

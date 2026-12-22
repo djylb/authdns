@@ -123,9 +123,12 @@ type StateKey struct {
 type State struct {
 	// ObservedAt is the latest Observation.Now of the clock epoch. It is the
 	// present for all waits. ParentAt is the latest complete parent
-	// observation taken with the answering servers up to date.
+	// observation in this epoch, even while a server lags.
 	ObservedAt time.Time `json:"observedAt"`
 	ParentAt   time.Time `json:"parentAt"`
+	// ParentThrough is the latest start of a parent confirmation whose
+	// cache wait has finished. A longer TTL cannot undo that evidence.
+	ParentThrough time.Time `json:"parentThrough"`
 	// CleanAt starts the wait for the last unverifiable DS to expire.
 	CleanAt time.Time  `json:"cleanAt"`
 	Keys    []StateKey `json:"keys"`
@@ -139,8 +142,9 @@ type State struct {
 	ConfirmedAt time.Time `json:"confirmedAt"`
 	// AdoptedAt starts the wait for delegations withdrawn before takeover.
 	AdoptedAt time.Time `json:"adoptedAt"`
-	// MaxTTL bounds data still in circulation at this step. CurrentTTL is
-	// the largest bound reported during this publication.
+	// MaxTTL bounds the wait for earlier data and key sets. CurrentTTL
+	// is the largest data TTL reported during this publication, including
+	// increases after the wait ended.
 	MaxTTL     uint32 `json:"maxTtl"`
 	CurrentTTL uint32 `json:"currentTtl"`
 	// Step increases whenever the published keys or signals change.
@@ -412,7 +416,7 @@ func (s State) Advance(o Observation, t Timing) (State, Wait, error) {
 
 // stateFormat is the number of the stored form. It changes whenever a
 // State of the previous form would be read with another meaning.
-const stateFormat = 2
+const stateFormat = 3
 
 type storedState State
 
@@ -459,11 +463,7 @@ func (s State) publish(next State) State {
 	}) {
 		next.Step++
 		next.AppliedAt = time.Time{}
-		// Even when all earlier answers expired, the last answer issued
-		// by this step can still carry its longest TTL into the next.
-		if elapsed(s.ObservedAt, s.deadlines().data) {
-			next.MaxTTL = s.CurrentTTL
-		}
+		next.MaxTTL = s.carryTTL()
 		next.CurrentTTL = 0
 	} else {
 		// Completing a phase without changing publication keeps the same

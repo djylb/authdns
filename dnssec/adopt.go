@@ -66,7 +66,7 @@ func (s State) Adopt(keys []Key, o Observation, t Timing) (State, Takeover, erro
 	}
 	// The times of s stay comparable only for its dropped keys. Everything
 	// else starts with this observation.
-	next := State{Dropped: s.Dropped, Step: highest + 1, DSTTL: s.DSTTL, Epoch: s.Epoch, UnknownDS: s.unverified(), MaxTTL: s.MaxTTL}
+	next := State{Dropped: s.Dropped, Step: highest + 1, DSTTL: s.DSTTL, Epoch: s.Epoch, UnknownDS: s.unverified(), MaxTTL: s.carryTTL()}
 	published := make([]dns.RR, len(keys))
 	for i := range keys {
 		key := &keys[i]
