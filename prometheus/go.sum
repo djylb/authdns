@@ -6,8 +6,8 @@ github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQ
 github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
 github.com/dchest/siphash v1.2.3 h1:QXwFc8cFOR2dSa/gE6o/HokBMWtLUaNDVd+22aKHeEA=
 github.com/dchest/siphash v1.2.3/go.mod h1:0NvQU092bT0ipiFN++/rXm69QG9tVxLAlQHIXMPAkHc=
-github.com/djylb/authdns v0.0.0-20261222003923-e063de411ea4 h1:3LC1kEpwmY6VVbnPS2Y2lvJ48cz7yYpiHU0Ba0q5cmY=
-github.com/djylb/authdns v0.0.0-20261222003923-e063de411ea4/go.mod h1:nnbWiqavfDmSDFP2noQuTOypC4l3o7M2ezEwsVAFItw=
+github.com/djylb/authdns v0.0.0-20261222042236-ab9bedc8f324 h1:vXhtzAJIFkfrl/wIXCNgZ1Xdw8n16ipw7ykgyn4uRkU=
+github.com/djylb/authdns v0.0.0-20261222042236-ab9bedc8f324/go.mod h1:nnbWiqavfDmSDFP2noQuTOypC4l3o7M2ezEwsVAFItw=
 github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 h1:y+H0cF+IiOpbTedOh9hi22HRVXmqa3sqBdChwgFkISE=
 github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
