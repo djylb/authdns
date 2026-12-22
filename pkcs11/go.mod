@@ -3,7 +3,7 @@ module github.com/djylb/authdns/pkcs11
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261222042236-ab9bedc8f324
+	github.com/djylb/authdns v0.0.0-20261222105800-da458c01bf03
 	github.com/eclipse-keypont/crypto11 v1.6.8
 	github.com/miekg/dns v1.1.74
 )
