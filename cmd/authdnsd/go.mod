@@ -3,9 +3,9 @@ module github.com/djylb/authdns/cmd/authdnsd
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261222042320-17679a4e964c
-	github.com/djylb/authdns/management v0.0.0-20261222042320-17679a4e964c
-	github.com/djylb/authdns/sqlite v0.0.0-20261222042320-17679a4e964c
+	github.com/djylb/authdns v0.0.0-20261222105800-da458c01bf03
+	github.com/djylb/authdns/management v0.0.0-20261222122524-0fc7fb57d6a7
+	github.com/djylb/authdns/sqlite v0.0.0-20261222122524-0fc7fb57d6a7
 	github.com/miekg/dns v1.1.74
 )
 
