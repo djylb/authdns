@@ -228,14 +228,19 @@ in the zone, or serve its published default from a wrapping resolver.
 ### Accept address updates over HTTP
 
 `ddns.NewHandler` implements dyndns2 at `/nic/update` and `/v3/update`. It calls
-your function once per request, with all host names, and writes one result
-line for each of them. The function authorizes the credential and commits.
+your function once per request with all valid host names and writes one result
+line for each name sent. The function authorizes the credential and commits.
+A malformed name or address only affects its own line.
 
-- `myip` and `myipv6` take addresses or prefixes such as `2001:db8::/56`. An
-  omitted family or `preserve` leaves the records alone. An empty `myipv6`
-  asks to clear IPv6.
-- Without any address, the sender's address is used and marked `FromClient`.
-  Behind a proxy, supply it and the encryption state through `Options.Client`.
+- IPv4 comes from `myip`, `myipv4` or `ip`, and IPv6 from `myipv6`, `ipv6`, `myip`
+  or `ip`, in this order. Lists may mix families in `myip` and `ip`. A network
+  such as `2001:db8::/56` replaces only the network part.
+- `myipv4:nas.example.com=192.0.2.4` overrides the general value for one name.
+- Each family is reported as `Absent`, `Blank`, `Empty`, `Preserve` or `Set`. The
+  comments of these states recommend a reading. A plain `myipv6=` can mean a
+  deletion or a router without IPv6, and the request does not tell which.
+- `Request.SenderAddress` tells when to use the sender's address. Behind a
+  proxy, supply it and the encryption state through `Options.Client`.
 - `offline=YES` sets `Request.Offline`. Obsolete and unknown parameters are
   ignored.
 - Set `ParameterCredentials` for clients that can only send `username` and

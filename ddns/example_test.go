@@ -12,12 +12,12 @@ func ExampleNewHandler() {
 	handler, err := ddns.NewHandler(ddns.Options{}, func(_ context.Context, request ddns.Request) []ddns.Result {
 		// Check the credential for every name and family, then commit all names
 		// in one transaction. This stand-in owns a single name.
-		results := make([]ddns.Result, len(request.Hostnames))
-		for i, name := range request.Hostnames {
+		results := make([]ddns.Result, len(request.Hosts))
+		for i, host := range request.Hosts {
 			switch {
 			case request.Credential.Secret != "record-token":
 				results[i].Code = ddns.BadAuth
-			case name != "nas.example.test.":
+			case host.Name != "nas.example.test.":
 				results[i].Code = ddns.NoHost
 			default:
 				results[i].Code = ddns.Good
