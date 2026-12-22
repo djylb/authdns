@@ -263,7 +263,8 @@ func DefaultHealthPolicy() HealthPolicy {
 // HealthState is an endpoint-and-address-generation state, persisted by the
 // caller. Do not transfer it to a different IP or a newly configured listener.
 // RemoteFailure prevents a self-only report from recovering a failure that
-// was independently confirmed outside the endpoint.
+// was independently confirmed outside the endpoint, even after its evidence
+// has expired.
 type HealthState struct {
 	Availability
 	LastSampleAt      int64
@@ -279,7 +280,9 @@ type HealthState struct {
 // whose observation timestamp is at least SampleSpacing beyond the previous
 // counted sample. Ticks, duplicate packets, stale old quorums and report
 // delivery bursts therefore cannot manufacture consecutive failures.
-// Down latches through loss of evidence; only a successful recovery clears it.
+// A sample that supports the state renews FreshUntil. Without one the state
+// becomes Unknown at that deadline. An expired failure leaves no last-good
+// grace, and Up still requires the full recovery.
 func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy) (HealthState, error) {
 	if now < 0 || now < previous.LastNow || p.Failures == 0 || p.Successes == 0 || p.SampleSpacing <= 0 || p.HoldDown < 0 || p.LastGoodFor < p.SampleSpacing {
 		return previous, ErrHealthPolicy
@@ -289,7 +292,10 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 	}
 	next := previous
 	next.LastNow = now
-	if next.State == Up && now >= next.FreshUntil {
+	if next.State != Unknown && next.At(now) == Unknown {
+		if next.State == Down {
+			next.LastGoodUntil = 0
+		}
 		next.State = Unknown
 	}
 	if sample.State == Unknown || sample.At > now || sample.Until <= now {
@@ -312,11 +318,11 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 		if next.Failures < p.Failures {
 			next.Failures++
 		}
-		if next.Failures >= p.Failures {
+		if next.Failures >= p.Failures || next.State == Down {
 			if next.State != Down {
 				next.HoldUntil = now + p.HoldDown
 			}
-			next.State = Down
+			next.State, next.FreshUntil = Down, sample.Until
 			if !sample.SelfOnly {
 				next.RemoteFailure = true
 			}
@@ -324,7 +330,7 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 		return next, nil
 	}
 	next.Failures = 0
-	if next.State == Down && next.RemoteFailure && sample.SelfOnly {
+	if next.RemoteFailure && sample.SelfOnly {
 		next.Successes = 0
 		return next, nil
 	}

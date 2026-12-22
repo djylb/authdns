@@ -60,6 +60,13 @@ type Options struct {
 	// clients that cannot send an Authorization header, which takes precedence.
 	// URLs are often logged; exclude the query string of these paths.
 	ParameterCredentials bool
+	// Observe, if set, is called once per request when its outcome is known, to
+	// show or count failed attempts, and before the response is written. The
+	// credential in request is unverified and its Secret is always empty; a
+	// misconfigured client may still have sent a secret as the user name. With an error, which is a *RequestError, the
+	// request was rejected as a whole and holds only what could be read. The
+	// results belong to request.Hosts and are nil if ApplyFunc was not called.
+	Observe func(ctx context.Context, request Request, results []Result, err error)
 }
 
 // Scheme tells how a request carried its credential.
@@ -95,6 +102,7 @@ const (
 	// Empty means a parameter with an empty value. With Change.PerName it is a
 	// wish to delete the records of the family. With Change.Shared only, as in
 	// "myip=", older clients ask for the sender's address; treat it as Absent.
+	// Like Blank, a Shared Empty is reported only if no later parameter decides.
 	//
 	// A plain "myipv6=" is ambiguous. Some services define it as a deletion, and
 	// a router template sends the same bytes when it has no IPv6 address. The
@@ -128,11 +136,58 @@ type Host struct {
 	IPv4, IPv6 Change
 }
 
+// Reason tells what is wrong with a request or with one of its host names. The
+// values are stable.
+type Reason string
+
+// Reasons to reject a request as a whole or, for the last four, one host name.
+const (
+	ReasonPath         Reason = "path"
+	ReasonMethod       Reason = "method"
+	ReasonNotEncrypted Reason = "not-encrypted"
+	// ReasonUnauthenticated means that the request has no credential.
+	ReasonUnauthenticated Reason = "unauthenticated"
+	// ReasonAuthorization means that the credential is malformed or incomplete.
+	ReasonAuthorization Reason = "malformed-authorization"
+	ReasonTooLarge      Reason = "too-large"
+	ReasonEncoding      Reason = "encoding"
+	ReasonOffline       Reason = "bad-offline"
+	ReasonNoHostname    Reason = "no-hostname"
+	// ReasonRepeated means that a parameter with a single value occurs twice.
+	ReasonRepeated Reason = "repeated"
+	ReasonHostname Reason = "bad-hostname"
+	ReasonAddress  Reason = "bad-address"
+	// ReasonConflict means that a list has an address besides "preserve", or a
+	// network besides another address.
+	ReasonConflict Reason = "conflict"
+)
+
+// RequestError describes a rejected request or host name.
+type RequestError struct {
+	// Code is the answer to the client.
+	Code   Code
+	Reason Reason
+	// Parameter is the name of the parameter at fault, if there is one, without
+	// a host suffix.
+	Parameter string
+	// Value is the malformed value, as untrusted text. It is empty for a
+	// credential and for ReasonRepeated.
+	Value string
+}
+
+// Error names the reason and the parameter, but no text from the request.
+func (e *RequestError) Error() string {
+	if e.Parameter == "" {
+		return "ddns: rejected request: " + string(e.Reason)
+	}
+	return "ddns: rejected request: " + string(e.Reason) + " (" + e.Parameter + ")"
+}
+
 // Rejection is a host name that is malformed or has a malformed address.
 type Rejection struct {
 	// Name is untrusted text from the request.
 	Name string
-	Code Code
+	Err  *RequestError
 }
 
 // Request is a parsed protocol request; it conveys no permission to write.
@@ -253,58 +308,79 @@ func connectionClient(r *http.Request) Client {
 }
 
 // Parse validates request syntax and extracts credentials without checking them.
-// The empty Code denotes success. Any other code rejects the request as a whole.
-// A malformed host name or address only moves the names it applies to into
-// Request.Rejected. Obsolete and unknown parameters are ignored.
+// An error is a *RequestError that rejects the request as a whole, or ErrConfig.
+// With the former, the Request still holds what could be read, for diagnosis
+// only; its Credential has no Secret. A malformed host name or address only moves
+// the names it applies to into Request.Rejected. Obsolete and unknown parameters
+// are ignored.
 //
 // IPv4 addresses come from myip, myipv4 or ip, and IPv6 addresses from myipv6,
 // ipv6, myip or ip. The first parameter that says something about the family
-// decides. Any of them can be limited to one or more hosts, as in
+// decides; blank items and an empty myip or ip only count if nothing else does.
+// Any parameter can be limited to one or more hosts, as in
 // "myipv4:nas.example.com=192.0.2.4"; that precedes the general ones and adds
 // the host to the request.
-func Parse(r *http.Request, options Options) (Request, Code) {
+func Parse(r *http.Request, options Options) (Request, error) {
 	options, err := normalize(options)
 	if err != nil || r == nil || r.URL == nil {
-		return Request{}, BadAgent
+		return Request{}, ErrConfig
 	}
+	request, rejected := parse(r, options)
+	if rejected != nil {
+		return request, rejected
+	}
+	return request, nil
+}
+
+// parse reads as much as it can and returns the first error.
+func parse(r *http.Request, options Options) (Request, *RequestError) {
+	request := Request{Client: options.Client(r)}
+	request.Client.Address = request.Client.Address.Unmap()
 	if !slices.Contains(options.Paths, r.URL.Path) || r.URL.RawPath != "" {
-		return Request{}, BadAgent
+		return request, &RequestError{Code: BadAgent, Reason: ReasonPath}
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		return Request{}, BadAgent
+		return request, &RequestError{Code: BadAgent, Reason: ReasonMethod}
 	}
-	client := options.Client(r)
-	client.Address = client.Address.Unmap()
-	if options.RequireEncrypted && !client.Encrypted {
-		return Request{}, BadAgent
+	var failures []*RequestError
+	check := func(err *RequestError) {
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+	if options.RequireEncrypted && !request.Client.Encrypted {
+		check(&RequestError{Code: BadAgent, Reason: ReasonNotEncrypted})
 	}
 	inHeader := len(r.Header.Values("Authorization")) != 0
 	if !inHeader && !options.ParameterCredentials {
-		return Request{}, BadAuth
+		check(&RequestError{Code: BadAuth, Reason: ReasonUnauthenticated})
 	}
-	values, ok := parameters(r, options.MaxBytes)
-	if !ok {
-		return Request{}, BadAgent
-	}
-	request := Request{Client: client}
+	values, err := parameters(r, options.MaxBytes)
+	check(err)
 	if inHeader {
-		request.Credential, ok = headerCredential(r, options.MaxBytes)
-	} else {
-		request.Credential, ok = parameterCredential(values)
+		request.Credential, err = headerCredential(r, options.MaxBytes)
+		check(err)
 	}
-	if !ok {
-		return Request{}, BadAuth
+	if values != nil {
+		if !inHeader && options.ParameterCredentials {
+			request.Credential, err = parameterCredential(values)
+			check(err)
+		}
+		request.Offline, err = parseOffline(values)
+		check(err)
+		check(request.parseHosts(values))
 	}
-	if request.Offline, ok = parseOffline(values); !ok {
-		return Request{}, BadAgent
+	if len(failures) != 0 {
+		request.Credential.Secret = ""
+		return request, failures[0]
 	}
-	return request, request.parseHosts(values)
+	return request, nil
 }
 
-func headerCredential(r *http.Request, limit int64) (Credential, bool) {
+func headerCredential(r *http.Request, limit int64) (Credential, *RequestError) {
 	headers := r.Header.Values("Authorization")
 	if len(headers) != 1 || int64(len(headers[0])) > limit {
-		return Credential{}, false
+		return Credential{}, malformedCredential("")
 	}
 	if username, secret, ok := r.BasicAuth(); ok {
 		return credential(Basic, username, secret)
@@ -313,56 +389,70 @@ func headerCredential(r *http.Request, limit int64) (Credential, bool) {
 	if len(parts) == 2 && strings.EqualFold(parts[0], string(Bearer)) {
 		return credential(Bearer, "", parts[1])
 	}
-	return Credential{}, false
+	return Credential{}, malformedCredential("")
 }
 
-func parameterCredential(values url.Values) (Credential, bool) {
+func parameterCredential(values url.Values) (Credential, *RequestError) {
 	username, ok := single(values, "username")
 	if !ok {
-		return Credential{}, false
+		return Credential{}, malformedCredential("username")
 	}
 	secret, ok := single(values, "password")
 	if !ok {
-		return Credential{}, false
+		return Credential{Scheme: Parameters, Username: username}, malformedCredential("password")
+	}
+	if !values.Has("password") {
+		return Credential{Scheme: Parameters, Username: username}, &RequestError{Code: BadAuth, Reason: ReasonUnauthenticated, Parameter: "password"}
 	}
 	return credential(Parameters, username, secret)
 }
 
-func credential(scheme Scheme, username, secret string) (Credential, bool) {
+func credential(scheme Scheme, username, secret string) (Credential, *RequestError) {
+	out := Credential{Scheme: scheme, Username: username, Secret: secret}
 	if secret == "" || strings.ContainsAny(username+secret, "\x00\r\n") {
-		return Credential{}, false
+		return out, malformedCredential("")
 	}
-	return Credential{Scheme: scheme, Username: username, Secret: secret}, true
+	return out, nil
 }
 
-func parameters(r *http.Request, limit int64) (url.Values, bool) {
+func malformedCredential(parameter string) *RequestError {
+	return &RequestError{Code: BadAuth, Reason: ReasonAuthorization, Parameter: parameter}
+}
+
+// parameters returns the query and form values, or nil with an error.
+func parameters(r *http.Request, limit int64) (url.Values, *RequestError) {
+	encoding := &RequestError{Code: BadAgent, Reason: ReasonEncoding}
+	size := &RequestError{Code: BadAgent, Reason: ReasonTooLarge}
 	limit -= int64(len(r.URL.RawQuery))
 	if limit < 0 {
-		return nil, false
+		return nil, size
 	}
 	values, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return nil, false
+		return nil, encoding
 	}
 	if r.Method != http.MethodPost {
-		return values, true
+		return values, nil
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/x-www-form-urlencoded" || r.Body == nil {
-		return nil, false
+		return nil, encoding
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, min(limit, math.MaxInt64-1)+1))
-	if err != nil || int64(len(body)) > limit {
-		return nil, false
+	if err != nil {
+		return nil, encoding
+	}
+	if int64(len(body)) > limit {
+		return nil, size
 	}
 	form, err := url.ParseQuery(string(body))
 	if err != nil {
-		return nil, false
+		return nil, encoding
 	}
 	for key, list := range form {
 		values[key] = append(values[key], list...)
 	}
-	return values, true
+	return values, nil
 }
 
 // single returns the only value of a parameter, or "" if it is absent.
@@ -377,6 +467,8 @@ func single(values url.Values, key string) (value string, ok bool) {
 		return "", false
 	}
 }
+
+const hostnameParameter = "hostname"
 
 // parameter is one address parameter. A shared one holds both families.
 type parameter struct {
@@ -396,47 +488,63 @@ func isAddressParameter(name string) bool {
 	return slices.ContainsFunc(parameters4, match) || slices.ContainsFunc(parameters6, match)
 }
 
-// reading is what one group of parameters says about both families.
-type reading struct {
-	v4, v6   Change
-	ok4, ok6 bool
+// finding is what a group of parameters says about one family.
+type finding struct {
+	err    *RequestError
+	change Change
 }
+
+// or returns f, unless it says nothing and the more general finding does.
+func (f finding) or(general finding) finding {
+	if f.err != nil || f.change.State > Blank || general.err == nil && general.change.State == Absent {
+		return f
+	}
+	return general
+}
+
+// reading is what one group of parameters says about both families.
+type reading struct{ v4, v6 finding }
 
 func read(values url.Values, perName bool) reading {
-	var out reading
-	out.v4, out.ok4 = findChange(values, parameters4, true, perName)
-	out.v6, out.ok6 = findChange(values, parameters6, false, perName)
-	return out
+	return reading{
+		v4: findChange(values, parameters4, true, perName),
+		v6: findChange(values, parameters6, false, perName),
+	}
 }
 
-// findChange returns what the first parameter that mentions a family says.
-func findChange(values url.Values, parameters []parameter, ipv4, perName bool) (Change, bool) {
+// findChange returns what the first parameter that decides about a family says.
+// Without one it returns a shared empty value or else a blank item, if any.
+func findChange(values url.Values, parameters []parameter, ipv4, perName bool) finding {
+	var weak Change
 	for _, p := range parameters {
 		list := values[p.name]
 		if len(list) == 0 {
 			continue
 		}
 		if len(list) > 1 {
-			return Change{}, false
+			return finding{err: &RequestError{Code: BadAgent, Reason: ReasonRepeated, Parameter: p.name}}
 		}
-		change, ok := parseChange(list[0], ipv4, p.shared)
-		if !ok {
-			return Change{}, false
+		change, reason := parseChange(list[0], ipv4, p.shared)
+		if reason != "" {
+			return finding{err: &RequestError{Code: BadAgent, Reason: reason, Parameter: p.name, Value: list[0]}}
 		}
-		if change.State != Absent {
-			change.Shared, change.PerName = p.shared, perName
-			return change, true
+		change.Shared, change.PerName = p.shared, perName
+		if change.State > Empty || change.State == Empty && !p.shared {
+			return finding{change: change}
+		}
+		if change.State > weak.State {
+			weak = change
 		}
 	}
-	return Change{}, true
+	return finding{change: weak}
 }
 
 // parseChange reads one value for one family. It is Absent if a shared value
 // only has addresses of the other family. An address together with "preserve",
 // or a network together with another address, is contradictory.
-func parseChange(value string, ipv4, shared bool) (Change, bool) {
+func parseChange(value string, ipv4, shared bool) (Change, Reason) {
 	if strings.TrimSpace(value) == "" {
-		return Change{State: Empty}, true
+		return Change{State: Empty}, ""
 	}
 	var change Change
 	var preserve, blank, network bool
@@ -452,13 +560,10 @@ func parseChange(value string, ipv4, shared bool) (Change, bool) {
 			continue
 		}
 		prefix, ok := parsePrefix(item)
-		if !ok {
-			return Change{}, false
+		if !ok || !shared && prefix.Addr().Is4() != ipv4 {
+			return Change{}, ReasonAddress
 		}
 		if prefix.Addr().Is4() != ipv4 {
-			if !shared {
-				return Change{}, false
-			}
 			continue
 		}
 		if _, exists := seen[prefix]; !exists {
@@ -469,22 +574,24 @@ func parseChange(value string, ipv4, shared bool) (Change, bool) {
 	}
 	switch {
 	case len(change.Prefixes) != 0:
+		if preserve || network && len(change.Prefixes) != 1 {
+			return Change{}, ReasonConflict
+		}
 		change.State = Set
-		return change, !preserve && (!network || len(change.Prefixes) == 1)
 	case preserve:
 		change.State = Preserve
 	case blank:
 		change.State = Blank
 	}
-	return change, true
+	return change, ""
 }
 
 // parseHosts fills Hosts, Rejected and lines. Each distinct name gets one entry,
 // and each name of the hostname parameter one response line.
-func (r *Request) parseHosts(values url.Values) Code {
-	value, ok := single(values, "hostname")
+func (r *Request) parseHosts(values url.Values) *RequestError {
+	value, ok := single(values, hostnameParameter)
 	if !ok {
-		return BadAgent
+		return &RequestError{Code: BadAgent, Reason: ReasonRepeated, Parameter: hostnameParameter}
 	}
 	names := hostItems(value)
 	overrides := make(map[string]url.Values)
@@ -509,7 +616,7 @@ func (r *Request) parseHosts(values url.Values) Code {
 	slices.Sort(added)
 	names = append(names, added...)
 	if len(names) == 0 {
-		return NotFQDN
+		return &RequestError{Code: NotFQDN, Reason: ReasonNoHostname, Parameter: hostnameParameter}
 	}
 	general := read(values, false)
 	known := make(map[string]line, len(names))
@@ -521,7 +628,7 @@ func (r *Request) parseHosts(values url.Values) Code {
 		}
 		r.lines = append(r.lines, entry)
 	}
-	return ""
+	return nil
 }
 
 // hostItems splits a list of host names, skips empty items and normalizes the
@@ -537,31 +644,24 @@ func hostItems(value string) []string {
 }
 
 func (r *Request) addHost(name string, general reading, own url.Values) line {
-	code := Code("")
-	host := Host{Name: name + "."}
 	if !validHostname(name) {
-		code = NotFQDN
-	} else {
-		override := read(own, true)
-		var ok4, ok6 bool
-		host.IPv4, ok4 = override.v4, override.ok4
-		if ok4 && host.IPv4.State == Absent {
-			host.IPv4, ok4 = general.v4, general.ok4
-		}
-		host.IPv6, ok6 = override.v6, override.ok6
-		if ok6 && host.IPv6.State == Absent {
-			host.IPv6, ok6 = general.v6, general.ok6
-		}
-		if !ok4 || !ok6 {
-			code = BadAgent
-		}
+		return r.reject(name, &RequestError{Code: NotFQDN, Reason: ReasonHostname, Parameter: hostnameParameter, Value: name})
 	}
-	if code != "" {
-		r.Rejected = append(r.Rejected, Rejection{Name: name, Code: code})
-		return line{code: code}
+	override := read(own, true)
+	v4, v6 := override.v4.or(general.v4), override.v6.or(general.v6)
+	if v4.err != nil {
+		return r.reject(name, v4.err)
 	}
-	r.Hosts = append(r.Hosts, host)
+	if v6.err != nil {
+		return r.reject(name, v6.err)
+	}
+	r.Hosts = append(r.Hosts, Host{Name: name + ".", IPv4: v4.change, IPv6: v6.change})
 	return line{host: len(r.Hosts) - 1}
+}
+
+func (r *Request) reject(name string, err *RequestError) line {
+	r.Rejected = append(r.Rejected, Rejection{Name: name, Err: err})
+	return line{code: err.Code}
 }
 
 func validHostname(name string) bool {
@@ -584,18 +684,18 @@ func validHostname(name string) bool {
 	return true
 }
 
-func parseOffline(values url.Values) (offline, ok bool) {
+func parseOffline(values url.Values) (bool, *RequestError) {
 	value, ok := single(values, "offline")
 	if !ok {
-		return false, false
+		return false, &RequestError{Code: BadAgent, Reason: ReasonRepeated, Parameter: "offline"}
 	}
 	switch strings.ToUpper(strings.TrimSpace(value)) {
 	case "", "NO", "NOCHG":
-		return false, true
+		return false, nil
 	case "YES":
-		return true, true
+		return true, nil
 	default:
-		return false, false
+		return false, &RequestError{Code: BadAgent, Reason: ReasonOffline, Parameter: "offline", Value: value}
 	}
 }
 
@@ -626,11 +726,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
-	request, code := Parse(r, h.options)
-	lines, denied := []string{string(code)}, code == BadAuth
-	if code == "" {
-		lines, denied = h.respond(r.Context(), request)
+	request, rejected := parse(r, h.options)
+	var results []Result
+	var lines []string
+	var denied bool
+	if rejected != nil {
+		lines, denied = []string{string(rejected.Code)}, rejected.Code == BadAuth
+	} else {
+		results = h.results(r.Context(), request)
+		lines = request.render(results)
+		// Names that were rejected do not hide that the credential was refused.
+		denied = len(results) != 0 && !slices.ContainsFunc(results, func(result Result) bool { return result.Code != BadAuth })
 	}
+	h.observe(r.Context(), request, results, rejected)
 	if denied {
 		w.Header().Set("WWW-Authenticate", `Basic realm="authdns"`)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -641,27 +749,67 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// respond applies the valid hosts and returns the response lines. It reports
-// whether the credential was refused for all of these hosts.
-func (h *Handler) respond(ctx context.Context, request Request) (lines []string, denied bool) {
-	var results []Result
-	if len(request.Hosts) != 0 {
-		results = h.apply(ctx, request)
+func (h *Handler) observe(ctx context.Context, request Request, results []Result, rejected *RequestError) {
+	if h.options.Observe == nil {
+		return
 	}
-	lines = make([]string, len(request.lines))
-	for i, entry := range request.lines {
-		switch {
-		case entry.code != "":
-			lines[i] = string(entry.code)
-		case len(results) != len(request.Hosts):
-			lines[i] = string(Temporary)
+	request.Credential.Secret = ""
+	var err error
+	if rejected != nil {
+		err = rejected
+	}
+	h.options.Observe(ctx, request, results, err)
+}
+
+// results applies the valid hosts, if any, and returns one result with a known
+// code for each of them.
+func (h *Handler) results(ctx context.Context, request Request) []Result {
+	if len(request.Hosts) == 0 {
+		return nil
+	}
+	results := slices.Clone(h.apply(ctx, request))
+	if len(results) != len(request.Hosts) {
+		results = make([]Result, len(request.Hosts))
+	}
+	for i, result := range results {
+		invalid := slices.ContainsFunc(result.Addresses, func(address netip.Addr) bool { return !validAddress(address) })
+		switch result.Code {
+		case Good, NoChange, BadAuth, NoHost, NotFQDN, BadAgent, Abuse, Temporary:
 		default:
-			lines[i] = render(results[entry.host], request.requested(request.Hosts[entry.host]))
+			invalid = true
+		}
+		if invalid {
+			results[i] = Result{Code: Temporary}
 		}
 	}
-	accepted := func(result Result) bool { return result.Code != BadAuth }
-	denied = len(results) != 0 && len(results) == len(request.Hosts) && !slices.ContainsFunc(results, accepted)
-	return lines, denied
+	return results
+}
+
+// render returns the response lines in the order of the names sent.
+func (r *Request) render(results []Result) []string {
+	lines := make([]string, len(r.lines))
+	for i, entry := range r.lines {
+		if entry.code != "" {
+			lines[i] = string(entry.code)
+			continue
+		}
+		result := results[entry.host]
+		lines[i] = string(result.Code)
+		if result.Code != Good && result.Code != NoChange {
+			continue
+		}
+		addresses := r.requested(r.Hosts[entry.host])
+		if len(result.Addresses) != 0 {
+			addresses = nil
+			for _, address := range result.Addresses {
+				addresses = append(addresses, address.String())
+			}
+		}
+		if len(addresses) != 0 {
+			lines[i] += " " + strings.Join(addresses, ",")
+		}
+	}
+	return lines
 }
 
 // requested returns the addresses asked for in response form.
@@ -680,28 +828,4 @@ func (r *Request) requested(host Host) []string {
 		}
 	}
 	return out
-}
-
-func render(result Result, requested []string) string {
-	switch result.Code {
-	case Good, NoChange:
-		addresses := requested
-		if len(result.Addresses) != 0 {
-			addresses = make([]string, 0, len(result.Addresses))
-			for _, addr := range result.Addresses {
-				if !validAddress(addr) {
-					return string(Temporary)
-				}
-				addresses = append(addresses, addr.String())
-			}
-		}
-		if len(addresses) == 0 {
-			return string(result.Code)
-		}
-		return string(result.Code) + " " + strings.Join(addresses, ",")
-	case BadAuth, NoHost, NotFQDN, BadAgent, Abuse, Temporary:
-		return string(result.Code)
-	default:
-		return string(Temporary)
-	}
 }

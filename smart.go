@@ -14,9 +14,12 @@ import (
 type SmartView struct {
 	Routing *smart.Routing
 	// Source matches the resolver IP independently of client geography.
-	Source     smart.GeoDatabase
-	Selector   *smart.Selector
-	Geo        smart.GeoDatabase
+	Source   smart.GeoDatabase
+	Selector *smart.Selector
+	Geo      smart.GeoDatabase
+	// Runtime must not be nil. A program without any evidence yet passes an
+	// empty reader, as smart.MemoryHealth.Snapshot returns before the first
+	// image; the selector then decides whether it may answer.
 	Runtime    smart.RuntimeReader
 	MatchRules func(bucket smart.Bucket) uint64
 	// RuleWords matches additional geographic rules starting at index 64.

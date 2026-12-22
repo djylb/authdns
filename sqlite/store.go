@@ -208,15 +208,18 @@ func (s *Store) Health(ctx context.Context) (smart.HealthFrame, error) {
 	return f, nil
 }
 
-// Snapshot implements smart.HealthSource. Acquire outside the query path.
+// Snapshot implements smart.HealthSource. Acquire outside the query path. It
+// returns an empty reader before the first PublishHealth.
 func (s *Store) Snapshot(ctx context.Context, generation uint64) (smart.RuntimeReader, error) {
 	f, err := s.Health(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var h smart.MemoryHealth
-	if err = h.Publish(f.Image(nil)); err != nil {
-		return nil, err
+	if f.Generation != 0 {
+		if err = h.Publish(f.Image(nil)); err != nil {
+			return nil, err
+		}
 	}
 	return h.Snapshot(ctx, generation)
 }

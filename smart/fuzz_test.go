@@ -128,10 +128,13 @@ func FuzzHealthNoStaleRevival(f *testing.F) {
 			e := Evidence{State: state, At: now, Until: now + 15000, SelfOnly: x&4 != 0}
 			before := h
 			h = advance(t, h, e, now)
-			if state == Unknown && before.State == Down && h.State != Down {
-				t.Fatal("unknown revived down")
+			if h.State != Unknown && now >= h.FreshUntil {
+				t.Fatal("finding without current evidence")
 			}
-			if state == Unknown && h.LastGoodUntil != before.LastGoodUntil {
+			if state == Unknown && h.State != before.At(now) {
+				t.Fatal("missing evidence changed a current finding")
+			}
+			if state == Unknown && h.LastGoodUntil > before.LastGoodUntil {
 				t.Fatal("unknown extended grace")
 			}
 			repeat := advance(t, h, e, now)
