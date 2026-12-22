@@ -349,11 +349,11 @@ func TestNegativeIsUnavailableAndHasBoundedDeadline(t *testing.T) {
 		return positive(name, qtype, 60, 1), nil
 	}))
 	update, err := cache.Refresh(t.Context())
-	if err != nil || !update.Snapshot.AAAA.Negative ||
+	if err != nil || update.Snapshot.AAAA.State != Negative ||
 		!update.Snapshot.NextRefresh.Equal(clock.Now().Add(15*time.Second)) {
 		t.Fatal("negative TTL not bounded by SOA", update, err)
 	}
-	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); !errors.Is(err, authdns.ErrUnavailable) {
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); !errors.Is(err, ErrNegative) {
 		t.Fatal("negative response became local NODATA", err)
 	}
 	defaults, err := update.Snapshot.DefaultRecords()
@@ -362,11 +362,15 @@ func TestNegativeIsUnavailableAndHasBoundedDeadline(t *testing.T) {
 	}
 	allNegative = true
 	update, err = cache.Refresh(t.Context())
-	if err != nil || !update.Changed || !update.Snapshot.A.Negative {
+	if err != nil || !update.Changed || update.Snapshot.A.State != Negative {
 		t.Fatal("negative did not replace old addresses", update, err)
 	}
-	if _, err = cache.DefaultRecords(); !errors.Is(err, authdns.ErrUnavailable) {
+	if _, err = cache.DefaultRecords(); !errors.Is(err, ErrNegative) || !errors.Is(err, authdns.ErrUnavailable) {
 		t.Fatal("all-negative cache exported addresses", err)
+	}
+	clock.Advance(15 * time.Second)
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); errors.Is(err, ErrNegative) || !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("expired negative result still asserted", err)
 	}
 }
 

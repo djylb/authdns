@@ -23,15 +23,19 @@ func (s *Server) AppendReply(ctx context.Context, dst, packet []byte, client Cli
 	}
 	now := s.clock.Now()
 	start := len(dst)
+	view := s.view.Load()
 	if !client.Transport.IsStream() && s.budget != nil {
-		if !s.budget.take(client.Address, now.Unix()) {
-			s.stats.limited.Add(1)
+		switch s.budget.admit(client.Address, now.Unix(), true) {
+		case verdictPass:
+			defer func() { s.budget.finish(now.Unix(), len(dst)-start) }()
+		case verdictTruncate:
+			view = nil
+		case verdictDrop:
 			return dst, ErrLimited
 		}
-		defer func() { s.budget.finish(now.Unix(), len(dst)-start) }()
 	}
-	view := s.view.Load()
-	if !s.fastOff && client.Transport != DoQ && (client.Transport.IsStream() || s.rrl == nil) {
+	rated := view != nil && !client.Transport.IsStream() && s.rrl.enabled.Load()
+	if view != nil && !s.fastOff && client.Transport != DoQ && !rated {
 		if out, ok := fastReply(view, dst, packet); ok {
 			dst = out
 			s.stats.fast.Add(1)
@@ -49,8 +53,7 @@ func (s *Server) AppendReply(ctx context.Context, dst, packet []byte, client Cli
 		return dst, ErrPacket
 	}
 	response, match := s.answerWire(ctx, view, request, client, now, valid)
-	if !client.Transport.IsStream() && s.rrl != nil && !s.rrl.allow(now.Unix(), view, client.Address, response, match) {
-		s.stats.limited.Add(1)
+	if rated && !s.rrl.allow(now.Unix(), view, client.Address, response, match) {
 		return dst, ErrLimited
 	}
 	limit := dns.MaxMsgSize

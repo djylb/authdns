@@ -243,6 +243,58 @@ supply matching digests manually on every publication, including serial
 changes. Publication checks all supported digests. The standalone
 `VerifyZoneDigest` check succeeds if any supported, unique digest matches.
 
+### Limit query traffic
+
+`Config.Limits` bounds UDP queries and response bytes for the server and for
+each source prefix. `Config.RRL` additionally bounds equal responses. Zero
+selects a default and a negative value removes that limit. Replace them on a
+running server with `SetLimits` and `SetRRL`. `DisableLimits` is for transports
+that do their own limiting, and `SetLimits` then returns an error.
+
+Once `Limits.Prefixes` prefixes have been counted within a second, further
+ones share a common bucket. Every second query over a limit gets an empty
+truncated response, so that resolvers can retry over TCP. Change this with
+`Slip`. `Stats().Limited` counts by the limit that was exceeded.
+
+### Keep answering without health evidence
+
+By default a selection returns no address when all targets are down or their
+evidence has expired. Set `smart.Config.AllowUnhealthy` to return the
+addresses that still qualify by eligibility, weight and publication deadline.
+IPv4 and IPv6 are judged separately. `Answer.Basis` names the evidence used:
+healthy, last-good, unverified or unhealthy. `Explain` adds the finding for
+each node.
+
+### Follow an alias target
+
+`flatten.Cache` resolves an apex alias outside the query path. Set `MaxStale`
+to keep the former addresses while the target cannot be looked up. Such results
+are marked `Stale` in `Snapshot`, and `RefreshedAt` tells their age. When the
+target answers that it has no address of a family, the family has the state
+`Negative` and `Resolve` returns `flatten.ErrNegative`. Withdraw the record type
+in the zone, or serve its published default from a wrapping resolver.
+
+### Accept address updates over HTTP
+
+`ddns.NewHandler` implements dyndns2 at `/nic/update` and `/v3/update`. It calls
+your function once per request with all valid host names and writes one result
+line for each name sent. The function authorizes the credential and commits.
+A malformed name or address only affects its own line.
+
+- IPv4 comes from `myip`, `myipv4` or `ip`, and IPv6 from `myipv6`, `ipv6`, `myip`
+  or `ip`, in this order. Lists may mix families in `myip` and `ip`. A network
+  such as `2001:db8::/56` replaces only the network part.
+- `myipv4:nas.example.com=192.0.2.4` overrides the general value for one name.
+- Each family is reported as `Absent`, `Blank`, `Empty`, `Preserve` or `Set`. The
+  comments of these states recommend a reading. A plain `myipv6=` can mean a
+  deletion or a router without IPv6, and the request does not tell which.
+- `Request.SenderAddress` tells when to use the sender's address. Behind a
+  proxy, supply it and the encryption state through `Options.Client`.
+- `offline=YES` sets `Request.Offline`. Obsolete and unknown parameters are
+  ignored.
+- Set `ParameterCredentials` for clients that can only send `username` and
+  `password` in the URL. Keep these query strings out of access logs.
+
 ### Size a routing policy
 
 Set `smart.Config.Limits` to override the defaults of 4,096 candidates,

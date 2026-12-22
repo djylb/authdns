@@ -1,12 +1,15 @@
 package flatten
 
 import (
+	"time"
+
 	"github.com/djylb/authdns"
 	"github.com/djylb/authdns/internal/rrcheck"
 	"github.com/miekg/dns"
 )
 
-// Materialize returns a static publication using one fresh cache generation.
+// Materialize returns a static publication using one usable cache generation,
+// valid until the first of its families ceases to be usable.
 // For an ALIAS or ANAME policy, configure the cache with its apex and target.
 // A matching apex CNAME in input is consumed and caps the resulting TTL.
 // Existing apex addresses or conflicting aliases cause an error. The caller
@@ -17,7 +20,7 @@ func (c *Cache) Materialize(input authdns.ZoneConfig) (authdns.ZoneConfig, error
 		return authdns.ZoneConfig{}, ErrConfig
 	}
 	snap := c.Snapshot()
-	if !snap.NextRefresh.After(snap.ObservedAt) {
+	if snap.A.State == Unavailable || snap.AAAA.State == Unavailable {
 		return authdns.ZoneConfig{}, authdns.ErrUnavailable
 	}
 	addresses, err := snap.DefaultRecords()
@@ -55,8 +58,10 @@ func (c *Cache) Materialize(input authdns.ZoneConfig) (authdns.ZoneConfig, error
 	}
 	records = append(records, addresses...)
 	input.Records = records
-	if input.ValidUntil.IsZero() || snap.NextRefresh.Before(input.ValidUntil) {
-		input.ValidUntil = snap.NextRefresh
+	for _, until := range [2]time.Time{snap.A.UsableUntil, snap.AAAA.UsableUntil} {
+		if !until.IsZero() && (input.ValidUntil.IsZero() || until.Before(input.ValidUntil)) {
+			input.ValidUntil = until
+		}
 	}
 	return input, nil
 }

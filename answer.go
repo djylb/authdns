@@ -38,6 +38,8 @@ func (s *Server) answer(ctx context.Context, view *catalog, request *dns.Msg, cl
 	return s.answerWire(ctx, view, request, client, now, true)
 }
 
+// answerWire evaluates request against view. Without a view it only validates
+// the request and returns a truncated answer that asks for a retry over TCP.
 func (s *Server) answerWire(ctx context.Context, view *catalog, request *dns.Msg, client Client, now time.Time, valid bool) (*dns.Msg, string) {
 	response := new(dns.Msg)
 	if request == nil {
@@ -115,6 +117,10 @@ func (s *Server) answerWire(ctx context.Context, view *catalog, request *dns.Msg
 	if err != nil || question.Qtype == 0 {
 		response.Rcode = dns.RcodeFormatError
 		return response, "invalid-name"
+	}
+	if view == nil {
+		response.Truncated = true
+		return response, "limited"
 	}
 	zone := view.find(name, question.Qtype)
 	if zone == nil || zone.refused {

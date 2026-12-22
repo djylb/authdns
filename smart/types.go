@@ -69,6 +69,42 @@ const (
 	Down
 )
 
+// Basis is the strongest health evidence behind a selection. All addresses of
+// one answer share the same basis; weaker ones are used only when no
+// qualifying address of the requested family has a stronger one.
+type Basis uint8
+
+// Selection bases, from the strongest to the weakest. BasisUnverified and
+// BasisUnhealthy require Config.AllowUnhealthy.
+const (
+	// BasisNone means that no address was selected.
+	BasisNone Basis = iota
+	// BasisHealthy means that current evidence reports the addresses as up.
+	BasisHealthy
+	// BasisLastGood means that the evidence expired within its last-good deadline.
+	BasisLastGood
+	// BasisUnverified means that there is no usable evidence for the addresses.
+	BasisUnverified
+	// BasisUnhealthy means that every qualifying address is known to be down.
+	BasisUnhealthy
+)
+
+// String returns a short stable name for previews and logs.
+func (b Basis) String() string {
+	switch b {
+	case BasisHealthy:
+		return "healthy"
+	case BasisLastGood:
+		return "last-good"
+	case BasisUnverified:
+		return "unverified"
+	case BasisUnhealthy:
+		return "unhealthy"
+	default:
+		return "none"
+	}
+}
+
 // Reason is a bitset describing why a candidate is excluded.
 type Reason uint32
 
@@ -83,8 +119,8 @@ const (
 	AuthorityExpired
 )
 
-// Availability deadlines are exclusive. LastGoodUntil never permits a Down
-// endpoint to return. It is a fixed deadline derived from an actual success,
+// Availability deadlines are exclusive. LastGoodUntil never makes a Down
+// endpoint count as last-good. It is a fixed deadline derived from an actual success,
 // not a sliding deadline renewed by queries, restarts, or control disconnects.
 type Availability struct {
 	State         State
@@ -134,7 +170,11 @@ type Config struct {
 	TTLSeconds               uint32
 	AllowRegionFallbackToMin bool
 	AllowLastGood            bool
-	RequireRuntime           bool
+	// AllowUnhealthy returns addresses without usable health evidence, or known
+	// to be down, when the family has no better one. Eligibility, weight and
+	// publication deadlines still apply. Answer.Basis reports the reason.
+	AllowUnhealthy bool
+	RequireRuntime bool
 }
 
 // Query fixes time, family, source bucket, and geographic rule matches for one
@@ -170,16 +210,17 @@ const (
 
 // Answer owns its results and diagnostics. Masks use canonical NodeID order.
 type Answer struct {
-	inline                                                           [inlineAnswers]Choice
-	large                                                            *[]Choice
-	Count                                                            int
-	Generation                                                       uint64
-	RuntimeGeneration                                                uint64
-	TTLSeconds                                                       uint32
-	Status                                                           AnswerStatus
-	MatchedRule                                                      int // -1 is the default/global route
-	UsedLastGood, IgnoredFull, RegionExpanded, UnderMin, LoadUnknown bool
-	HealthyMask, LastGoodMask, EligibleMask, RouteMask               Mask
+	inline                                             [inlineAnswers]Choice
+	large                                              *[]Choice
+	Count                                              int
+	Generation                                         uint64
+	RuntimeGeneration                                  uint64
+	TTLSeconds                                         uint32
+	Status                                             AnswerStatus
+	Basis                                              Basis
+	MatchedRule                                        int // -1 is the default/global route
+	IgnoredFull, RegionExpanded, UnderMin, LoadUnknown bool
+	HealthyMask, LastGoodMask, EligibleMask, RouteMask Mask
 }
 
 // Choices returns the selected results, valid until the answer is reused.
@@ -191,6 +232,8 @@ func (a *Answer) Choices() []Choice {
 }
 
 // Explanation is intended for a preview/API request, not per-query logging.
+// Reasons keep the health findings of a node even when Answer.Basis shows that
+// the selection had to override them.
 type Explanation struct {
 	Answer  Answer
 	NodeIDs []uint64

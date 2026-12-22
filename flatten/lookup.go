@@ -55,14 +55,14 @@ func (c *Cache) lookup(ctx context.Context, qtype uint16, budget *int) (family, 
 					return family{}, ErrResponse
 				}
 				ttl = min(ttl, foundTTL)
-				return family{records: c.records(addresses, qtype, ttl), ttl: ttl}, nil
+				return family{state: Positive, records: c.records(addresses, qtype, ttl), ttl: ttl}, nil
 			}
 			negativeTTL, negative, negativeErr := scanNegative(message.Ns, current)
 			if negativeErr != nil {
 				return family{}, negativeErr
 			}
 			if negative {
-				return family{negative: true, ttl: min(ttl, negativeTTL)}, nil
+				return family{state: Negative, ttl: min(ttl, negativeTTL)}, nil
 			}
 			if message.Rcode == dns.RcodeNameError || current == requested {
 				return family{}, ErrResponse

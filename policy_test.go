@@ -90,10 +90,10 @@ func TestResponseGrouping(t *testing.T) {
 	check("z.wild", false, true)
 	check("absent", false, false)
 	check("missing", true, false)
-	check("www", true, false)
+	check("www", false, false)
 	clock.Advance(time.Second)
 	check("www", false, false)
-	if s.Stats().Limited != 3 || s.Stats().Truncated != 1 {
+	if s.Stats().Limited != (LimitStats{Responses: 3, Truncated: 1}) || s.Stats().Truncated != 1 {
 		t.Fatal(s.Stats())
 	}
 }

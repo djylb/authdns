@@ -17,8 +17,8 @@ type Stats struct {
 	ServFail  uint64
 	Refused   uint64
 	Truncated uint64
-	Limited   uint64
 	Malformed uint64
+	Limited   LimitStats
 }
 
 type counters struct {
@@ -30,7 +30,6 @@ type counters struct {
 	servfail  atomic.Uint64
 	refused   atomic.Uint64
 	truncated atomic.Uint64
-	limited   atomic.Uint64
 	malformed atomic.Uint64
 }
 
@@ -42,7 +41,7 @@ func (s *Server) Stats() Stats {
 		Fast: s.stats.fast.Load(), NXDOMAIN: s.stats.nxdomain.Load(),
 		NoData: s.stats.nodata.Load(), ServFail: s.stats.servfail.Load(),
 		Refused: s.stats.refused.Load(), Truncated: s.stats.truncated.Load(),
-		Limited: s.stats.limited.Load(), Malformed: s.stats.malformed.Load(),
+		Limited: s.limitStats(), Malformed: s.stats.malformed.Load(),
 	}
 }
 
