@@ -99,6 +99,18 @@ func TestControlPlane(t *testing.T) {
 		t.Fatal(err, saved.MaxAliasHops)
 	}
 	call(http.MethodDelete, cat, next, "", 204)
+	refused := call(http.MethodPut, path, call(http.MethodGet, path, "", "", 404), `{"refused":true}`, 204)
+	call(http.MethodGet, path, "", "", 200)
+	image = Zone{}
+	if err = json.Unmarshal([]byte(body), &image); err != nil || !image.Refused || len(image.Records) != 0 {
+		t.Fatal(err, image)
+	}
+	call(http.MethodPut, rr, refused, `{"records":["www 60 IN A 192.0.2.3"]}`, 400)
+	call(http.MethodPut, path, refused, strings.TrimSuffix(doc, "}")+`,"refused":true}`, 400)
+	if call(http.MethodGet, "zones", "", "", 200) != refused || strings.TrimSpace(body) != `[{"origin":"example.","refused":true}]` {
+		t.Fatal(body)
+	}
+	call(http.MethodPut, path, refused, doc, 204)
 	for k, alg := range map[string]string{"keys/k": "ED448", "tsig/k": "hmac-sha512"} {
 		data := `{"ref":"vault/k","algorithm":"` + alg + `"}`
 		call(http.MethodPut, k, zero, `{"secret":"invalid"}`, 400)

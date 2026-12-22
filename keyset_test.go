@@ -149,7 +149,7 @@ func TestKeyChangeEndToEnd(t *testing.T) {
 				observed[i] = *ds
 			}
 			var wait dnssec.Wait
-			state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: step, Parent: &observed}, dnssec.Timing{})
+			state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: step, Parent: [][]dns.DS{observed}}, dnssec.Timing{})
 			if state.Step != step {
 				publish()
 			}

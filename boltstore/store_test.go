@@ -547,3 +547,33 @@ func TestRebuildCheckpoint(t *testing.T) {
 		t.Fatal(rev, ok)
 	}
 }
+
+// A reader behind the retained window learns refused names from the checkpoint.
+func TestRefusedNameCheckpoint(t *testing.T) {
+	db := database(t, filepath.Join(t.TempDir(), "zones"))
+	writer := connect(t, db, "catalog", authdns.SigningPolicy{})
+	seed(t, writer)
+	const closed = "closed." + origin
+	if err := writer.Commit(t.Context(), 1, "", authdns.ZoneConfig{Origin: closed, Refused: true}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(db, "catalog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Retention = 1
+	if err = store.Append(t.Context(), authdns.Entry{Revision: 3, Origin: "other.", Refused: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Read(t.Context(), 0); !errors.Is(err, authdns.ErrCompacted) {
+		t.Fatal(err)
+	}
+	reader := connect(t, db, "catalog", authdns.SigningPolicy{})
+	zones, revision := reader.Zones()
+	if revision != 3 || !slices.Equal(zones, []authdns.ZoneInfo{{Origin: closed, Refused: true}, {Origin: origin}, {Origin: "other.", Refused: true}}) {
+		t.Fatal(zones, revision)
+	}
+	if reply := reader.Answer(t.Context(), new(dns.Msg).SetQuestion("www."+closed, dns.TypeA), authdns.Client{}); reply.Rcode != dns.RcodeRefused {
+		t.Fatal(reply)
+	}
+}

@@ -160,10 +160,12 @@ transfer sizes, record count and duration. For catalog consumers, persist
 
 ### Refuse names inside a zone
 
-Publish the result of `RefusedZone` to answer REFUSED for a name and
-everything below it. It overrides wildcards, records and delegations of the
-enclosing zone. A zone with a more specific origin still answers. Refused
-names belong to servers created with `New`.
+Set only `Origin` and `Refused` in a `ZoneConfig` to answer REFUSED for a name
+and everything below it. It overrides wildcards, records and delegations of
+the enclosing zone. A zone with a more specific origin still answers. Compile
+and publish it like any zone, or pass it to `Commit` on a transactional
+server, which stores and replicates it. Publish a normal zone or remove the
+origin to end it. The management API accepts `"refused": true` in a zone.
 
 ### Authenticate updates
 
@@ -196,8 +198,16 @@ or a return to unsigned answers without a validation gap. Start with `Change`
 or `Disable`. After each new `Step`, store the state, give every answering
 server the result of `SignerKeys` and `Signals`, and bring the parent to
 `ParentDS`. Call `Advance` with the lowest step that all servers publish and
-the DS records seen at the parent. `Wait` tells what is missing. Pass its
+the DS records of each parent server. `Wait` tells what is missing. Pass its
 `Until` as `Config.NextChange` to have `RefreshAt` include it.
+
+If somebody else may hold a key, call `State.Drop` in any phase. The key stops
+signing and leaves the key set in the next step, and its successor takes over
+at once. The returned `Exposure` tells until when correct answers may fail
+validation, whether the parent has to change its DS records first or as well,
+and until when the old key can still be misused. `State.Exposure` updates the
+answer as servers and the parent follow. A change in progress continues with
+the successor.
 
 To keep the key-signing key off the answering servers, call `SignKeySet`
 where it is held and pass the records as `Config.SignedKeys`. The servers then

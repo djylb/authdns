@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +17,8 @@ import (
 )
 
 // Entry is one committed change. Wire contains concatenated uncompressed
-// records including proofs and signatures. A tombstone has Remove set.
+// records including proofs and signatures. A tombstone has Remove set. An entry
+// with Refused set has no content and replaces any zone of the same origin.
 type Entry struct {
 	MaxAliasHops int `json:"maxAliasHops,omitempty"`
 	// Input is the editable primary image, excluding generated records.
@@ -32,6 +34,7 @@ type Entry struct {
 	Revision   uint64    `json:"revision"`
 	Renew      bool      `json:"renew"`
 	Remove     bool      `json:"remove"`
+	Refused    bool      `json:"refused"`
 }
 
 // ZoneStore is an ordered durable log for one isolated view. Append must
@@ -51,7 +54,7 @@ type CheckpointStore interface {
 
 // RenewEntry materializes a lease change for a durable checkpoint.
 func RenewEntry(previous, renewal Entry) (Entry, error) {
-	if previous.Origin != renewal.Origin || previous.Remove || previous.Renew || len(renewal.Wire) != 0 || !renewal.Renew || renewal.Remove || renewal.ValidUntil.IsZero() {
+	if previous.Origin != renewal.Origin || previous.Remove || previous.Renew || previous.Refused || renewal.Refused || len(renewal.Wire) != 0 || !renewal.Renew || renewal.Remove || renewal.ValidUntil.IsZero() {
 		return Entry{}, ErrRevision
 	}
 	previous.ValidUntil = renewal.ValidUntil
@@ -128,13 +131,21 @@ func (d *database) policy(ctx context.Context, origin string) (SigningPolicy, er
 }
 
 // Commit replaces a complete zone at the specified catalog revision. The
-// policy owns signing. Supply unsigned static records and a newer SOA.
+// policy owns signing. Supply unsigned static records and a newer SOA. A config
+// with Refused set needs no records and does not consult the policy.
 func (s *Server) Commit(ctx context.Context, expected uint64, actor string, config ZoneConfig) error {
 	if s.db == nil || config.Signer != nil || len(config.Dynamic) != 0 || config.Denial != dnssec.NSEC {
 		return ErrZone
 	}
 	if expected != s.Revision() {
 		return ErrRevision
+	}
+	if config.Refused {
+		zone, err := Compile(config)
+		if err != nil {
+			return err
+		}
+		return s.apply(ctx, []Entry{{Revision: expected + 1, Actor: actor, At: s.clock.Now(), Origin: zone.origin, Refused: true}}, true, nil, 0)
 	}
 	return s.commit(ctx, expected, actor, config)
 }
@@ -327,11 +338,21 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 			continue
 		}
 		if e.Remove {
-			if len(e.Wire) != 0 || !batch.Remove(name) {
+			_, staged := latest[name]
+			if len(e.Wire) != 0 || e.Refused || !staged && next.zones[name] == nil {
 				return ErrZone
 			}
+			batch.Remove(name)
 			delete(next.zones, name)
 			delete(latest, name)
+			continue
+		}
+		if e.Refused {
+			if len(e.Wire)+len(e.Input) != 0 || e.MaxAliasHops != 0 || !e.ValidUntil.IsZero() || !e.RefreshAt.IsZero() {
+				return ErrZone
+			}
+			batch.Remove(name)
+			latest[name] = e
 			continue
 		}
 		snap := e.snapshot
@@ -352,6 +373,10 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 	}
 	next.journal = batch.Store()
 	for name, e := range latest {
+		if e.Refused {
+			next.zones[name] = &Zone{origin: name, refused: true, publishedAt: e.At}
+			continue
+		}
 		snap, _ := next.journal.Load(name)
 		var policy SigningPolicy
 		var err error
@@ -544,7 +569,8 @@ func (r Secondary) WaitRefresh(ctx context.Context) error {
 
 // Refresh performs AXFR initially, then IXFR. On success it renews the lease
 // from SOA EXPIRE and returns the next refresh interval. On failure it keeps
-// the previous publication and returns SOA RETRY when available.
+// the previous publication and returns SOA RETRY when available. It never
+// replaces a refused name.
 func (r Secondary) Refresh(ctx context.Context) (time.Duration, error) {
 	s := r.Server
 	name, err := Name(r.Origin)
@@ -569,6 +595,9 @@ func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, err
 	var err error
 	old := s.view.Load()
 	initial := old.zones[name]
+	if initial != nil && initial.refused {
+		return 0, ErrZone
+	}
 	base, exists := old.journal.Load(name)
 	var snap *transfer.Snapshot
 	var retry time.Duration
@@ -672,15 +701,23 @@ func (s *Server) Notify(ctx context.Context, origin string, notifier *transfer.N
 	return notifier.Notify(ctx, snap, target)
 }
 
-// Origins returns the sorted names and revision of one catalog generation.
-func (s *Server) Origins() ([]string, uint64) {
+// ZoneInfo identifies one published origin.
+type ZoneInfo struct {
+	Origin string
+	// Refused reports a name published with ZoneConfig.Refused.
+	Refused bool
+}
+
+// Zones returns all origins, sorted by name, and the revision of one catalog
+// generation.
+func (s *Server) Zones() ([]ZoneInfo, uint64) {
 	v := s.view.Load()
-	names := make([]string, 0, len(v.zones))
-	for name := range v.zones {
-		names = append(names, name)
+	zones := make([]ZoneInfo, 0, len(v.zones))
+	for name, zone := range v.zones {
+		zones = append(zones, ZoneInfo{Origin: name, Refused: zone.refused})
 	}
-	slices.Sort(names)
-	return names, v.revision
+	slices.SortFunc(zones, func(a, b ZoneInfo) int { return strings.Compare(a.Origin, b.Origin) })
+	return zones, v.revision
 }
 
 // ZoneInput returns detached editable records, lease and the catalog revision
@@ -691,6 +728,9 @@ func (s *Server) ZoneInput(origin string) (ZoneConfig, uint64, bool) {
 	z := v.zones[name]
 	if err != nil || s.db == nil || z == nil {
 		return ZoneConfig{}, v.revision, false
+	}
+	if z.refused {
+		return ZoneConfig{Origin: name, Refused: true}, v.revision, true
 	}
 	records := z.editable()
 	return ZoneConfig{Origin: name, Records: records, MaxAliasHops: z.maxHops, ValidUntil: z.lease}, v.revision, true

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -20,6 +21,9 @@ const (
 	modelKeyTTL = 100
 	modelMaxTTL = 300
 	modelDSTTL  = 200
+	// Signatures of key sets and DS records can be replayed for longer.
+	modelKeySets = 500 * time.Second
+	modelParent  = 700 * time.Second
 )
 
 // zoneModel simulates several answering servers and parent servers that adopt
@@ -42,6 +46,9 @@ type zoneModel struct {
 	data     map[uint64]time.Time
 	dsCache  map[string]cachedDS
 	gaps     int
+	lastGap  time.Time
+	observed Observation
+	drops    dropModel
 	// lagging delays the last server by this many ticks.
 	lagging int
 }
@@ -65,6 +72,7 @@ func newZoneModel(t *testing.T, seed uint64, timing Timing) *zoneModel {
 		handles: make(map[string]crypto.Signer), contents: map[uint64][]Key{0: nil},
 		servers: make([]modelNode, 3), parents: make([]modelNode, 2),
 		keyCache: make(map[uint64]time.Time), data: make(map[uint64]time.Time), dsCache: make(map[string]cachedDS),
+		drops: dropModel{keySets: make(map[uint64]time.Time), delegations: make(map[string]cachedDS)},
 	}
 }
 
@@ -144,7 +152,7 @@ func (m *zoneModel) tick() Wait {
 		m.data[n.step] = now.Add(modelMaxTTL * time.Second)
 		observation.Applied = min(observation.Applied, n.step)
 	}
-	var present []dns.DS
+	observation.Parent = make([][]dns.DS, len(m.parents))
 	for i := range m.parents {
 		n := &m.parents[i]
 		m.node(n, 0, func() {
@@ -159,25 +167,32 @@ func (m *zoneModel) tick() Wait {
 			}
 		})
 		m.dsCache[fmt.Sprint(n.ds)] = cachedDS{records: n.ds, expires: now.Add(modelDSTTL * time.Second)}
-		present = append(present, n.ds...)
+		observation.Parent[i] = n.ds
 	}
-	observation.Parent = &present
+	m.observed = observation
 	m.validate(now)
+	m.attack(now)
 	next, wait := m.state.Advance(observation, m.timing)
 	m.adopt(next)
+	m.drops.report(m.state.Exposure(now, m.timing))
 	return wait
 }
 
 // validate tries every combination of responses a resolver can hold.
 func (m *zoneModel) validate(now time.Time) {
+	expired := func(_ uint64, until time.Time) bool { return !now.Before(until) }
+	maps.DeleteFunc(m.keyCache, expired)
+	maps.DeleteFunc(m.data, expired)
+	maps.DeleteFunc(m.dsCache, func(_ string, ds cachedDS) bool { return !now.Before(ds.expires) })
 	for _, ds := range m.dsCache {
-		if !now.Before(ds.expires) || len(ds.records) == 0 {
+		if len(ds.records) == 0 {
 			continue
 		}
-		for published, keysExpire := range m.keyCache {
-			for signed, dataExpires := range m.data {
-				if now.Before(keysExpire) && now.Before(dataExpires) && !validates(ds.records, m.contents[published], m.contents[signed]) {
+		for published := range m.keyCache {
+			for signed := range m.data {
+				if !validates(ds.records, m.contents[published], m.contents[signed]) {
 					m.gaps++
+					m.lastGap = now
 				}
 			}
 		}
@@ -372,7 +387,7 @@ func TestStateWaits(t *testing.T) {
 	first, second := testKey(t, KeySigning), testKey(t, KeySigning)
 	zsk := testKey(t, ZoneSigning)
 	stable := State{Step: 7, Keys: []StateKey{
-		{DNSKEY: first.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Anchored: true},
+		{DNSKEY: first.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Anchored: true, HeldFrom: now},
 		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true},
 	}}
 	same, err := stable.Change([]Key{first, zsk})
@@ -386,13 +401,14 @@ func TestStateWaits(t *testing.T) {
 	if _, err = state.Change([]Key{first, zsk}); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}
-	advance := func(applied uint64, parent *[]dns.DS, want Wait, phase Phase) {
+	advance := func(applied uint64, parent [][]dns.DS, want Wait, phase Phase) {
 		t.Helper()
 		var wait Wait
 		if state, wait = state.Advance(Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want || state.Phase != phase {
 			t.Fatalf("got %+v in phase %d, want %+v in phase %d", wait, state.Phase, want, phase)
 		}
 	}
+	held := func(servers ...[]dns.DS) [][]dns.DS { return servers }
 	old, next := []dns.DS{*first.DNSKEY.ToDS(dns.SHA256)}, []dns.DS{*second.DNSKEY.ToDS(dns.SHA384)}
 	old[0].Hdr.Ttl, next[0].Hdr.Ttl = 600, 700
 	advance(7, nil, Wait{For: WaitServers}, Introduced)
@@ -403,13 +419,13 @@ func TestStateWaits(t *testing.T) {
 	now = now.Add(time.Hour)
 	advance(8, nil, Wait{For: WaitServers}, Parent)
 	advance(9, nil, Wait{For: WaitParent}, Parent)
-	advance(9, &old, Wait{For: WaitParent}, Parent)
-	both := append(slices.Clone(old), next...)
-	advance(9, &both, Wait{For: WaitParent}, Parent)
-	advance(9, &next, Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
+	advance(9, held(old, old), Wait{For: WaitParent}, Parent)
+	advance(9, held(old, next), Wait{For: WaitParent}, Parent)
+	advance(9, held(nil, next), Wait{For: WaitParent}, Parent)
+	advance(9, held(next, next), Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
 	now = now.Add(time.Minute)
-	advance(9, &both, Wait{For: WaitParent}, Parent)
-	advance(9, &next, Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
+	advance(9, held(append(slices.Clone(old), next...), next), Wait{For: WaitParent}, Parent)
+	advance(9, held(next, next), Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
 	now = now.Add(700 * time.Second)
 	advance(9, nil, Wait{}, Stable)
 	if state.Step != 10 || len(state.Keys) != 2 || !state.Keys[1].Anchored {

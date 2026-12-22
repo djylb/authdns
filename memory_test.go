@@ -396,3 +396,80 @@ func TestAllowUnsigned(t *testing.T) {
 		t.Fatal(reply)
 	}
 }
+
+// updateRelay forwards requests to the server that owns the zone.
+type updateRelay struct{ primary string }
+
+func (r updateRelay) ServeUpdate(ctx context.Context, packet []byte, _ Client) ([]byte, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", r.primary)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	link := &dns.Conn{Conn: conn}
+	if _, err = link.Write(packet); err == nil {
+		packet, err = link.ReadMsgHeader(nil)
+	}
+	return packet, errors.Join(err, link.Close())
+}
+
+// The relay holds no key. Both the request and the signed reply pass through
+// it unchanged, so the client verifies the primary end to end.
+func TestForwardedUpdate(t *testing.T) {
+	keys := memoryKeys(1)
+	owner := &memoryOwner{server: New(Config{})}
+	if err := owner.publish(fixtureRecords(t)); err != nil {
+		t.Fatal(err)
+	}
+	prefix := netip.MustParsePrefix("127.0.0.1/32")
+	authorize, err := AuthorizeRules(UpdateRule{Prefix: prefix, KeyName: memoryKey, Origin: "example.test.", Owner: "app.example.test."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates, err := NewUpdateHandler(UpdateConfig{Policy: UpdatePolicy{Keys: keys, Authorize: authorize}, Commit: owner.commit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var running sync.WaitGroup
+	t.Cleanup(func() { cancel(); running.Wait() })
+	listen := func(server *Server, service UpdateService) string {
+		tcp, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		udp, listenErr := net.ListenPacket("udp4", tcp.Addr().String())
+		if listenErr != nil {
+			t.Fatal(errors.Join(listenErr, tcp.Close()))
+		}
+		running.Go(func() {
+			if serveErr := server.Serve(ctx, udp, tcp, NetworkOptions{Updates: service}); !errors.Is(serveErr, context.Canceled) {
+				t.Error(serveErr)
+			}
+		})
+		return tcp.Addr().String()
+	}
+	relay := listen(New(Config{}), updateRelay{primary: listen(owner.server, updates)})
+	for i, tc := range []struct {
+		transport, name string
+		rcode           int
+	}{
+		{"udp", "app.example.test.", dns.RcodeSuccess},
+		{"tcp", "app.example.test.", dns.RcodeSuccess},
+		{"udp", "other.example.test.", dns.RcodeRefused},
+	} {
+		m := new(dns.Msg).SetUpdate("example.test.")
+		m.Insert([]dns.RR{&dns.A{Hdr: dns.RR_Header{Name: tc.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, byte(100+i))}})
+		m.SetTsig(memoryKey, dns.HmacSHA256, 300, time.Now().Unix())
+		client := dns.Client{Net: tc.transport, TsigSecret: map[string]string{memoryKey: keys[0].Secret}}
+		reply, _, exchangeErr := client.ExchangeContext(ctx, m, relay)
+		if exchangeErr != nil || reply.Rcode != tc.rcode || reply.IsTsig() == nil {
+			t.Fatal(tc, exchangeErr, reply)
+		}
+	}
+	if reply := owner.server.Answer(ctx, question("app.example.test.", dns.TypeA, false), Client{}); len(reply.Answer) != 2 {
+		t.Fatal(reply)
+	}
+}

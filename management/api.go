@@ -38,7 +38,14 @@ type Options struct {
 	MaxBytes  int64
 }
 
-// Zone carries master-file lines and optional publication settings. For a
+// Origin is one element of the zone list.
+type Origin struct {
+	Origin  string `json:"origin"`
+	Refused bool   `json:"refused,omitempty"`
+}
+
+// Zone carries master-file lines and optional publication settings. A zone PUT
+// with Refused and without records makes the server refuse the name. For a
 // catalog PUT, supply either a full catalog as returned by GET or authority
 // records and an explicit Members array (empty for an empty catalog).
 type Zone struct {
@@ -46,6 +53,7 @@ type Zone struct {
 	Records      []string             `json:"records"`
 	Members      []catalogzone.Member `json:"members,omitzero"`
 	ValidUntil   time.Time            `json:"validUntil,omitzero"`
+	Refused      bool                 `json:"refused,omitempty"`
 }
 
 // Reference names an external credential. Private keys and shared secrets
@@ -96,9 +104,13 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/v1/zones" && r.Method == http.MethodGet {
-		names, rev := a.Server.Origins()
+		published, rev := a.Server.Zones()
+		list := make([]Origin, len(published))
+		for i, zone := range published {
+			list[i] = Origin{Origin: zone.Origin, Refused: zone.Refused}
+		}
 		tag(w, rev)
-		respond(w, names)
+		respond(w, list)
 		return
 	}
 	if a.Health != nil && r.URL.Path == "/v1/health" {
@@ -222,7 +234,7 @@ func (a *api) zone(w http.ResponseWriter, r *http.Request, kind, name, actor str
 		finish(w, v, a.Server.Delete(r.Context(), v, actor, name))
 	case http.MethodPut:
 		var input Zone
-		if decode(r, &input) != nil || kind != catalogs && input.Members != nil {
+		if decode(r, &input) != nil || kind != catalogs && input.Members != nil || kind == catalogs && input.Refused {
 			failure(w, http.StatusBadRequest)
 			return
 		}
@@ -245,7 +257,7 @@ func (a *api) zone(w http.ResponseWriter, r *http.Request, kind, name, actor str
 			failure(w, http.StatusBadRequest)
 			return
 		}
-		finish(w, v, a.Server.Commit(r.Context(), v, actor, authdns.ZoneConfig{Origin: name, Records: data, ValidUntil: input.ValidUntil, MaxAliasHops: input.MaxAliasHops}))
+		finish(w, v, a.Server.Commit(r.Context(), v, actor, authdns.ZoneConfig{Origin: name, Records: data, ValidUntil: input.ValidUntil, MaxAliasHops: input.MaxAliasHops, Refused: input.Refused}))
 	}
 }
 
@@ -254,7 +266,7 @@ func parse(lines []string, name string) ([]dns.RR, error) {
 }
 
 func document(z authdns.ZoneConfig) Zone {
-	result := Zone{ValidUntil: z.ValidUntil, MaxAliasHops: z.MaxAliasHops, Records: make([]string, 0, len(z.Records))}
+	result := Zone{ValidUntil: z.ValidUntil, MaxAliasHops: z.MaxAliasHops, Refused: z.Refused, Records: make([]string, 0, len(z.Records))}
 	for _, rr := range z.Records {
 		result.Records = append(result.Records, rr.String())
 	}

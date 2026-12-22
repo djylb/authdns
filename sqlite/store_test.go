@@ -71,7 +71,7 @@ func TestCheckpointCompaction(t *testing.T) {
 	for i := range uint64(5) {
 		e := authdns.Entry{Revision: i + 1, Origin: "example.", Wire: []byte{1}}
 		if i == 3 {
-			e.Origin = "other."
+			e.Origin, e.Wire, e.Refused = "other.", nil, true
 		}
 		if i == 4 {
 			e.Wire = nil
@@ -89,7 +89,7 @@ func TestCheckpointCompaction(t *testing.T) {
 		t.Fatal(suffix, e)
 	}
 	entries, head, err := store.Checkpoint(t.Context())
-	if err != nil || head != 5 || len(entries) != 2 || entries[0].Renew || entries[0].ValidUntil.IsZero() || len(entries[0].Wire) != 1 {
+	if err != nil || head != 5 || len(entries) != 2 || entries[0].Renew || entries[0].ValidUntil.IsZero() || len(entries[0].Wire) != 1 || !entries[1].Refused {
 		t.Fatal(entries, head, err)
 	}
 }

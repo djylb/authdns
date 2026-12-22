@@ -1,9 +1,13 @@
 package authdns
 
 import (
+	"errors"
 	"net/netip"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
 )
 
@@ -28,7 +32,7 @@ ns.cut 300 IN A 192.0.2.9
 	}
 	zones := []*Zone{parent, inner}
 	for _, name := range []string{"CLOSED.example.test", "cut.example.test."} {
-		refused, refuseErr := RefusedZone(name)
+		refused, refuseErr := Compile(ZoneConfig{Origin: name, Refused: true})
 		if refuseErr != nil {
 			t.Fatal(refuseErr)
 		}
@@ -93,6 +97,93 @@ ns.cut 300 IN A 192.0.2.9
 	}
 	if err = server.Publish(new(Zone)); err == nil {
 		t.Error("published an empty zone")
+	}
+}
+
+// Refused names survive a restart, reach replicas and give way to a normal zone.
+func TestRefusedNameTransactional(t *testing.T) {
+	log := new(memoryEntries)
+	open := func() *Server {
+		s, err := Open(t.Context(), Config{DisableLimits: true}, DatabaseOptions{Store: log})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	writer, replica := open(), open()
+	const closed = "closed.example.test."
+	revision := uint64(0)
+	commit := func(config ZoneConfig) {
+		t.Helper()
+		if err := writer.Commit(t.Context(), revision, "", config); err != nil {
+			t.Fatal(err)
+		}
+		revision++
+	}
+	check := func(refused bool) {
+		t.Helper()
+		if err := replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for i, s := range []*Server{writer, replica, open()} {
+			reply := s.Answer(t.Context(), question("www."+closed, dns.TypeA, false), Client{})
+			if (reply.Rcode == dns.RcodeRefused) != refused || (len(reply.Answer) == 1) == refused {
+				t.Fatal("server", i, reply)
+			}
+		}
+	}
+	commit(ZoneConfig{Origin: "example.test.", Records: append(fixtureRecords(t), recordsFor(t, "* 60 IN A 192.0.2.7\n")...)})
+	check(false)
+	for _, bad := range []ZoneConfig{
+		{Origin: closed, Refused: true, Records: retargeted(t, closed)},
+		{Origin: closed, Refused: true, MaxAliasHops: 1},
+		{Origin: closed, Refused: true, Transfer: true},
+	} {
+		if err := writer.Commit(t.Context(), revision, "", bad); !errors.Is(err, ErrZone) {
+			t.Fatal("refused name with content", err)
+		}
+	}
+	commit(ZoneConfig{Origin: closed, Refused: true})
+	check(true)
+	zones, at := replica.Zones()
+	if at != revision || !slices.Equal(zones, []ZoneInfo{{Origin: closed, Refused: true}, {Origin: "example.test."}}) {
+		t.Fatal(zones, at)
+	}
+	if input, _, found := replica.ZoneInput(closed); !found || !input.Refused || len(input.Records) != 0 {
+		t.Fatal(input, found)
+	}
+	if err := writer.CommitUpdate(t.Context(), UpdateRequest{Origin: closed}); !errors.Is(err, UpdateError(dns.RcodeNotAuth)) {
+		t.Fatal(err)
+	}
+	if _, err := (Secondary{Server: writer, Fetcher: new(transfer.Fetcher), Origin: closed}).Refresh(t.Context()); !errors.Is(err, ErrZone) {
+		t.Fatal(err)
+	}
+	if replica.TransferView(closed) != nil || writer.Resign(t.Context(), revision, "", closed) == nil {
+		t.Fatal("refused name offered or signed")
+	}
+	commit(ZoneConfig{Origin: closed, Records: retargeted(t, closed)})
+	check(false)
+	commit(ZoneConfig{Origin: closed, Refused: true})
+	check(true)
+	if err := writer.Delete(t.Context(), revision, "", closed); err != nil {
+		t.Fatal(err)
+	}
+	revision++
+	check(false)
+	if err := writer.Delete(t.Context(), revision, "", closed); !errors.Is(err, ErrZone) {
+		t.Fatal("removed twice", err)
+	}
+	// Any renewal or content of a refused name is a damaged journal.
+	for _, e := range []Entry{
+		{Renew: true, ValidUntil: time.Unix(100, 0)},
+		{Refused: true, Wire: []byte{1}},
+		{Refused: true, Remove: true},
+	} {
+		e.Origin, e.Revision = closed, 2
+		damaged := &memoryEntries{entries: []Entry{{Origin: closed, Revision: 1, Refused: true}, e}}
+		if _, err := Open(t.Context(), Config{}, DatabaseOptions{Store: damaged}); err == nil {
+			t.Errorf("accepted %+v", e)
+		}
 	}
 }
 

@@ -313,7 +313,7 @@ func defaults(cfg Config) Config {
 		cfg.Clock = realClock{}
 	}
 	if cfg.Validity == 0 {
-		cfg.Validity = 24 * time.Hour
+		cfg.Validity = defaultValidity
 	}
 	if cfg.RefreshBefore == 0 {
 		cfg.RefreshBefore = time.Hour

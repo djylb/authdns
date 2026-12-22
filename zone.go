@@ -41,6 +41,17 @@ type ZoneConfig struct {
 	// during Compile, and a changed image must advance the SOA serial. A server
 	// created with Open always offers its zones.
 	Transfer bool
+	// Refused declares that the server answers REFUSED for Origin and every name
+	// below it. Only Origin may be set with it. The declaration takes priority
+	// over an enclosing zone, its wildcards and its delegations, but a zone with
+	// a more specific origin still answers. Records of an enclosing zone below
+	// Origin stay part of that zone's transfers and denial chain.
+	Refused bool
+}
+
+func (c *ZoneConfig) refusedOnly() bool {
+	return len(c.Records)+len(c.Dynamic) == 0 && c.Signer == nil && c.ValidUntil.IsZero() &&
+		c.MaxAliasHops == 0 && c.Denial == dnssec.NSEC && !c.Transfer
 }
 
 // Zone is immutable and safe for concurrent queries. Construct it with Compile.
@@ -63,21 +74,8 @@ type Zone struct {
 	input       []dns.RR
 	// image is the exported default publication of a zone with Transfer set.
 	image *transfer.Snapshot
-	// refused marks a declaration made by RefusedZone.
+	// refused marks a declaration made by ZoneConfig.Refused.
 	refused bool
-}
-
-// RefusedZone declares that the server does not answer for origin and every
-// name below it. Publish the result like a compiled zone. It takes priority over
-// an enclosing zone, its wildcards and its delegations. A zone published for a
-// more specific origin still answers. Records of an enclosing zone below origin
-// stay part of that zone's transfers and denial chain.
-func RefusedZone(origin string) (*Zone, error) {
-	name, err := Name(origin)
-	if err != nil {
-		return nil, err
-	}
-	return &Zone{origin: name, refused: true}, nil
 }
 
 // Compile copies, validates and indexes one complete default publication.
@@ -125,6 +123,12 @@ func compileZone(config ZoneConfig, keys, denial []dns.RR) (*Zone, error) {
 	origin, err := Name(config.Origin)
 	if err != nil {
 		return nil, err
+	}
+	if config.Refused {
+		if !config.refusedOnly() || len(keys) != 0 {
+			return nil, fmt.Errorf("%w: refused name with content", ErrZone)
+		}
+		return &Zone{origin: origin, refused: true}, nil
 	}
 	if len(keys) == 0 && config.Denial != dnssec.NSEC {
 		return nil, ErrZone

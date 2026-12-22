@@ -397,7 +397,7 @@ func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error 
 	for {
 		view := s.view.Load()
 		zone := view.zones[request.Origin]
-		if zone == nil {
+		if zone == nil || zone.refused {
 			return UpdateError(dns.RcodeNotAuth)
 		}
 		if zone.expired(s.clock.Now()) {

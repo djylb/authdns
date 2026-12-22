@@ -26,9 +26,24 @@ const (
 	Parent
 )
 
+// CacheState tells how much cached data carries a signature by a key.
+type CacheState uint8
+
+const (
+	// CachedNone means no ordinary data.
+	CachedNone CacheState = iota
+	// CachedSome means that the key signed data during the last MaxTTL.
+	CachedSome
+	// CachedAll means that the key signed all data during the last MaxTTL.
+	CachedAll
+)
+
 // StateKey is one published key of a State.
 type StateKey struct {
-	DNSKEY dns.DNSKEY `json:"dnskey"`
+	// HeldFrom is when every DS RRset in caches includes the key. It is zero
+	// before the parent holds the record and after the state withdrew it.
+	HeldFrom time.Time  `json:"heldFrom"`
+	DNSKEY   dns.DNSKEY `json:"dnskey"`
 	// Role is the job of the key once it is in full use.
 	Role Role `json:"role"`
 	// Active is its job in the current step.
@@ -38,6 +53,8 @@ type StateKey struct {
 	// Anchored reports that the parent held a DS record for the key when the
 	// last change completed.
 	Anchored bool `json:"anchored"`
+	// Cached describes the data that caches may hold.
+	Cached CacheState `json:"cached"`
 }
 
 // State is the durable progress of turning signing on or off and of replacing
@@ -48,11 +65,16 @@ type StateKey struct {
 // Change and Disable start a change and Advance completes it. After each new
 // Step, store the State, give every answering server SignerKeys and Signals,
 // and report the lowest step that all of them publish in Observation.Applied.
+// Drop removes a compromised key without waiting.
 type State struct {
 	Keys []StateKey `json:"keys"`
+	// Dropped lists compromised keys that still have effects. Change refuses
+	// them.
+	Dropped []DroppedKey `json:"dropped"`
 	// AppliedAt is when all servers were first seen at Step.
 	AppliedAt time.Time `json:"appliedAt"`
-	// ConfirmedAt is when the parent was first seen with the wanted DS records.
+	// ConfirmedAt is when all servers of the parent were first seen with the
+	// wanted DS records and no other key of this state.
 	ConfirmedAt time.Time `json:"confirmedAt"`
 	// Step increases whenever the published keys or signals change.
 	Step uint64 `json:"step"`
@@ -62,6 +84,9 @@ type State struct {
 	// Full makes the Introduced phase wait for all record TTLs instead of the
 	// DNSKEY TTL, because cached data may lack a signature by these algorithms.
 	Full bool `json:"full"`
+	// Severed requests the DS records of the new keys before the Parent phase,
+	// because Drop removed the last key with a DS record.
+	Severed bool `json:"severed"`
 }
 
 // Observation is what the coordinator currently knows.
@@ -70,31 +95,56 @@ type Observation struct {
 	// Applied is the lowest State.Step that any answering server publishes. Omit
 	// a server only when it can no longer answer.
 	Applied uint64
-	// Parent points to the DS records present at any server of the parent zone.
-	// An empty set means that none has one. Nil means unknown.
-	Parent *[]dns.DS
+	// Parent holds the DS RRset of each server of the parent zone, empty for a
+	// server without one. Nil means unknown.
+	Parent [][]dns.DS
 }
 
-// Timing bounds how long caches keep records. Zero values select 86400 seconds.
+// Timing bounds how long caches keep records and how long signatures can be
+// replayed. Zero values select a day, and 30 days for DSValidity.
 type Timing struct {
+	// KeySetValidity is the Config.Validity of servers that sign the DNSKEY
+	// RRset themselves. Only Drop needs it.
+	KeySetValidity time.Duration
+	// DSValidity is the longest validity of the parent's signatures over DS
+	// records. Only Drop needs it.
+	DSValidity time.Duration
 	// MaxTTL covers every record of the zone, including negative answers.
 	MaxTTL uint32
 	// DSTTL covers the DS records at the parent.
 	DSTTL uint32
 }
 
+func (t Timing) withDefaults() Timing {
+	if t.MaxTTL == 0 {
+		t.MaxTTL = defaultMaxTTL
+	}
+	if t.DSTTL == 0 {
+		t.DSTTL = defaultMaxTTL
+	}
+	if t.KeySetValidity == 0 {
+		t.KeySetValidity = defaultValidity
+	}
+	if t.DSValidity == 0 {
+		t.DSValidity = 30 * 24 * time.Hour
+	}
+	return t
+}
+
 // WaitReason tells what a State needs before its next step.
 type WaitReason uint8
 
 const (
-	// WaitNothing means that no change is in progress.
+	// WaitNothing means that no change is in progress. Dropped keys can remain in
+	// State.Dropped until their misuse limit.
 	WaitNothing WaitReason = iota
 	// WaitServers means that a server has not published the current step.
 	WaitServers
 	// WaitCaches means that old records may be cached until Wait.Until.
 	WaitCaches
 	// WaitParent means that the parent does not hold the DS records of
-	// State.ParentDS, or that its content is unknown.
+	// State.ParentDS, that it still holds one of a dropped key, or that its
+	// content is unknown.
 	WaitParent
 )
 
@@ -131,6 +181,9 @@ func (s State) Change(next []Key) (State, error) {
 	for i := range next {
 		if next[i].Role == Standby {
 			return s, fmt.Errorf("%w: standby key as a target", ErrConfig)
+		}
+		if s.dropped(&next[i].DNSKEY) {
+			return s, fmt.Errorf("%w: key was dropped as compromised", ErrKey)
 		}
 		published[i] = &next[i].DNSKEY
 	}
@@ -182,7 +235,7 @@ func (s State) Disable() State {
 	if len(s.Keys) == 0 || s.Disabling() {
 		return s
 	}
-	s.Keys = slices.Clone(s.Keys)
+	s.Keys, s.Severed = slices.Clone(s.Keys), false
 	for i := range s.Keys {
 		s.Keys[i].Target = false
 	}
@@ -191,15 +244,12 @@ func (s State) Disable() State {
 
 // Advance records an observation and moves at most one step forward. Store the
 // result even if the step is unchanged: it holds the start of the current wait.
+// Keep calling it while Dropped is not empty.
 func (s State) Advance(o Observation, t Timing) (State, Wait) {
+	t = t.withDefaults()
+	s = s.track(o, t)
 	if s.Phase == Stable {
-		return s, Wait{}
-	}
-	if t.MaxTTL == 0 {
-		t.MaxTTL = defaultMaxTTL
-	}
-	if t.DSTTL == 0 {
-		t.DSTTL = defaultMaxTTL
+		return s, s.dropWait(o.Now, t)
 	}
 	if s.Phase == Parent {
 		s = s.observeParent(o, t)
@@ -218,32 +268,56 @@ func (s State) Advance(o Observation, t Timing) (State, Wait) {
 		if !s.Full {
 			ttl = s.Keys[0].DNSKEY.Hdr.Ttl
 		}
-		until = until.Add(time.Duration(ttl) * time.Second)
+		until = until.Add(seconds(ttl))
 	case Switched:
-		until = until.Add(time.Duration(t.MaxTTL) * time.Second)
+		until = until.Add(seconds(t.MaxTTL))
 	default:
 		if s.ConfirmedAt.IsZero() {
 			return s, Wait{For: WaitParent}
 		}
 		// Adding DS records needs no wait. Removing them does.
 		if slices.ContainsFunc(s.Keys, func(k StateKey) bool { return !k.Target && k.Role.signsKeys() }) {
-			until = s.ConfirmedAt.Add(time.Duration(s.DSTTL) * time.Second)
+			until = s.ConfirmedAt.Add(seconds(s.DSTTL))
 		}
 	}
 	if o.Now.Before(until) {
 		return s, Wait{For: WaitCaches, Until: until}
 	}
+	if s.Phase == Switched || s.Phase == Introduced && s.Full {
+		// All older data has left the caches.
+		s.Keys = slices.Clone(s.Keys)
+		for i := range s.Keys {
+			s.Keys[i].Cached = CachedNone
+			if s.Keys[i].Active.signsData() {
+				s.Keys[i].Cached = CachedAll
+			}
+		}
+	}
 	s = s.proceed(s.Phase)
 	if s.Phase == Stable {
-		return s, Wait{}
+		return s, s.dropWait(o.Now, t)
 	}
 	return s, Wait{For: WaitServers}
 }
 
-const defaultMaxTTL = 86400
+const (
+	defaultMaxTTL   = 86400
+	defaultValidity = 24 * time.Hour
+)
 
 func (s State) enter(phase Phase) State {
+	s.Keys = slices.Clone(s.Keys)
+	for i := range s.Keys {
+		if k := &s.Keys[i]; k.Active.signsData() && k.Cached == CachedNone {
+			k.Cached = CachedSome
+		}
+	}
 	s.Phase = phase
+	for i := range s.Keys {
+		if k := &s.Keys[i]; !s.requests(*k) {
+			k.HeldFrom = time.Time{}
+		}
+	}
 	s.Step++
 	s.AppliedAt, s.ConfirmedAt, s.DSTTL = time.Time{}, time.Time{}, 0
 	return s
@@ -270,13 +344,17 @@ func (s State) proceed(from Phase) State {
 			return s.enter(Switched)
 		}
 	}
-	if from < Parent && slices.ContainsFunc(s.Keys, func(k StateKey) bool { return k.Role.signsKeys() && k.Target != k.Anchored }) {
+	s.Severed = false
+	if from < Parent && s.awaitsParent() {
 		return s.enter(Parent)
 	}
 	keys := make([]StateKey, 0, len(s.Keys))
 	for _, k := range s.Keys {
 		if k.Target {
 			k.Anchored = k.Role.signsKeys()
+			if k.Anchored && k.HeldFrom.IsZero() {
+				k.HeldFrom = s.ConfirmedAt.Add(seconds(s.DSTTL))
+			}
 			keys = append(keys, k)
 		}
 	}
@@ -286,6 +364,22 @@ func (s State) proceed(from Phase) State {
 		return s
 	}
 	return s.enter(Stable)
+}
+
+// awaitsParent reports that the parent does not match the keys that stay.
+func (s State) awaitsParent() bool {
+	return slices.ContainsFunc(s.Keys, func(k StateKey) bool {
+		return k.Role.signsKeys() && (k.Target != k.Anchored || k.Target && k.HeldFrom.IsZero())
+	})
+}
+
+// requests reports whether the parent should hold a DS record for k.
+func (s State) requests(k StateKey) bool {
+	final := k.Target && k.Role.signsKeys()
+	if s.Phase == Parent {
+		return final
+	}
+	return k.Anchored || s.Severed && final
 }
 
 // dataAlgorithms returns the algorithms that sign ordinary data, now for
@@ -305,26 +399,32 @@ func (s State) observeParent(o Observation, t Timing) State {
 	if o.Parent == nil {
 		return s
 	}
-	wanted, unwanted := false, false
-	disabling := s.Disabling()
-	for i := range *o.Parent {
-		ds := &(*o.Parent)[i]
-		s.DSTTL = max(s.DSTTL, ds.Hdr.Ttl)
-		unwanted = unwanted || disabling
-		for j := range s.Keys {
-			if k := &s.Keys[j]; k.Role.signsKeys() && identifies(ds, &k.DNSKEY) {
-				wanted = wanted || k.Target
-				unwanted = unwanted || !k.Target
+	complete := true
+	for _, records := range o.Parent {
+		for i := range records {
+			s.DSTTL = max(s.DSTTL, records[i].Hdr.Ttl)
+		}
+		if s.Disabling() {
+			complete = complete && len(records) == 0
+			continue
+		}
+		for i := range s.Keys {
+			if k := &s.Keys[i]; k.Role.signsKeys() {
+				complete = complete && delegates(records, &k.DNSKEY) == k.Target
 			}
 		}
 	}
 	switch {
-	case unwanted || !wanted && !disabling:
+	case !complete:
 		s.ConfirmedAt = time.Time{}
 	case s.ConfirmedAt.IsZero():
 		s.ConfirmedAt = o.Now
 	}
 	return s
+}
+
+func delegates(records []dns.DS, key *dns.DNSKEY) bool {
+	return slices.ContainsFunc(records, func(ds dns.DS) bool { return identifies(&ds, key) })
 }
 
 func identifies(ds *dns.DS, key *dns.DNSKEY) bool {
@@ -340,20 +440,16 @@ func identifies(ds *dns.DS, key *dns.DNSKEY) bool {
 func (s State) parentKeys() []Key {
 	var keys []Key
 	for _, k := range s.Keys {
-		wanted := k.Anchored
-		if s.Phase == Parent {
-			wanted = k.Target && k.Role.signsKeys()
-		}
-		if wanted {
+		if s.requests(k) {
 			keys = append(keys, Key{DNSKEY: k.DNSKEY, Role: KeySigning})
 		}
 	}
 	return keys
 }
 
-// ParentDS returns the DS records the parent should hold at this step. It is
-// empty while the zone is being enabled, until the Parent phase, and while it
-// is being disabled. A zero digest selects SHA-256.
+// ParentDS returns the DS records the parent should hold at this step, and no
+// others. It is empty while the zone is being enabled, until the Parent phase,
+// and while it is being disabled. A zero digest selects SHA-256.
 func (s State) ParentDS(digest uint8) ([]*dns.DS, error) {
 	keys := s.parentKeys()
 	public := make([]dns.DNSKEY, len(keys))
