@@ -71,7 +71,7 @@ func TestRuntimeRequiredMissingAndInvalid(t *testing.T) {
 	}
 	key := c.Candidates[0].V4.Addresses[0].TargetID
 	delete(r.health, key)
-	if a := runtimeAnswer(s, query(), r); a.Count != 0 || a.UsedLastGood {
+	if a := runtimeAnswer(s, query(), r); a.Count != 0 || a.Basis != BasisNone {
 		t.Fatalf("missing runtime used embedded grace: %+v", a)
 	}
 	for _, bad := range []Availability{{State: 99}, {State: Up, FreshUntil: -1}, {State: Up, FreshUntil: 999999, LastGoodUntil: -1}} {
@@ -173,7 +173,7 @@ func TestRuntimeLoadAndLastGoodDeadlines(t *testing.T) {
 		r.health[id] = Availability{State: Unknown, LastGoodUntil: 20_000}
 	}
 	a := runtimeAnswer(s, query(), r)
-	if a.Count != 2 || !a.UsedLastGood || a.TTLSeconds != 10 {
+	if a.Count != 2 || a.Basis != BasisLastGood || a.TTLSeconds != 10 {
 		t.Fatalf("embedded fallback deadline used: %+v", a)
 	}
 	q := query()

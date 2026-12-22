@@ -98,7 +98,7 @@ func TestSeparateLookupLoopAndNegativeChain(t *testing.T) {
 	}
 	loop = false
 	update, err := cache.Refresh(t.Context())
-	if err != nil || !update.Snapshot.A.Negative ||
+	if err != nil || update.Snapshot.A.State != Negative ||
 		!update.Snapshot.NextRefresh.Equal(clock.Now().Add(7*time.Second)) {
 		t.Fatal("negative chain TTL ignored", update, err)
 	}

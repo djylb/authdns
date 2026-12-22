@@ -128,19 +128,19 @@ func TestLastGoodIsBoundedAndNeverMixed(t *testing.T) {
 	c.MinActive = 2
 	c.Candidates[0].V4.Addresses[0].Health = Availability{State: Unknown, LastGoodUntil: 20_000}
 	a := selectAnswer(mustCompile(t, c), query())
-	if a.Count != 1 || a.Choices()[0].NodeID != 2 || a.UsedLastGood {
+	if a.Count != 1 || a.Choices()[0].NodeID != 2 || a.Basis != BasisHealthy {
 		t.Fatalf("mixed stale with healthy: %+v", a)
 	}
 	c.Candidates[1].V4.Addresses[0].Health = Availability{State: Down, LastGoodUntil: 999_999}
 	s := mustCompile(t, c)
 	a = selectAnswer(s, query())
-	if a.Count != 1 || a.Choices()[0].NodeID != 1 || !a.UsedLastGood || a.TTLSeconds != 10 {
+	if a.Count != 1 || a.Choices()[0].NodeID != 1 || a.Basis != BasisLastGood || a.TTLSeconds != 10 {
 		t.Fatalf("bad fallback: %+v", a)
 	}
 	q := query()
 	q.Now = 20_000
 	a = selectAnswer(s, q)
-	if a.Count != 0 || a.Status != NoEligible {
+	if a.Count != 0 || a.Status != NoEligible || a.Basis != BasisNone {
 		t.Fatalf("expired fallback revived: %+v", a)
 	}
 	c.AllowLastGood = false

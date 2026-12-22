@@ -441,7 +441,7 @@ func TestSourceLimitsAndMalformedPackets(t *testing.T) {
 		t.Fatal("invalid envelope accepted")
 	}
 	stats := server.Stats()
-	if stats.Limited != 1 || stats.Malformed != 1 || stats.Responses != 3 {
+	if stats.Limited != (LimitStats{Source: 1}) || stats.Malformed != 1 || stats.Responses != 3 {
 		t.Fatalf("stats %+v", stats)
 	}
 }

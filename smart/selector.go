@@ -34,6 +34,7 @@ type Selector struct {
 	validUntil       int64
 	ttl              uint32
 	expand, lastGood bool
+	unhealthy        bool
 	requireRuntime   bool
 	mixedPriority    bool
 	nodes            []candidate
@@ -70,6 +71,7 @@ func Compile(c Config) (*Selector, error) {
 	s := &Selector{n: len(c.Candidates), nrules: len(c.Rules), answers: c.Answers,
 		min: c.MinActive, seed: c.Seed, generation: c.Generation, validUntil: c.ValidUntil,
 		expand: c.AllowRegionFallbackToMin, lastGood: c.AllowLastGood, ttl: c.TTLSeconds}
+	s.unhealthy = c.AllowUnhealthy
 	s.requireRuntime = c.RequireRuntime
 	s.nodes = make([]candidate, s.n)
 	s.rules = make([]Mask, s.nrules)
@@ -202,33 +204,28 @@ func getEndpoint(n *candidate, f Family) *endpoint {
 }
 
 func (s *Selector) masks(q Query, r RuntimeReader, out *Answer) bool {
-	anyHealthy, anyStale := false, false
+	var tiers [BasisUnhealthy + 1]Mask
 	for i := range s.n {
 		n := &s.nodes[i]
 		if n.reason != 0 || q.Now >= n.validUntil {
 			continue
 		}
 		for _, addr := range getEndpoint(n, q.Family).addresses {
-			switch addressState(addr, q.Now, s.lastGood, r) {
-			case Up:
-				out.HealthyMask.add(i, s.n)
-				anyHealthy = true
-			case Unknown:
-				out.LastGoodMask.add(i, s.n)
-				anyStale = true
-			case Down:
+			basis := s.basis(addr, q.Now, r)
+			if basis == BasisNone {
 				continue
+			}
+			tiers[basis].add(i, s.n)
+			if out.Basis == BasisNone || basis < out.Basis {
+				out.Basis = basis
 			}
 		}
 	}
-	if !anyHealthy && !anyStale {
+	if out.Basis == BasisNone {
 		return false
 	}
-	out.UsedLastGood = !anyHealthy
-	mask := out.HealthyMask
-	if !anyHealthy {
-		mask = out.LastGoodMask
-	}
+	out.HealthyMask, out.LastGoodMask = tiers[BasisHealthy], tiers[BasisLastGood]
+	mask := tiers[out.Basis]
 	available := false
 	for i := range s.n {
 		if !mask.Contains(i) {
@@ -274,19 +271,25 @@ func (s *Selector) masks(q Query, r RuntimeReader, out *Answer) bool {
 	return true
 }
 
-// Down here means unusable, including an expired address ownership deadline.
-func addressState(a Address, now int64, allowLastGood bool, r RuntimeReader) State {
+// basis ranks the evidence for one address. BasisNone means unusable under
+// this policy, including an expired address ownership deadline.
+func (s *Selector) basis(a Address, now int64, r RuntimeReader) Basis {
+	if now >= a.ValidUntil {
+		return BasisNone
+	}
 	health := runtimeHealth(&a, r)
-	if now >= a.ValidUntil || health.State == Down {
-		return Down
+	switch {
+	case health.State == Up && now < health.FreshUntil:
+		return BasisHealthy
+	case health.State != Down && s.lastGood && now < health.LastGoodUntil:
+		return BasisLastGood
+	case !s.unhealthy:
+		return BasisNone
+	case health.State == Down:
+		return BasisUnhealthy
+	default:
+		return BasisUnverified
 	}
-	if health.State == Up && now < health.FreshUntil {
-		return Up
-	}
-	if allowLastGood && now < health.LastGoodUntil {
-		return Unknown
-	}
-	return Down
 }
 
 // Select uses stack buffers for up to 64 nodes, four addresses and eight answers.
@@ -409,12 +412,8 @@ func (s *Selector) fill(rank []int, q Query, desired int, expand bool, out *Answ
 		e := getEndpoint(n, q.Family)
 		var stack [inlineAddresses]int
 		available := stack[:0]
-		wanted := Up
-		if out.UsedLastGood {
-			wanted = Unknown
-		}
 		for j, item := range e.addresses {
-			if addressState(item, q.Now, s.lastGood, runtime) == wanted {
+			if s.basis(item, q.Now, runtime) == out.Basis {
 				available = append(available, j)
 			}
 		}
@@ -443,7 +442,7 @@ func (s *Selector) fill(rank []int, q Query, desired int, expand bool, out *Answ
 			out.Count++
 			out.Choices()[out.Count-1] = Choice{NodeID: n.id, Address: item.Addr}
 			until := min(n.validUntil, item.ValidUntil)
-			if out.UsedLastGood {
+			if out.Basis == BasisLastGood {
 				until = min(until, runtimeHealth(&item, runtime).LastGoodUntil)
 			}
 			out.TTLSeconds = min(out.TTLSeconds, remainingTTL(until, q.Now))
@@ -476,7 +475,7 @@ func (s *Selector) explainWithRuntime(q Query, r RuntimeReader, out *Explanation
 		}
 		live, knownDown := false, false
 		for j := range e.n {
-			if addressState(e.addresses[j], q.Now, s.lastGood, r) != Down {
+			if basis := s.basis(e.addresses[j], q.Now, r); basis == BasisHealthy || basis == BasisLastGood {
 				live = true
 			}
 			if runtimeHealth(&e.addresses[j], r).State == Down {

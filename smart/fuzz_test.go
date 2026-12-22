@@ -53,11 +53,8 @@ func FuzzSelectionInvariants(f *testing.F) {
 			if !n.Eligible || n.Weight == 0 || addr.Health.State == Down || q.Now >= n.ValidUntil || q.Now >= addr.ValidUntil {
 				t.Fatal("hard exclusion bypassed")
 			}
-			if !a.UsedLastGood && addressState(addr, q.Now, true, nil) != Up {
-				t.Fatal("nonfresh address mixed")
-			}
-			if a.UsedLastGood && addressState(addr, q.Now, true, nil) != Unknown {
-				t.Fatal("unbounded last-good")
+			if s.basis(addr, q.Now, nil) != a.Basis || a.Basis != BasisHealthy && a.Basis != BasisLastGood {
+				t.Fatal("addresses of different or disallowed bases mixed")
 			}
 			bit := uint64(1) << (v.NodeID - 1)
 			if seenNodes&bit != 0 {
