@@ -1,6 +1,7 @@
 package transaction
 
 import (
+	"context"
 	"crypto"
 	"crypto/hmac"
 	"encoding/base64"
@@ -88,33 +89,93 @@ func (v Verifier) Verify(data []byte, sig *dns.TSIG) error {
 	return nil
 }
 
-// EDNS validates the additional section apart from a final transaction
-// signature. It may hold one OPT record.
-func EDNS(m *dns.Msg) int {
-	extra := m.Extra
-	if n := len(extra); n > 0 {
-		if kind := extra[n-1].Header().Rrtype; kind == dns.TypeTSIG || kind == dns.TypeSIG {
-			extra = extra[:n-1]
+type cookieKey struct{}
+
+type cookieResult struct {
+	option *dns.EDNS0_COOKIE
+	code   int
+}
+
+// WithCookie carries the listener's cookie decision to local signers without
+// changing the original packet or the response of a transparent relay.
+func WithCookie(ctx context.Context, option *dns.EDNS0_COOKIE, code int) context.Context {
+	return context.WithValue(ctx, cookieKey{}, cookieResult{option, code})
+}
+
+// Request pins the EDNS response and the result of section validation.
+type Request struct {
+	*dns.Msg
+	Code   int
+	cookie *dns.EDNS0_COOKIE
+}
+
+// NewRequest inspects the decoded message before any callback can run.
+func NewRequest(ctx context.Context, m *dns.Msg, raw []byte) Request {
+	c, _ := ctx.Value(cookieKey{}).(cookieResult)
+	r := Request{Msg: m, Code: Sections(m), cookie: c.option}
+	if !rrcheck.ValidSubnetWire(raw) {
+		r.Code = dns.RcodeFormatError
+	} else if r.Code == 0 {
+		r.Code = c.code
+	}
+	return r
+}
+
+// Sections permits ordinary auxiliary data for UPDATE and NOTIFY. Neither
+// that data nor a source-only policy can hide a transaction signature.
+func Sections(m *dns.Msg) int {
+	notify := m.Opcode == dns.OpcodeNotify
+	update := m.Opcode == dns.OpcodeUpdate
+	if notify {
+		for _, rr := range m.Ns {
+			if !ordinary(rr) {
+				return dns.RcodeFormatError
+			}
 		}
 	}
-	if len(extra) == 0 {
-		return 0
+	var opt *dns.OPT
+	for i, rr := range m.Extra {
+		last := i == len(m.Extra)-1
+		switch v := rr.(type) {
+		case *dns.OPT:
+			if opt != nil || v.Hdr.Name != "." {
+				return dns.RcodeFormatError
+			}
+			opt = v
+		case *dns.TSIG:
+			if !last {
+				return dns.RcodeFormatError
+			}
+		default:
+			if sig, ok := rr.(*dns.SIG); ok && sig.TypeCovered == 0 && update && last {
+				continue
+			}
+			if !notify && !update || !ordinary(rr) {
+				return dns.RcodeFormatError
+			}
+		}
 	}
-	opt, ok := extra[0].(*dns.OPT)
-	if len(extra) > 1 || !ok || opt.Hdr.Name != "." {
-		return dns.RcodeFormatError
-	}
-	if opt.Version() != 0 {
+	if opt != nil && opt.Version() != 0 {
 		return dns.RcodeBadVers
 	}
 	return 0
 }
 
+func ordinary(rr dns.RR) bool {
+	if sig, ok := rr.(*dns.SIG); ok && sig.TypeCovered == 0 {
+		return false
+	}
+	return rrcheck.Publishable(rr.Header().Rrtype)
+}
+
 // Reply builds the EDNS envelope before appending any signature.
-func Reply(m *dns.Msg, code int) *dns.Msg {
-	r := new(dns.Msg).SetRcode(m, code)
+func (m Request) Reply(code int) *dns.Msg {
+	r := new(dns.Msg).SetRcode(m.Msg, code)
 	if opt := m.IsEdns0(); opt != nil {
 		r.SetEdns0(1232, opt.Do())
+		if m.cookie != nil {
+			r.IsEdns0().Option = []dns.EDNS0{m.cookie}
+		}
 	}
 	return r
 }
@@ -122,13 +183,19 @@ func Reply(m *dns.Msg, code int) *dns.Msg {
 // Check authenticates the original bytes of a signed request. It returns the
 // key that signed it, or a complete protocol error message. The caller handles
 // requests without a TSIG record.
-func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credential, *dns.Msg) {
+func (m Request) Check(raw []byte, keys Keyring, now time.Time) (string, Credential, *dns.Msg) {
 	sig := m.IsTsig()
 	if sig == nil {
-		return "", Credential{}, Reply(m, dns.RcodeNotAuth)
+		return "", Credential{}, m.Reply(dns.RcodeNotAuth)
 	}
-	if EDNS(m) == dns.RcodeFormatError || sig.Hdr.Class != dns.ClassANY || sig.Hdr.Ttl != 0 || sig.Error != 0 || sig.OtherLen != 0 || sig.Fudge == 0 || sig.Fudge > 300 {
-		return "", Credential{}, Reply(m, dns.RcodeFormatError)
+	if sig.Hdr.Class != dns.ClassANY || sig.Hdr.Ttl != 0 || sig.Error != 0 || sig.OtherLen != 0 || sig.Fudge == 0 || sig.Fudge > 300 {
+		return "", Credential{}, m.Reply(dns.RcodeFormatError)
+	}
+	// The codec authenticates the first TSIG. It must also be the last.
+	for _, rr := range m.Extra[:len(m.Extra)-1] {
+		if rr.Header().Rrtype == dns.TypeTSIG {
+			return "", Credential{}, m.Reply(dns.RcodeFormatError)
+		}
 	}
 	name, err := dnsname.Canonical(sig.Hdr.Name)
 	key, known := keys[name]
@@ -138,7 +205,7 @@ func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credent
 	case err != nil || !known || dns.CanonicalName(sig.Algorithm) != key.Algorithm:
 		code = dns.RcodeBadKey
 	case int(sig.MACSize) > size || int(sig.MACSize) < max(10, size/2):
-		return "", Credential{}, Reply(m, dns.RcodeFormatError)
+		return "", Credential{}, m.Reply(dns.RcodeFormatError)
 	default:
 		status := IgnoreSystemClock(dns.TsigVerifyWithProvider(slices.Clone(raw), Verifier{Secret: key.Secret}, "", false))
 		delta := now.Unix() - int64(sig.TimeSigned)
@@ -149,8 +216,6 @@ func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credent
 			code = dns.RcodeBadTime
 		case int(sig.MACSize) < size:
 			code = dns.RcodeBadTrunc
-		case !rrcheck.ValidSubnetWire(raw):
-			return name, key, Reply(m, dns.RcodeFormatError).SetTsig(sig.Hdr.Name, key.Algorithm, sig.Fudge, now.Unix())
 		default:
 			return name, key, nil
 		}
@@ -164,7 +229,7 @@ func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credent
 		t.OtherLen = 6
 		t.OtherData = hex.EncodeToString(binary.BigEndian.AppendUint64(nil, uint64(now.Unix()))[2:])
 	}
-	r := Reply(m, dns.RcodeNotAuth)
+	r := m.Reply(dns.RcodeNotAuth)
 	r.Extra = append(r.Extra, t)
 	return name, key, r
 }
@@ -229,7 +294,8 @@ func Fit(m *dns.Msg, limit int) error {
 	if signed(sig) {
 		extra = Size(sig.Algorithm)
 	}
-	if m.Len()+extra <= limit {
+	size := m.Len()
+	if size+extra <= limit {
 		return nil
 	}
 	m.Truncated = true
@@ -242,7 +308,14 @@ func Fit(m *dns.Msg, limit int) error {
 			m.Extra = []dns.RR{opt}
 		}
 	} else {
-		// RFC 8945 section 5.3 retains only the question and TSIG.
+		// If the answer already needed truncation before signing, keep
+		// its cookie when possible. If TSIG causes truncation, RFC 8945
+		// section 5.3 requires only the question and TSIG.
+		if opt := m.IsEdns0(); opt != nil && size-dns.Len(sig) > limit &&
+			slices.ContainsFunc(opt.Option, func(o dns.EDNS0) bool { return o.Option() == dns.EDNS0COOKIE }) &&
+			m.Len()+extra <= limit {
+			return nil
+		}
 		m.Extra = []dns.RR{sig}
 		if sig.Error == 0 {
 			m.Rcode = dns.RcodeSuccess
@@ -260,6 +333,11 @@ func Encode(m *dns.Msg, secret, mac string, timers bool, limit int) ([]byte, str
 	if err := Fit(m, limit); err != nil {
 		return nil, "", err
 	}
+	return Pack(m, secret, mac, timers)
+}
+
+// Pack signs and packs an already framed message without truncating it.
+func Pack(m *dns.Msg, secret, mac string, timers bool) ([]byte, string, error) {
 	if !signed(m.IsTsig()) {
 		// The codec would clear the time, which clients report as a clock error.
 		b, err := m.Pack()

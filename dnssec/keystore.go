@@ -60,7 +60,7 @@ func ChildSignals(keys []Key, digest uint8) ([]dns.RR, error) {
 	out := make([]dns.RR, 0, len(keys)*2)
 	for _, key := range keys {
 		pub := key.DNSKEY
-		if !key.Role.signsKeys() || pub.Flags != 257 || pub.Hdr.Name != keys[0].DNSKEY.Hdr.Name || pub.Hdr.Ttl != keys[0].DNSKEY.Hdr.Ttl {
+		if !delegatable(key.Role, &pub) || pub.Hdr.Name != keys[0].DNSKEY.Hdr.Name || pub.Hdr.Ttl != keys[0].DNSKEY.Hdr.Ttl {
 			return nil, ErrKey
 		}
 		ds := pub.ToDS(digest)

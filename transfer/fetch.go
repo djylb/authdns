@@ -95,27 +95,39 @@ func (f *Fetcher) FetchAXFR(ctx context.Context, origin string, target Target) (
 	if err != nil {
 		return nil, ErrConfig
 	}
-	return f.fetch(ctx, origin, nil, target)
+	return f.fetch(ctx, origin, nil, target, dns.TypeAXFR)
 }
 
 // FetchIXFR asks a primary for changes since base. It returns base itself if
-// the SOA is current, or a new snapshot after a complete incremental or full
-// response. If the primary refuses the request or its changes cannot be applied
-// to base within the limits, it requests a full image once. Older and unordered
-// primary serials return ErrSerial, also from that image. The caller owns durable
-// storage and publication of the result.
+// a single SOA confirms the version or a full response has identical content.
+// A full image with the same serial and different content returns ErrSerialConflict.
+// If the primary does not recognize IXFR, the fetcher checks its SOA before
+// requesting AXFR. Refusals and unusable changes also allow one full transfer.
+// Older and unordered primary serials return ErrSerial, including on fallback.
+// The caller owns durable storage and publication of the result.
 func (f *Fetcher) FetchIXFR(ctx context.Context, base *Snapshot, target Target) (*Snapshot, error) {
 	if base == nil || base.soa == nil {
 		return nil, ErrSnapshot
 	}
-	snapshot, err := f.fetch(ctx, base.origin, base, target)
+	snapshot, err := f.fetch(ctx, base.origin, base, target, dns.TypeIXFR)
 	incremental := errors.Is(err, ErrResponse) || errors.Is(err, ErrSnapshot) || errors.Is(err, ErrLimit)
 	if !incremental || errors.Is(err, ErrAuthentication) || ctx.Err() != nil {
 		return snapshot, err
 	}
-	snapshot, full := f.fetch(ctx, base.origin, nil, target)
-	if full == nil && !SerialAfter(snapshot.Serial(), base.Serial()) {
-		full = ErrSerial
+	// RFC 1995 section 2 recommends polling the SOA when IXFR is unknown.
+	// Use the same bounded TCP transport and authentication as the transfer.
+	if errors.Is(err, RcodeError(dns.RcodeNotImplemented)) || errors.Is(err, RcodeError(dns.RcodeFormatError)) {
+		current, probeErr := f.fetch(ctx, base.origin, base, target, dns.TypeSOA)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if current != nil || errors.Is(probeErr, ErrSerial) || errors.Is(probeErr, ErrAuthentication) {
+			return current, probeErr
+		}
+	}
+	snapshot, full := f.fetch(ctx, base.origin, nil, target, dns.TypeAXFR)
+	if full == nil {
+		snapshot, full = base.Reconcile(snapshot)
 	}
 	if full != nil {
 		return nil, fmt.Errorf("%w; full transfer after: %w", full, err)
@@ -123,7 +135,7 @@ func (f *Fetcher) FetchIXFR(ctx context.Context, base *Snapshot, target Target) 
 	return snapshot, nil
 }
 
-func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, target Target) (*Snapshot, error) {
+func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, target Target, qtype uint16) (*Snapshot, error) {
 	key, credential, err := target.resolve(f.keys)
 	if err != nil {
 		return nil, err
@@ -144,9 +156,13 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 	defer stopClose()
 	defer closeConnection(conn)
 	request := new(dns.Msg)
-	if base == nil {
+	switch qtype {
+	case dns.TypeAXFR:
 		request.SetAxfr(origin)
-	} else {
+	case dns.TypeSOA:
+		request.SetQuestion(origin, dns.TypeSOA)
+		request.RecursionDesired = false
+	case dns.TypeIXFR:
 		request.SetIxfr(origin, base.Serial(), base.soa.Ns, base.soa.Mbox)
 		request.Ns[0] = dns.Copy(base.soa)
 	}
@@ -235,11 +251,15 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 				return nil, ErrResponse
 			}
 		}
+		if qtype == dns.TypeSOA && (!reply.Authoritative || len(reply.Answer) != 1) {
+			return nil, ErrResponse
+		}
 		snapshot, receiveErr := stream.receive(reply.Answer, len(raw))
 		if receiveErr != nil {
 			return nil, receiveErr
 		}
-		if snapshot != nil {
+		// A newer SOA alone leaves the snapshot nil and calls for AXFR.
+		if snapshot != nil || qtype == dns.TypeSOA {
 			if sig == nil && !target.Unsigned {
 				return nil, ErrAuthentication
 			}

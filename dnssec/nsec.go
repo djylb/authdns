@@ -434,42 +434,59 @@ type RRSigner interface {
 // ZoneSigner supplies the key material and TTL policy for an online zone.
 type ZoneSigner interface {
 	RRSigner
+	Clock
 	// KeyRecords returns the complete DNSKEY RRset and any CDS and CDNSKEY
 	// RRsets that belong to it.
 	KeyRecords() []dns.RR
 	MaximumTTL() uint32
-	// KeyLifetime reports when KeyRecords should be replaced and when their
-	// signatures expire if they were signed elsewhere, which ends the publication
-	// of the whole zone. Zero means never.
-	KeyLifetime() (refreshAt, validUntil time.Time)
+	// KeyLifetime reports the replacement deadline and the serving
+	// interval of externally signed key records. Zero means unbounded.
+	KeyLifetime() (refreshAt, validFrom, validUntil time.Time)
 }
 
 // Publisher schedules refresh of complete signed snapshots.
 type Publisher interface {
 	ZoneSigner
+	// At pins the signing time for offline preparation of a transfer image.
+	At(instant time.Time) Publisher
 	RefreshAt(records []dns.RR) (time.Time, error)
 }
 
 // RefreshAt returns the earliest required re-signing or key change, including
-// the renewal of externally signed key records. It is the current time for an
-// expired signature.
+// the renewal of externally signed key records. Due deadlines retain their
+// original time. Inactive signatures cannot be scheduled for publication.
 func (s *Signer) RefreshAt(records []dns.RR) (time.Time, error) {
-	now := s.cfg.Clock.Now()
-	deadline := now.Add(s.cfg.Validity).Truncate(time.Second).Add(-s.cfg.RefreshBefore)
-	for _, rr := range records {
-		if signature, ok := rr.(*dns.RRSIG); ok {
-			if refresh := signatureTime(signature.Expiration, now).Add(-s.cfg.RefreshBefore); refresh.Before(deadline) {
-				deadline = refresh
-			}
-		}
+	now := s.Now()
+	change, until, err := signatureDeadlines(s, records, now)
+	if err != nil {
+		return time.Time{}, err
 	}
-	if change, _ := s.KeyLifetime(); !change.IsZero() && change.Before(deadline) {
+	deadline := now.Add(s.cfg.Validity).Truncate(time.Second)
+	if !until.IsZero() && until.Before(deadline) {
+		deadline = until
+	}
+	deadline = deadline.Add(-s.cfg.RefreshBefore)
+	if !change.IsZero() && change.Before(deadline) {
 		deadline = change
 	}
-	if deadline.Before(now) {
-		deadline = now
-	}
 	return deadline, nil
+}
+
+// signatureDeadlines checks the final image as a whole, including signatures produced
+// by a caller-supplied signer or before a clock change during the export.
+func signatureDeadlines(signer ZoneSigner, records []dns.RR, now time.Time) (change, expiration time.Time, err error) {
+	change, from, until := signer.KeyLifetime()
+	var window rrcheck.SignatureWindow
+	for _, rr := range records {
+		if sig, ok := rr.(*dns.RRSIG); ok && !window.Include(sig) {
+			return time.Time{}, time.Time{}, ErrRRset
+		}
+	}
+	if !rrcheck.ValidAt(now, from, until) || !window.Contains(now) {
+		return time.Time{}, time.Time{}, ErrInactive
+	}
+	_, expiration = window.Bounds(now)
+	return change, expiration, nil
 }
 
 // Export produces a signed default snapshot. It includes unchanged unsigned
@@ -533,6 +550,9 @@ func (z *Zone) Export(signer ZoneSigner) ([]dns.RR, error) {
 			return nil, err
 		}
 		result = append(result, signatures...)
+	}
+	if _, _, err := signatureDeadlines(signer, result, signer.Now()); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

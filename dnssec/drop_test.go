@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,6 +102,7 @@ func (m *zoneModel) drop(compromised ...Compromise) (Exposure, error) {
 	for _, c := range compromised {
 		m.drops.keys = append(m.drops.keys, c.Key)
 	}
+	m.checkObservation(next, m.observed)
 	m.drops.report(exposure)
 	m.adopt(next)
 	return exposure, nil
@@ -214,9 +216,10 @@ func TestDropLimits(t *testing.T) {
 
 // Any key can be dropped at any moment of any change, repeatedly.
 func TestDropInterruption(t *testing.T) {
-	phases := make(map[Phase]int)
-	disabling := 0
-	for seed := range modelSeeds(40) {
+	var phases [4]atomic.Bool
+	var disabling atomic.Bool
+	modelRuns(t, 40, func(t *testing.T, seed uint64) {
+		t.Helper()
 		m := newZoneModel(t, seed, modelTiming())
 		m.drops.central = m.random.IntN(2) == 0
 		pick := func() []Key {
@@ -263,9 +266,9 @@ func TestDropInterruption(t *testing.T) {
 			if len(m.state.Keys) == 0 {
 				break
 			}
-			phases[m.state.Phase]++
+			phases[m.state.Phase].Store(true)
 			if m.state.Disabling() {
-				disabling++
+				disabling.Store(true)
 			}
 			key := m.state.Keys[m.random.IntN(len(m.state.Keys))].DNSKEY
 			if _, err := m.drop(m.compromise(key, m.random.IntN(2) == 0)); errors.Is(err, ErrInactive) {
@@ -287,9 +290,14 @@ func TestDropInterruption(t *testing.T) {
 			m.settle()
 		}
 		m.forget()
+	})
+	for i := range phases {
+		if !phases[i].Load() {
+			t.Fatal("untested phase", i)
+		}
 	}
-	if len(phases) != 4 || disabling == 0 {
-		t.Fatal("untested phase", phases, disabling)
+	if !disabling.Load() {
+		t.Fatal("untested disable")
 	}
 }
 
@@ -298,44 +306,46 @@ func TestDropReport(t *testing.T) {
 	timing := Timing{MaxTTL: 7200, DSTTL: 500, KeySetValidity: 6 * time.Hour, DSValidity: 48 * time.Hour}
 	ksk, zsk := testKey(t, KeySigning), testKey(t, ZoneSigning)
 	stable := State{Step: 7, Keys: []StateKey{
-		{DNSKEY: ksk.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Anchored: true, HeldFrom: now},
+		{DNSKEY: ksk.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Requested: true, Anchored: true, HeldFrom: now},
 		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true, Cached: CachedAll},
 	}}
 	nextKSK, nextZSK := testKey(t, KeySigning), testKey(t, ZoneSigning)
+	parent := heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})
 	sets := now.Add(30 * 24 * time.Hour)
-	state, exposure, err := stable.Drop([]Compromise{{Key: zsk.DNSKEY, Successor: &nextZSK, KeySetsUntil: sets}}, Observation{Now: now}, timing)
+	state, exposure, err := stable.Drop([]Compromise{{Key: zsk.DNSKEY, Successor: &nextZSK, KeySetsUntil: sets}}, Observation{Now: now, Parent: parent}, timing)
 	if err != nil || state.Step != 8 || state.Phase != Stable || exposure != (Exposure{FailUntil: now.Add(2 * time.Hour), MisuseUntil: sets}) {
 		t.Fatalf("%+v %v", exposure, err)
 	}
 	// A deadline for the servers gives the latest time, and Advance the real one.
 	deadline := now.Add(time.Hour)
-	if e := state.Exposure(deadline, timing); !e.FailUntil.Equal(deadline.Add(2 * time.Hour)) {
+	if e := stateExposure(t, state, deadline, timing); !e.FailUntil.Equal(deadline.Add(2 * time.Hour)) {
 		t.Fatalf("%+v", e)
 	}
 	advance := func(applied uint64, parent []ParentServer, want Wait) {
 		t.Helper()
 		var wait Wait
-		if state, wait = state.Advance(Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want {
+		if state, wait = advanceState(t, state, Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want {
 			t.Fatalf("got %+v, want %+v", wait, want)
 		}
 	}
 	advance(7, nil, Wait{For: WaitServers})
 	now = now.Add(time.Minute)
 	until := now.Add(2 * time.Hour)
-	advance(8, nil, Wait{For: WaitCaches, Until: until})
-	if e := state.Exposure(now.Add(time.Hour), timing); e != (Exposure{FailUntil: until, MisuseUntil: sets, Settled: true}) {
+
+	advance(8, parent, Wait{For: WaitCaches, Until: until})
+	if e := stateExposure(t, state, now.Add(time.Hour), timing); e != (Exposure{FailUntil: until, MisuseUntil: sets, Settled: true}) {
 		t.Fatalf("%+v", e)
 	}
 	if _, err = state.Change([]Key{ksk, zsk}); !errors.Is(err, ErrKey) {
 		t.Fatal("a dropped key came back", err)
 	}
 	now = until
-	advance(8, nil, Wait{})
+	advance(8, parent, Wait{})
 	if len(state.Dropped) != 1 {
 		t.Fatal("forgot a key that can be misused")
 	}
 	now = sets
-	advance(8, nil, Wait{})
+	advance(8, parent, Wait{})
 	if len(state.Dropped) != 0 {
 		t.Fatal("remembers a harmless key")
 	}
@@ -351,7 +361,12 @@ func TestDropReport(t *testing.T) {
 	old[0].Hdr.Ttl = 9000
 	advance(8, []ParentServer{}, Wait{For: WaitParent})
 	advance(8, heldBy(old), Wait{For: WaitParent})
-	advance(8, heldBy(replaced), Wait{For: WaitCaches, Until: now.Add(9000 * time.Second)})
+	advance(8, heldBy(replaced), Wait{For: WaitParent})
+	if !state.Dropped[0].GoneAt.Equal(now) || !stateExposure(t, state, now, timing).FailUntil.Equal(now.Add(9000*time.Second)) {
+		t.Fatal("lost observed DS TTL")
+	}
+	now = now.Add(9000 * time.Second)
+	advance(8, heldBy(replaced), Wait{})
 	if state.Phase != Stable || !state.Keys[1].Anchored {
 		t.Fatalf("%+v", state)
 	}

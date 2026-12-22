@@ -9,9 +9,10 @@ import (
 )
 
 // Limits bounds UDP work, retained prefix keys and concurrent use of the
-// listeners. In every field zero selects the default and a negative value
-// removes that limit. Source prefixes are IPv4 /24 or IPv6 /56. One response
-// reserves 1232 bytes before evaluation; unused bytes are returned after packing.
+// listeners. Zero selects the default. A negative value disables Slip or
+// the indicated reservation and removes the limit in every other field.
+// Source prefixes are IPv4 /24 or IPv6 /56. One response reserves 1232
+// bytes before evaluation. Unused bytes are returned after packing.
 // A second starts with the first query after the previous one ended.
 type Limits struct {
 	// QueriesPerSecond bounds the evaluated queries of all sources. Default 20,000.
@@ -37,11 +38,19 @@ type Limits struct {
 	// ConnectionsPerPrefix bounds those of one source prefix. Default 32.
 	ConnectionsPerPrefix int
 	// Services bounds the updates, notifications and transfers in progress over
-	// UDP, TCP and TLS. Default 64. A datagram over the limit gets no answer, and
-	// a connection over it is closed.
+	// UDP, TCP, TLS and QUIC. Default 64. Excess datagrams are dropped,
+	// TCP and TLS connections closed and QUIC streams cancelled.
 	Services int
 	// ServicesPerPrefix bounds those of one source prefix. Default 8.
 	ServicesPerPrefix int
+	// ReservedServices keeps this many Services slots for updates and
+	// notifications together. Default 4, reduced to at most half of Services.
+	// A negative value disables the reservation. An explicit reservation
+	// can cover all slots. Unlimited services need no reservation.
+	ReservedServices int
+	// ReservedServicesPerPrefix applies the same rule to ServicesPerPrefix.
+	// Default 1, reduced to zero for a single slot.
+	ReservedServicesPerPrefix int
 }
 
 // LimitStats counts queries over a limit, by the limit that stopped them, and
@@ -64,7 +73,7 @@ type LimitStats struct {
 	Connections          uint64
 	ConnectionsPerPrefix uint64
 	// Services and ServicesPerPrefix count updates, notifications and transfers
-	// that were not started.
+	// that were not started, including transfers denied by reservations.
 	Services          uint64
 	ServicesPerPrefix uint64
 }
@@ -185,6 +194,13 @@ type budget struct {
 	enabled atomic.Bool
 }
 
+func reservation(value, total, standard int) int {
+	if value == 0 {
+		return min(standard, total/2)
+	}
+	return max(0, value)
+}
+
 func (l Limits) normalized() Limits {
 	l.QueriesPerSecond = bound(l.QueriesPerSecond, defaultQueries)
 	l.PerPrefix = bound(l.PerPrefix, defaultPrefix)
@@ -200,6 +216,8 @@ func (l Limits) normalized() Limits {
 	l.ConnectionsPerPrefix = bound(l.ConnectionsPerPrefix, defaultPrefixConnections)
 	l.Services = bound(l.Services, defaultServices)
 	l.ServicesPerPrefix = bound(l.ServicesPerPrefix, defaultPrefixServices)
+	l.ReservedServices = reservation(l.ReservedServices, l.Services, 4)
+	l.ReservedServicesPerPrefix = reservation(l.ReservedServicesPerPrefix, l.ServicesPerPrefix, 1)
 	return l
 }
 
@@ -212,8 +230,8 @@ func (s *Server) SetLimits(limits Limits) {
 	defer s.budget.mu.Unlock()
 	s.budget.set(limits)
 	applied := &s.budget.limits
-	s.connections.set(applied.Connections, applied.ConnectionsPerPrefix)
-	s.services.set(applied.Services, applied.ServicesPerPrefix)
+	s.connections.set(slotLimit(applied.Connections, 0), slotLimit(applied.ConnectionsPerPrefix, 0))
+	s.services.set(slotLimit(applied.Services, applied.ReservedServices), slotLimit(applied.ServicesPerPrefix, applied.ReservedServicesPerPrefix))
 }
 
 // Limits returns the limits as they were set.

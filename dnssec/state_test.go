@@ -41,16 +41,22 @@ type zoneModel struct {
 	handles map[string]crypto.Signer
 	// contents holds the keys and roles published at each step. A step without
 	// keys is an unsigned zone.
-	contents map[uint64][]Key
-	servers  []modelNode
-	parents  []modelNode
-	keyCache map[uint64]time.Time
-	data     map[uint64]time.Time
-	dsCache  map[string]cachedDS
-	gaps     int
-	lastGap  time.Time
-	observed Observation
-	drops    dropModel
+	contents  map[uint64][]Key
+	parentDS  map[uint64][]*dns.DS
+	signals   map[uint64][]dns.RR
+	previous  State
+	servers   []modelNode
+	parents   []modelNode
+	keyCache  map[uint64]time.Time
+	data      map[uint64]time.Time
+	dsCache   map[string]cachedDS
+	gaps      int
+	allowGap  bool
+	lastGap   time.Time
+	observed  Observation
+	older     Observation
+	validated map[cacheCombination]bool
+	drops     dropModel
 	// lagging delays the last server by this many ticks.
 	lagging int
 	// silent lets one in this many parent servers give no answer.
@@ -66,6 +72,11 @@ type modelNode struct {
 	delay   int
 }
 
+type cacheCombination struct {
+	ds                string
+	published, signed uint64
+}
+
 type cachedDS struct {
 	expires time.Time
 	records []dns.DS
@@ -77,7 +88,7 @@ func newZoneModel(t *testing.T, seed uint64, timing Timing) *zoneModel {
 		t: t, random: rand.New(rand.NewPCG(seed, 1)), timing: timing,
 		clock:   timeshim.NewFake(time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC)),
 		handles: make(map[string]crypto.Signer), contents: map[uint64][]Key{0: nil},
-		servers: make([]modelNode, 3), parents: make([]modelNode, 2),
+		validated: make(map[cacheCombination]bool), parentDS: map[uint64][]*dns.DS{0: {}}, signals: make(map[uint64][]dns.RR), servers: make([]modelNode, 3), parents: make([]modelNode, 2),
 		keyCache: make(map[uint64]time.Time), data: make(map[uint64]time.Time), dsCache: make(map[string]cachedDS),
 		drops: dropModel{keySets: make(map[uint64]time.Time), delegations: make(map[string]cachedDS)},
 	}
@@ -96,25 +107,36 @@ func (m *zoneModel) key(algorithm uint8, role Role) Key {
 // adopt persists a state and proves that servers can sign with it.
 func (m *zoneModel) adopt(state State) {
 	m.t.Helper()
+	m.previous = m.state
+	m.state = state
+	keys := state.SignerKeys(func(public dns.DNSKEY) crypto.Signer { return m.handles[public.PublicKey] })
+	signals, err := state.Signals(0)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	parent, err := state.ParentDS(0)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	if previous, known := m.contents[state.Step]; known {
+		if !slices.EqualFunc(keys, previous, func(a, b Key) bool { return a.DNSKEY == b.DNSKEY && a.Role == b.Role }) ||
+			!slices.EqualFunc(parent, m.parentDS[state.Step], func(a, b *dns.DS) bool { return *a == *b }) ||
+			!reflect.DeepEqual(signals, m.signals[state.Step]) {
+			m.t.Fatalf("step %d changed publication", state.Step)
+		}
+		return
+	}
 	encoded, err := json.Marshal(state)
 	if err != nil {
 		m.t.Fatal(err)
 	}
 	m.state = State{}
-	if err = json.Unmarshal(encoded, &m.state); err != nil || !reflect.DeepEqual(m.state, state) && len(state.Keys) != 0 {
+	if err = json.Unmarshal(encoded, &m.state); err != nil || !reflect.DeepEqual(m.state, state) {
 		m.t.Fatal("state does not survive storage", err)
 	}
-	if _, known := m.contents[state.Step]; known {
-		return
-	}
-	keys := m.state.SignerKeys(func(public dns.DNSKEY) crypto.Signer { return m.handles[public.PublicKey] })
-	m.contents[state.Step] = keys
+	m.contents[state.Step], m.parentDS[state.Step], m.signals[state.Step] = keys, parent, signals
 	if len(keys) == 0 {
 		return
-	}
-	signals, err := m.state.Signals(0)
-	if err != nil {
-		m.t.Fatal(err)
 	}
 	if _, err = New(Config{Clock: m.clock, Keys: keys, Signals: signals}); err != nil {
 		m.t.Fatalf("step %d, phase %d: %v", state.Step, state.Phase, err)
@@ -169,14 +191,12 @@ func (m *zoneModel) tick() Wait {
 	for i := range m.parents {
 		n := &m.parents[i]
 		m.node(n, 0, func() {
-			wanted, err := m.state.ParentDS(0)
-			if err != nil {
-				m.t.Fatal(err)
-			}
+			wanted := m.parentDS[m.state.Step]
 			n.ds = nil
 			for _, ds := range wanted {
-				ds.Hdr.Ttl = modelDSTTL
-				n.ds = append(n.ds, *ds)
+				record := *ds
+				record.Hdr.Ttl = modelDSTTL
+				n.ds = append(n.ds, record)
 			}
 		})
 		m.dsCache[fmt.Sprint(n.ds)] = cachedDS{records: n.ds, expires: now.Add(modelDSTTL * time.Second)}
@@ -184,12 +204,16 @@ func (m *zoneModel) tick() Wait {
 			observation.Parent[i] = ParentServer{Known: true, DS: n.ds}
 		}
 	}
-	m.observed = observation
+	m.older, m.observed = m.observed, observation
 	m.validate(now)
 	m.attack(now)
-	next, wait := m.state.Advance(observation, m.timing)
+	next, wait := advanceState(m.t, m.state, observation, m.timing)
+	m.checkObservation(next, observation)
 	m.adopt(next)
-	m.drops.report(m.state.Exposure(now, m.timing))
+	m.drops.report(stateExposure(m.t, m.state, now, m.timing))
+	if !m.allowGap && m.lastGap.Equal(now) && !now.Before(m.drops.limit.FailUntil) {
+		m.t.Fatalf("unreported validation gap at %v, step %d", now, next.Step)
+	}
 	return wait
 }
 
@@ -199,13 +223,19 @@ func (m *zoneModel) validate(now time.Time) {
 	maps.DeleteFunc(m.keyCache, expired)
 	maps.DeleteFunc(m.data, expired)
 	maps.DeleteFunc(m.dsCache, func(_ string, ds cachedDS) bool { return !now.Before(ds.expires) })
-	for _, ds := range m.dsCache {
+	for id, ds := range m.dsCache {
 		if len(ds.records) == 0 {
 			continue
 		}
 		for published := range m.keyCache {
 			for signed := range m.data {
-				if !validates(ds.records, m.contents[published], m.contents[signed]) {
+				combination := cacheCombination{id, published, signed}
+				ok, found := m.validated[combination]
+				if !found {
+					ok = validators(ds.records, m.contents[published], m.contents[signed])
+					m.validated[combination] = ok
+				}
+				if !ok {
 					m.gaps++
 					m.lastGap = now
 				}
@@ -225,7 +255,14 @@ func validates(ds []dns.DS, published, signed []Key) bool {
 				continue
 			}
 			for k := range ds {
-				entry = entry || key.Role.signsKeys() && identifies(&ds[k], &key.DNSKEY)
+				if !key.Role.signsKeys() || ds[k].Algorithm != key.DNSKEY.Algorithm {
+					continue
+				}
+				computed := key.DNSKEY.ToDS(ds[k].DigestType)
+				if computed != nil && computed.KeyTag == ds[k].KeyTag && computed.Digest == ds[k].Digest {
+					entry = true
+					break
+				}
 			}
 			data = data || slices.ContainsFunc(signed, func(s Key) bool {
 				return s.Role.signsData() && s.DNSKEY.PublicKey == key.DNSKEY.PublicKey
@@ -238,21 +275,63 @@ func validates(ds []dns.DS, published, signed []Key) bool {
 	return true
 }
 
-// settle runs until the change completes and all caches have expired.
+// The second resolver ignores unsupported digests (RFC 6840 section 5.2).
+func validators(ds []dns.DS, published, signed []Key) bool {
+	if !validates(ds, published, signed) {
+		return false
+	}
+	if !slices.ContainsFunc(ds, unknownDigest) {
+		return true
+	}
+	return validates(slices.DeleteFunc(slices.Clone(ds), unknownDigest), published, signed)
+}
+
+func unknownDigest(ds dns.DS) bool { return ds.DigestType == 255 }
+
+func (m *zoneModel) checkTimes(next State, now time.Time) {
+	m.t.Helper()
+	check := func(times ...time.Time) {
+		for _, at := range times {
+			if at.After(now) {
+				m.t.Fatalf("future observation %v at %v", at, now)
+			}
+		}
+	}
+	check(next.ObservedAt, next.ParentAt, next.AppliedAt, next.ConfirmedAt, next.CleanAt)
+	for _, k := range next.Keys {
+		check(k.PresentAt, k.AbsentAt, k.HeldFrom)
+	}
+	for _, d := range next.Dropped {
+		check(d.ReplacedAt, d.GoneAt)
+	}
+}
+
+func (m *zoneModel) checkObservation(next State, o Observation) {
+	m.t.Helper()
+	m.checkTimes(next, o.Now)
+	for _, k := range m.state.Keys {
+		if slices.ContainsFunc(next.Keys, func(other StateKey) bool { return other.DNSKEY == k.DNSKEY }) || next.dropped(&k.DNSKEY) {
+			continue
+		}
+		for _, cached := range m.dsCache {
+			for _, ds := range cached.records {
+				if ds.Algorithm == k.DNSKEY.Algorithm && ds.KeyTag == k.DNSKEY.KeyTag() && (unknownDigest(ds) || ds.Digest == k.DNSKEY.ToDS(ds.DigestType).Digest) {
+					m.t.Fatalf("withdrew a possible DS target at step %d", next.Step)
+				}
+			}
+		}
+	}
+}
+
+// settle runs until the coordinator reports no outstanding wait.
 func (m *zoneModel) settle() {
 	m.t.Helper()
 	for range 2000 {
-		if m.state.Phase == Stable {
-			break
+		if m.tick().For == WaitNothing && m.state.Phase == Stable {
+			return
 		}
-		m.tick()
 	}
-	if m.state.Phase != Stable {
-		m.t.Fatalf("stuck in phase %d", m.state.Phase)
-	}
-	for range 5 {
-		m.tick()
-	}
+	m.t.Fatalf("stuck in phase %d", m.state.Phase)
 }
 
 func (m *zoneModel) run(ticks int) {
@@ -362,7 +441,8 @@ func TestStateWithoutValidationGap(t *testing.T) {
 // Disabling can interrupt any change at any moment, and signing can resume at
 // any moment of disabling.
 func TestStateInterruption(t *testing.T) {
-	for seed := range modelSeeds(30) {
+	modelRuns(t, 30, func(t *testing.T, seed uint64) {
+		t.Helper()
 		m := newZoneModel(t, seed, Timing{MaxTTL: modelMaxTTL, DSTTL: modelDSTTL})
 		m.silent = 2 * m.random.IntN(3)
 		algorithms := []uint8{dns.ED25519, dns.ECDSAP256SHA256}
@@ -386,7 +466,20 @@ func TestStateInterruption(t *testing.T) {
 		if m.gaps != 0 {
 			t.Fatalf("seed %d: %d validation gaps", seed, m.gaps)
 		}
-	}
+	})
+}
+
+// modelRuns lets the test runner bound the number of simultaneous histories.
+func modelRuns(t *testing.T, usual uint64, run func(*testing.T, uint64)) {
+	t.Helper()
+	t.Run("seeds", func(t *testing.T) {
+		for seed := range modelSeeds(usual) {
+			t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
+				t.Parallel()
+				run(t, seed)
+			})
+		}
+	})
 }
 
 // The model must be able to see the gaps that the waits prevent.
@@ -394,6 +487,7 @@ func TestStateModelDetectsShortWaits(t *testing.T) {
 	gaps := 0
 	for seed := range uint64(4) {
 		m := newZoneModel(t, seed, Timing{MaxTTL: 1, DSTTL: 1})
+		m.allowGap = true
 		m.change(m.key(dns.ED25519, KeySigning), m.key(dns.ED25519, ZoneSigning))
 		m.settle()
 		m.change(m.key(dns.ECDSAP256SHA256, Combined))
@@ -411,7 +505,7 @@ func TestStateWaits(t *testing.T) {
 	first, second := testKey(t, KeySigning), testKey(t, KeySigning)
 	zsk := testKey(t, ZoneSigning)
 	stable := State{Step: 7, Keys: []StateKey{
-		{DNSKEY: first.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Anchored: true, HeldFrom: now},
+		{DNSKEY: first.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Requested: true, Anchored: true, HeldFrom: now},
 		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true, Cached: CachedAll},
 	}}
 	same, err := stable.Change([]Key{first, zsk})
@@ -428,7 +522,7 @@ func TestStateWaits(t *testing.T) {
 	advance := func(applied uint64, parent []ParentServer, want Wait, phase Phase) {
 		t.Helper()
 		var wait Wait
-		if state, wait = state.Advance(Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want || state.Phase != phase {
+		if state, wait = advanceState(t, state, Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want || state.Phase != phase {
 			t.Fatalf("got %+v in phase %d, want %+v in phase %d", wait, state.Phase, want, phase)
 		}
 	}
@@ -456,7 +550,7 @@ func TestStateWaits(t *testing.T) {
 	advance(9, held(append(slices.Clone(old), next...), next), Wait{For: WaitParent}, Parent)
 	advance(9, held(next, next), Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
 	now = now.Add(700 * time.Second)
-	advance(9, nil, Wait{}, Stable)
+	advance(9, held(next, next), Wait{}, Stable)
 	if state.Step != 10 || len(state.Keys) != 2 || !state.Keys[1].Anchored {
 		t.Fatalf("%+v", state)
 	}
@@ -499,8 +593,7 @@ func TestStateSignals(t *testing.T) {
 	if ds, signals := count(enabling); ds != 0 || signals != 0 {
 		t.Fatal("delegation requested before the signatures are visible")
 	}
-	parent := enabling
-	parent.Phase = Parent
+	parent := enabling.enter(Parent)
 	if ds, signals := count(parent); ds != 1 || signals != 2 {
 		t.Fatal(ds, signals)
 	}
@@ -516,7 +609,7 @@ func TestStateSignals(t *testing.T) {
 
 func TestStateRejectsKeys(t *testing.T) {
 	ksk, zsk := testKey(t, KeySigning), testKey(t, ZoneSigning)
-	state := State{Keys: []StateKey{{DNSKEY: ksk.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Anchored: true}, {DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true}}}
+	state := State{Keys: []StateKey{{DNSKEY: ksk.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Requested: true, Anchored: true}, {DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true}}}
 	otherTTL := testKey(t, ZoneSigning)
 	otherTTL.DNSKEY.Hdr.Ttl = 60
 	standby := zsk
@@ -534,4 +627,22 @@ func TestStateRejectsKeys(t *testing.T) {
 			t.Error("accepted", name)
 		}
 	}
+}
+
+func advanceState(t *testing.T, s State, o Observation, timing Timing) (State, Wait) {
+	t.Helper()
+	next, wait, err := s.Advance(o, timing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next, wait
+}
+
+func stateExposure(t *testing.T, s State, now time.Time, timing Timing) Exposure {
+	t.Helper()
+	e, err := s.Exposure(now, timing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
 }

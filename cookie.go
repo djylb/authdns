@@ -79,26 +79,21 @@ func validCookie(keys [][16]byte, data []byte, addr netip.Addr, stamp uint32) bo
 	return valid == 1
 }
 
-// verifies reports whether a datagram carries a cookie that this jar issued to
-// its source address.
-func (j *CookieJar) verifies(packet []byte, address netip.Addr, now time.Time) bool {
-	if j == nil {
-		return false
+// serviceCookie uses the query policy and the same key generation for the
+// address proof and for the reply. A client cookie alone proves no address.
+func (j *CookieJar) serviceCookie(packet []byte, client Client, now time.Time) (*dns.EDNS0_COOKIE, int, bool) {
+	var message dns.Msg
+	if j.active.Load() == nil || message.Unpack(packet) != nil {
+		return nil, 0, false
 	}
-	keys := j.active.Load()
-	message := new(dns.Msg)
-	if keys == nil || !address.IsValid() || message.Unpack(packet) != nil {
-		return false
-	}
-	opt := message.IsEdns0()
-	if opt == nil {
-		return false
-	}
-	for _, option := range opt.Option {
-		if cookie, ok := option.(*dns.EDNS0_COOKIE); ok {
-			data, err := hex.DecodeString(cookie.Cookie)
-			return err == nil && validCookie(*keys, data, address.WithZone(""), uint32(now.Unix()))
+	if opt := message.IsEdns0(); opt != nil {
+		for _, option := range opt.Option {
+			if cookie, ok := option.(*dns.EDNS0_COOKIE); ok {
+				e := extensions{cookie: cookie}
+				code := e.cookieReply(j, client, now)
+				return e.cookie, code, code == 0 && e.cookie != nil && len(cookie.Cookie) > 16
+			}
 		}
 	}
-	return false
+	return nil, 0, false
 }

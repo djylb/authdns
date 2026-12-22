@@ -39,8 +39,8 @@ type Config struct {
 	// held. It supplies the complete DNSKEY RRset, any CDS and CDNSKEY RRsets
 	// and their signatures. Keys then holds only zone-signing keys from that
 	// set, and Signals must be empty. A set is accepted outside its validity, so
-	// that a server can start before its clock is right. KeyLifetime reports the
-	// end, and a zone compiled with the Signer answers only until then.
+	// that a server can start before its clock is right. KeyLifetime reports
+	// the interval during which the entire zone may be served.
 	SignedKeys    []dns.RR
 	Validity      time.Duration
 	RefreshBefore time.Duration
@@ -73,6 +73,7 @@ type Signer struct {
 	anchors []dns.DNSKEY
 	// external holds the key records that were signed elsewhere, by type.
 	external      map[uint16]externalSet
+	externalFrom  time.Time
 	externalUntil time.Time
 	cfg           Config
 	mu            sync.Mutex
@@ -259,15 +260,17 @@ func (s *Signer) importKeys() error {
 		}
 	}
 	s.external = make(map[uint16]externalSet, len(sets))
+	var window rrcheck.SignatureWindow
 	for _, set := range sets {
-		if err := s.importSet(set, sets[0], signatures[set[0].Header().Rrtype]); err != nil {
+		if err := s.importSet(set, sets[0], signatures[set[0].Header().Rrtype], &window); err != nil {
 			return err
 		}
 	}
+	s.externalFrom, s.externalUntil = window.Bounds(s.Now())
 	return nil
 }
 
-func (s *Signer) importSet(set, public []dns.RR, signatures []*dns.RRSIG) error {
+func (s *Signer) importSet(set, public []dns.RR, signatures []*dns.RRSIG, window *rrcheck.SignatureWindow) error {
 	kind := set[0].Header().Rrtype
 	records, err := s.validateRRset(set, s.origin)
 	if err != nil {
@@ -280,8 +283,7 @@ func (s *Signer) importSet(set, public []dns.RR, signatures []*dns.RRSIG) error 
 	imported := externalSet{id: id}
 	signedBy := make(map[uint8]bool)
 	for _, sig := range signatures {
-		until := signatureTime(sig.Expiration, s.cfg.Clock.Now())
-		if lifetime := sig.Expiration - sig.Inception; lifetime == 0 || lifetime >= 1<<31 || sig.Hdr.Ttl != set[0].Header().Ttl || sig.OrigTtl != sig.Hdr.Ttl {
+		if !window.Include(sig) || sig.Hdr.Ttl != set[0].Header().Ttl || sig.OrigTtl != sig.Hdr.Ttl {
 			return fmt.Errorf("%w: key record signature validity", ErrRRset)
 		}
 		i := slices.IndexFunc(public, func(rr dns.RR) bool {
@@ -297,9 +299,6 @@ func (s *Signer) importSet(set, public []dns.RR, signatures []*dns.RRSIG) error 
 			s.anchors = append(s.anchors, *key)
 		}
 		imported.signatures = append(imported.signatures, sig)
-		if s.externalUntil.IsZero() || until.Before(s.externalUntil) {
-			s.externalUntil = until
-		}
 	}
 	for _, rr := range public {
 		if !signedBy[rr.(*dns.DNSKEY).Algorithm] {
@@ -346,16 +345,35 @@ func (s *Signer) KeyRecords() []dns.RR {
 	return records
 }
 
-// KeyLifetime reports when the key records need a replacement and when their
-// external signatures expire. Zero times mean that nothing is scheduled.
-func (s *Signer) KeyLifetime() (refreshAt, validUntil time.Time) {
+// Now returns the current signing time.
+func (s *Signer) Now() time.Time { return s.cfg.Clock.Now() }
+
+type fixedClock struct{ instant time.Time }
+
+func (c fixedClock) Now() time.Time { return c.instant }
+
+// At returns a publisher with an independent cache and a fixed signing time.
+// Use it only for offline preparation. Serving must use the live clock.
+func (s *Signer) At(instant time.Time) Publisher {
+	cfg := s.cfg
+	cfg.Clock = fixedClock{instant}
+	return &Signer{
+		cfg: cfg, origin: s.origin, published: s.published, anchors: s.anchors,
+		external: s.external, externalFrom: s.externalFrom, externalUntil: s.externalUntil,
+		cache: make(map[[32]byte]cached),
+	}
+}
+
+// KeyLifetime returns the replacement deadline and the common serving
+// interval of the external key records. Zero times mean no bound.
+func (s *Signer) KeyLifetime() (refreshAt, validFrom, validUntil time.Time) {
 	refreshAt = s.cfg.NextChange
 	if s.external != nil {
 		if at := s.externalUntil.Add(-s.cfg.RefreshBefore); refreshAt.IsZero() || at.Before(refreshAt) {
 			refreshAt = at
 		}
 	}
-	return refreshAt, s.externalUntil
+	return refreshAt, s.externalFrom, s.externalUntil
 }
 
 // MaximumTTL returns the declared record-TTL bound used to validate RRsets. A
@@ -386,7 +404,8 @@ func delegationSigners(keys []dns.DNSKEY, digest uint8) ([]*dns.DS, error) {
 
 // Sign returns RRSIGs for a complete, non-empty, homogeneous RRset. It rejects
 // RRsets whose owner is outside the configured zone or whose TTL exceeds the
-// declared MaxTTL. Returned records are owned by the caller.
+// declared MaxTTL. Outside the external key set's validity it returns
+// ErrInactive. Returned records are owned by the caller.
 func (s *Signer) Sign(rrset []dns.RR) ([]dns.RR, error) {
 	if len(rrset) == 0 || rrcheck.IsNil(rrset[0]) {
 		return nil, ErrRRset
@@ -457,7 +476,10 @@ func (p *PreparedSet) Sign(owner string) ([]dns.RR, error) {
 }
 
 func (s *Signer) sign(records []dns.RR, id [32]byte, owner string) ([]dns.RR, error) {
-	now := s.cfg.Clock.Now()
+	now := s.Now()
+	if !rrcheck.ValidAt(now, s.externalFrom, s.externalUntil) {
+		return nil, ErrInactive
+	}
 	kind := records[0].Header().Rrtype
 	if external, ok := s.external[kind]; ok {
 		if external.id != id {
@@ -492,8 +514,17 @@ func (s *Signer) sign(records []dns.RR, id [32]byte, owner string) ([]dns.RR, er
 	if len(result) == 0 {
 		return nil, ErrInactive
 	}
-	refreshAt := now.Add(s.cfg.Validity).Truncate(time.Second).Add(-s.cfg.RefreshBefore)
-	s.save(id, cached{signatures: result, notBefore: now.Add(-s.cfg.Skew).Truncate(time.Second), refreshAt: refreshAt})
+	// All keys use the same pair of wire timestamps.
+	var window rrcheck.SignatureWindow
+	if !window.Include(result[0].(*dns.RRSIG)) {
+		return nil, ErrConfig
+	}
+	from, until := window.Bounds(now)
+	finished := s.Now()
+	if !rrcheck.ValidAt(finished, from, until) || !rrcheck.ValidAt(finished, s.externalFrom, s.externalUntil) {
+		return nil, ErrInactive
+	}
+	s.save(id, cached{signatures: result, notBefore: from, refreshAt: until.Add(-s.cfg.RefreshBefore)})
 	return cloneSignatures(result, owner), nil
 }
 
@@ -549,15 +580,6 @@ func dnsTime(t time.Time) uint32 {
 	// RFC 4034 signature times use seconds modulo 2^32. Validity spans are
 	// restricted below half the serial space, including the backdating window.
 	return uint32(t.Unix() & 0xffffffff)
-}
-
-// signatureTime converts a signature time to the closest instant around now.
-func signatureTime(at uint32, now time.Time) time.Time {
-	now = now.Truncate(time.Second)
-	if ahead := at - dnsTime(now); ahead < 1<<31 {
-		return now.Add(time.Duration(ahead) * time.Second)
-	}
-	return now.Add(-time.Duration(dnsTime(now)-at) * time.Second)
 }
 
 func normalizeEscapedRecords(records []dns.RR) ([]dns.RR, error) {
@@ -631,7 +653,7 @@ func (s *Signer) load(identity [32]byte, now time.Time) []dns.RR {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, exists := s.cache[identity]
-	if exists && !now.Before(entry.notBefore) && now.Before(entry.refreshAt) {
+	if exists && rrcheck.ValidAt(now, entry.notBefore, entry.refreshAt) {
 		s.hits++
 		return entry.signatures
 	}

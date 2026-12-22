@@ -76,7 +76,7 @@ func TestSignedKeySet(t *testing.T) {
 	if at, e := server.RefreshAt(nil); e != nil || !at.Equal(clock.Now().Add(23*time.Hour)) {
 		t.Fatal(at, e)
 	}
-	refresh, until := server.KeyLifetime()
+	refresh, _, until := server.KeyLifetime()
 	if want := clock.Now().Add(30 * 24 * time.Hour); !until.Equal(want) || !refresh.Equal(want.Add(-time.Hour)) {
 		t.Fatal(refresh, until)
 	}
@@ -94,7 +94,7 @@ func TestSignedKeySet(t *testing.T) {
 		if server, err = New(config); err != nil {
 			t.Fatal(now, err)
 		}
-		if _, end := server.KeyLifetime(); !end.Equal(until) {
+		if _, _, end := server.KeyLifetime(); !end.Equal(until) {
 			t.Fatal(now, end)
 		}
 	}
@@ -170,5 +170,56 @@ func TestStandbyKey(t *testing.T) {
 	foreign.Role = Standby
 	if _, err = New(Config{Clock: clock, Keys: []Key{active, foreign}}); !errors.Is(err, ErrInactive) {
 		t.Fatal("published an algorithm that signs nothing", err)
+	}
+}
+
+func TestSignedKeySetWindowAcrossWrap(t *testing.T) {
+	// DNSKEY expires first. A later CDS signature sets the start of service.
+	wrap := time.Unix(1<<32, 0)
+	holder := timeshim.NewFake(wrap.Add(-2 * time.Hour))
+	ksk, zsk := splitKeys(t, dns.ED25519)
+	signals, err := ChildSignals([]Key{ksk}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := Config{Clock: holder, Keys: append(publicOnly(zsk), ksk), Signals: signals, Validity: 3 * time.Hour}
+	first, err := SignKeySet(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder.AdvanceTo(wrap.Add(5 * time.Minute))
+	second, err := SignKeySet(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, rr := range second.Records {
+		if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeCDS {
+			first.Records[i] = sig
+		}
+	}
+	clock := timeshim.NewFake(wrap.Add(-time.Second))
+	signer, err := New(Config{Clock: clock, Keys: []Key{zsk}, SignedKeys: first.Records, RefreshBefore: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh, from, until := signer.KeyLifetime()
+	if !from.Equal(wrap) || !until.Equal(wrap.Add(time.Hour)) || !refresh.Equal(until.Add(-time.Minute)) {
+		t.Fatal(refresh, from, until)
+	}
+	prepared, err := signer.PrepareSet(baseRecords(t)[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{wrap.Add(-time.Second), wrap, until} {
+		clock.AdvanceTo(at)
+		_, signErr := prepared.Sign(ksk.DNSKEY.Hdr.Name)
+		_, refreshErr := signer.RefreshAt(first.Records)
+		if at.Equal(wrap) {
+			if signErr != nil || refreshErr != nil {
+				t.Fatal(at, signErr, refreshErr)
+			}
+		} else if !errors.Is(signErr, ErrInactive) || !errors.Is(refreshErr, ErrInactive) {
+			t.Fatal(at, signErr, refreshErr)
+		}
 	}
 }

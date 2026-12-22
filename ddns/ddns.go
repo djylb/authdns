@@ -316,7 +316,8 @@ func connectionClient(r *http.Request) Client {
 //
 // IPv4 addresses come from myip, myipv4 or ip, and IPv6 addresses from myipv6,
 // ipv6, myip or ip. The first parameter that says something about the family
-// decides; blank items and an empty myip or ip only count if nothing else does.
+// decides. Every parameter in that family and group must be valid and unique.
+// Blank items and an empty myip or ip only count if nothing else does.
 // Any parameter can be limited to one or more hosts, as in
 // "myipv4:nas.example.com=192.0.2.4"; that precedes the general ones and adds
 // the host to the request.
@@ -512,10 +513,11 @@ func read(values url.Values, perName bool) reading {
 	}
 }
 
-// findChange returns what the first parameter that decides about a family says.
+// findChange validates the entire group, keeping the first decisive value.
 // Without one it returns a shared empty value or else a blank item, if any.
 func findChange(values url.Values, parameters []parameter, ipv4, perName bool) finding {
-	var weak Change
+	var best Change
+	var decided bool
 	for _, p := range parameters {
 		list := values[p.name]
 		if len(list) == 0 {
@@ -528,15 +530,16 @@ func findChange(values url.Values, parameters []parameter, ipv4, perName bool) f
 		if reason != "" {
 			return finding{err: &RequestError{Code: BadAgent, Reason: reason, Parameter: p.name, Value: list[0]}}
 		}
-		change.Shared, change.PerName = p.shared, perName
-		if change.State > Empty || change.State == Empty && !p.shared {
-			return finding{change: change}
+		if decided {
+			continue
 		}
-		if change.State > weak.State {
-			weak = change
+		decided = change.State > Empty || change.State == Empty && !p.shared
+		if decided || change.State > best.State {
+			change.Shared, change.PerName = p.shared, perName
+			best = change
 		}
 	}
-	return finding{change: weak}
+	return finding{change: best}
 }
 
 // parseChange reads one value for one family. It is Absent if a shared value

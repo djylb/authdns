@@ -32,7 +32,7 @@ func validSIG0(key dns.KEY) bool {
 // verifySIG0 returns the canonical name of the key that signed the packet, or
 // an empty string.
 func (p *updatePolicy) verifySIG0(m *dns.Msg, raw []byte, now time.Time) string {
-	if len(m.Extra) == 0 || len(m.Extra) > 2 {
+	if len(m.Extra) == 0 {
 		return ""
 	}
 	sig, ok := m.Extra[len(m.Extra)-1].(*dns.SIG)

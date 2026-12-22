@@ -217,14 +217,10 @@ func (e *evaluation) respond(ctx context.Context, z *Zone, response *dns.Msg, qu
 			if next == nil || next.refused || next != z && query.Subnet.IsValid() {
 				return firstMatch, nil
 			}
-			if !next.validUntil.IsZero() {
-				if !query.Now.Before(next.validUntil) {
-					return "", ErrUnavailable
-				}
-				if e.until.IsZero() || next.validUntil.Before(e.until) {
-					e.until = next.validUntil
-				}
+			if next.expired(query.Now) {
+				return "", ErrUnavailable
 			}
+			e.until = earliest(e.until, next.validUntil)
 			z = next
 			query.Origin = z.origin
 		}

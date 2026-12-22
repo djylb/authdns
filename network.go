@@ -14,6 +14,7 @@ import (
 
 	"github.com/djylb/authdns/internal/deadline"
 	"github.com/djylb/authdns/internal/rrcheck"
+	"github.com/djylb/authdns/internal/transaction"
 	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
 )
@@ -147,8 +148,13 @@ func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener
 			if h.Bits&0xf800 == 0 && h.Qdcount == 0 && h.Ancount == 0 && h.Nscount == 0 && h.Arcount == 1 {
 				return dns.MsgAccept
 			}
-			if options.Updates != nil && h.Bits&0x8000 == 0 && h.Bits>>11&15 == dns.OpcodeUpdate && h.Qdcount == 1 && h.Arcount <= 2 {
-				return dns.MsgAccept
+			// The 16-bit frame bounds the message. The service validates
+			// transaction records after decoding the ordinary sections.
+			if h.Bits&0x8000 == 0 && h.Qdcount == 1 {
+				opcode := h.Bits >> 11 & 15
+				if options.Updates != nil && opcode == dns.OpcodeUpdate || options.Transfers != nil && opcode == dns.OpcodeNotify {
+					return dns.MsgAccept
+				}
 			}
 			return dns.DefaultMsgAcceptFunc(h)
 		}
@@ -293,12 +299,20 @@ func (o NetworkOptions) service(packet []byte, transport Transport) (serviceFunc
 		}, o.ServiceTimeout
 	}
 	stream := func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error {
+		if client.Transport == DoQ {
+			return o.Transfers.StreamDoQ(ctx, packet, client.Address, send)
+		}
 		return o.Transfers.Stream(ctx, packet, client.Address, send)
 	}
 	if opcode == dns.OpcodeNotify {
 		return stream, o.ServiceTimeout
 	}
 	return stream, 0
+}
+
+// Only transfers use the QUERY opcode among dispatched services.
+func (s *Server) acquireService(packet []byte, address netip.Addr) (slot, bool) {
+	return s.services.acquire(address, packet[2]>>3&15 == dns.OpcodeQuery)
 }
 
 // startService answers one datagram outside the workers of ordinary queries. A
@@ -318,14 +332,14 @@ func (s *Server) startService(ctx context.Context, group *sync.WaitGroup, reques
 			s.budget.finish(window, size)
 		}
 	}
-	prefix, ok := s.services.acquire(request.client.Address)
+	token, ok := s.acquireService(request.packet, request.client.Address)
 	if !ok {
 		finish(0)
 		return
 	}
 	request.packet = slices.Clone(request.packet)
 	group.Go(func() {
-		defer s.services.release(prefix)
+		defer s.services.release(token)
 		size := 0
 		defer func() { finish(size) }()
 		send := request.send
@@ -333,7 +347,6 @@ func (s *Server) startService(ctx context.Context, group *sync.WaitGroup, reques
 			size = len(reply)
 			return send(reply)
 		}
-		request.client.Verified = s.cookies.verifies(request.packet, request.client.Address, s.clock.Now())
 		_ = s.runService(ctx, request)
 	})
 }
@@ -345,7 +358,43 @@ func (s *Server) runService(ctx context.Context, request service) error {
 		defer cancel()
 		ctx = bounded
 	}
+	request.client.Verified = request.client.Transport.IsStream()
+	if s.cookies != nil {
+		cookie, code, verified := s.cookies.serviceCookie(request.packet, request.client, s.clock.Now())
+		request.client.Verified = request.client.Verified || verified
+		if cookie != nil || code != 0 {
+			ctx = transaction.WithCookie(ctx, cookie, code)
+		}
+	}
 	return request.serve(ctx, request.packet, request.client, request.send)
+}
+
+// ServeStreamService dispatches one bounded stream message to the configured
+// update or transfer handler, sharing the server's service slots and cookies.
+// It returns false for ordinary queries and packets without a handler. The
+// transport supplies the authenticated peer address, framing and write deadline.
+// On error it must close the stream.
+func (s *Server) ServeStreamService(ctx context.Context, packet []byte, client Client, options NetworkOptions, send func([]byte) error) (bool, error) {
+	if !client.Transport.IsStream() || send == nil || !options.valid() {
+		return false, ErrConfig
+	}
+	if len(packet) > dns.MaxMsgSize {
+		return false, ErrPacket
+	}
+	serve, timeout := networkDefaults(options).service(packet, client.Transport)
+	if serve == nil {
+		return false, nil
+	}
+	return true, s.runStreamService(ctx, service{serve: serve, timeout: timeout, packet: packet, client: client, send: send})
+}
+
+func (s *Server) runStreamService(ctx context.Context, request service) error {
+	token, free := s.acquireService(request.packet, request.client.Address)
+	if !free {
+		return ErrLimited
+	}
+	defer s.services.release(token)
+	return s.runService(ctx, request)
 }
 
 // serveStream handles one framed message. Requests with a transaction
@@ -353,15 +402,11 @@ func (s *Server) runService(ctx context.Context, request service) error {
 func (s *Server) serveStream(ctx context.Context, writer dns.ResponseWriter, request *dns.Msg, options NetworkOptions) {
 	if addr, ok := writer.RemoteAddr().(*wireAddr); ok {
 		if serve, timeout := options.service(addr.packet, options.secure); serve != nil {
-			client := Client{Address: peerAddress(addr.Addr), Transport: options.secure, Verified: true}
-			err := ErrLimited
-			if prefix, free := s.services.acquire(client.Address); free {
-				err = s.runService(ctx, service{serve: serve, timeout: timeout, packet: addr.packet, client: client, send: func(message []byte) error {
-					_, writeErr := writer.Write(message)
-					return writeErr
-				}})
-				s.services.release(prefix)
-			}
+			client := Client{Address: peerAddress(addr.Addr), Transport: options.secure}
+			err := s.runStreamService(ctx, service{serve: serve, timeout: timeout, packet: addr.packet, client: client, send: func(message []byte) error {
+				_, writeErr := writer.Write(message)
+				return writeErr
+			}})
 			if err != nil {
 				// A partial transfer must not look complete.
 				err = joinClose(err, writer.Close())
@@ -437,13 +482,13 @@ func (l *boundedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		prefix, ok := l.slots.acquire(peerAddress(conn.RemoteAddr()))
+		token, ok := l.slots.acquire(peerAddress(conn.RemoteAddr()), false)
 		if !ok {
 			_ = conn.Close()
 			continue
 		}
 		now := time.Now()
-		wrapped := &deadlineConn{Conn: conn, owner: l, prefix: prefix, expires: now.Add(l.options.ConnectionLifetime)}
+		wrapped := &deadlineConn{Conn: conn, owner: l, token: token, expires: now.Add(l.options.ConnectionLifetime)}
 		l.mu.Lock()
 		l.conns[wrapped] = struct{}{}
 		closed := l.closed
@@ -503,7 +548,7 @@ type deadlineConn struct {
 
 	frame    atomic.Pointer[wireAddr]
 	owner    *boundedListener
-	prefix   netip.Prefix
+	token    slot
 	expires  time.Time
 	once     sync.Once
 	closeErr error
@@ -540,7 +585,7 @@ func (c *deadlineConn) Close() error {
 		c.owner.mu.Lock()
 		delete(c.owner.conns, c)
 		c.owner.mu.Unlock()
-		c.owner.slots.release(c.prefix)
+		c.owner.slots.release(c.token)
 	})
 	return c.closeErr
 }

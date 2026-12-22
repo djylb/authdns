@@ -39,7 +39,8 @@ type UpdateRequest struct {
 }
 
 // Check evaluates the prerequisites against the complete published records of
-// the zone. A failed prerequisite is reported as an UpdateError.
+// the zone, including generated records. Use the editable input for Apply.
+// A failed prerequisite is reported as an UpdateError.
 func (r UpdateRequest) Check(records []dns.RR) error {
 	records, err := normalizedRecords(records)
 	if err != nil {
@@ -279,37 +280,34 @@ func (h *UpdateHandler) ServeUpdate(ctx context.Context, packet []byte, client C
 	if client.Transport.IsStream() {
 		limit = dns.MaxMsgSize
 	}
+	request := transaction.NewRequest(ctx, m, packet)
 	sig := m.IsTsig()
 	if sig == nil {
 		key := policy.verifySIG0(m, packet, h.clock.Now())
 		if key == "" {
 			return nil, ErrPacket
 		}
-		code := dns.RcodeFormatError
-		if rrcheck.ValidSubnetWire(packet) {
-			code = h.process(ctx, policy, m, client, key)
-		}
-		reply := transaction.Reply(m, code)
+		reply := request.Reply(h.process(ctx, policy, request, client, key))
 		if policy.response != nil {
 			return policy.response.sign(packet, reply, limit, h.clock.Now())
 		}
 		return reply.Pack()
 	}
 	now := h.clock.Now()
-	key, credential, reply := transaction.Check(m, packet, policy.keys, now)
+	key, credential, reply := request.Check(packet, policy.keys, now)
 	if reply == nil {
-		reply = transaction.Reply(m, h.process(ctx, policy, m, client, key))
+		reply = request.Reply(h.process(ctx, policy, request, client, key))
 		reply.SetTsig(sig.Hdr.Name, credential.Algorithm, sig.Fudge, now.Unix())
 	}
 	encoded, _, err := transaction.Encode(reply, credential.Secret, sig.MAC, false, limit)
 	return encoded, err
 }
 
-func (h *UpdateHandler) process(ctx context.Context, policy *updatePolicy, m *dns.Msg, client Client, key string) int {
-	if code := transaction.EDNS(m); code != 0 {
-		return code
+func (h *UpdateHandler) process(ctx context.Context, policy *updatePolicy, m transaction.Request, client Client, key string) int {
+	if m.Code != 0 {
+		return m.Code
 	}
-	request, code := parseUpdate(m)
+	request, code := parseUpdate(m.Msg)
 	if code != dns.RcodeSuccess {
 		return code
 	}
@@ -356,6 +354,19 @@ func parseUpdate(m *dns.Msg) (UpdateRequest, int) {
 	return request, dns.RcodeSuccess
 }
 
+// updateType excludes message metadata from both zone data sections. An
+// empty SIG prerequisite names the RRset, not a transaction signature.
+func updateType(rr dns.RR) bool {
+	h := rr.Header()
+	if h.Rrtype == dns.TypeANY {
+		return h.Class != dns.ClassINET
+	}
+	if sig, ok := rr.(*dns.SIG); ok && sig.TypeCovered == 0 && (h.Class == dns.ClassINET || h.Rdlength != 0) {
+		return false
+	}
+	return rrcheck.Publishable(h.Rrtype)
+}
+
 func parseUpdateRecord(origin string, rr dns.RR, prerequisite bool) int {
 	hdr := rr.Header()
 	var err error
@@ -366,13 +377,15 @@ func parseUpdateRecord(origin string, rr dns.RR, prerequisite bool) int {
 	if !dns.IsSubDomain(origin, hdr.Name) {
 		return dns.RcodeNotZone
 	}
-	if hdr.Rrtype != dns.TypeANY && !rrcheck.Publishable(hdr.Rrtype) {
+	if !updateType(rr) {
 		return dns.RcodeFormatError
 	}
-	switch hdr.Rrtype {
-	case dns.TypeDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeRRSIG:
-		return dns.RcodeRefused
-	default:
+	if !prerequisite {
+		switch hdr.Rrtype {
+		case dns.TypeDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeRRSIG:
+			return dns.RcodeRefused
+		default:
+		}
 	}
 	if (prerequisite || hdr.Class != dns.ClassINET) && hdr.Ttl != 0 {
 		return dns.RcodeFormatError
@@ -411,11 +424,18 @@ func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error 
 		if zone.expired(s.clock.Now()) {
 			return ErrUnavailable
 		}
-		records := zone.editable()
-		if err := request.check(records); err != nil {
-			return err
+		// Pin both views to this revision. The journal includes generated
+		// records, signatures and denial proofs that the editor must omit.
+		if len(request.Prerequisites) != 0 {
+			image, ok := view.journal.Load(request.Origin)
+			if !ok {
+				return ErrUnavailable
+			}
+			if err := request.check(image.Records()); err != nil {
+				return err
+			}
 		}
-		records, changed := request.apply(records)
+		records, changed := request.apply(zone.editable())
 		if !changed {
 			return nil
 		}
@@ -460,6 +480,9 @@ func prerequisites(records, checks []dns.RR) int {
 	}
 	want := make(map[rrkey]map[string]bool)
 	for _, rr := range checks {
+		if !updateType(rr) {
+			return dns.RcodeFormatError
+		}
 		h := rr.Header()
 		id := rrkey{name: h.Name, typeID: h.Rrtype}
 		exists := len(sets[id]) > 0
@@ -526,7 +549,7 @@ func (s *editSet) touch(records []dns.RR) {
 
 // changed compares the net result, ignoring the order of records.
 func (s *editSet) changed(records []dns.RR) bool {
-	if !s.touched || len(s.positions) == 0 && len(s.original) == 0 {
+	if len(s.positions) == 0 && len(s.original) == 0 {
 		return false
 	}
 	if s.ttl != s.originalTTL || len(s.positions) != len(s.original) {
@@ -638,22 +661,23 @@ func applyEdits(records []dns.RR, origin string, ops []dns.RR) ([]dns.RR, bool) 
 		set.positions[editKey(op)] = len(edited)
 		edited = append(edited, op)
 	}
-	changed := false
-	for _, sets := range names {
-		for _, set := range sets {
-			if !set.changed(edited) {
-				continue
-			}
-			changed = true
-			// Apply the last accepted addition's TTL once per surviving record
-			// (RFC 2136 sections 3.4.2.2 and 7.12, RFC 2181 section 5.2).
-			for _, i := range set.positions {
-				edited[i].Header().Ttl = set.ttl
+	// Even a net no-op can leave intermediate TTLs in edited when
+	// another RRset changes (RFC 2136 §7.12, RFC 2181 §5.2). Visit every
+	// survivor, including records sharing a WKS replacement key.
+	for _, rr := range edited {
+		if rr != nil {
+			h := rr.Header()
+			if set := names[h.Name][h.Rrtype]; set.touched {
+				h.Ttl = set.ttl
 			}
 		}
 	}
-	if !changed {
-		return records, false
+	for _, sets := range names {
+		for _, set := range sets {
+			if set.touched && set.changed(edited) {
+				return slices.DeleteFunc(edited, func(rr dns.RR) bool { return rr == nil }), true
+			}
+		}
 	}
-	return slices.DeleteFunc(edited, func(rr dns.RR) bool { return rr == nil }), true
+	return records, false
 }

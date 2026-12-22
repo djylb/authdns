@@ -27,7 +27,7 @@ type rrsets map[uint16][]dns.RR
 // at least one apex NS. Signer manages DNSKEY, RRSIG and the denial chain when
 // non-nil. Its CDS and CDNSKEY records, if any, replace those in Records.
 // ValidUntil is an optional hard lease deadline for the entire publication.
-// Key records that were signed elsewhere set one too, by their expiration.
+// Externally signed key records also limit when the zone can be served.
 type ZoneConfig struct {
 	ValidUntil time.Time
 	Signer     dnssec.ZoneSigner
@@ -64,7 +64,9 @@ type Zone struct {
 	publishedAt time.Time
 	lease       time.Time
 	refresh     time.Time
+	validFrom   time.Time
 	validUntil  time.Time
+	exportClock dnssec.Clock
 	signer      dnssec.ZoneSigner
 	prepared    map[rrkey]*dnssec.PreparedSet
 	proofs      *dnssec.Zone
@@ -101,7 +103,7 @@ func Compile(config ZoneConfig) (*Zone, error) {
 	}
 	if z.signer != nil {
 		var until time.Time
-		z.refresh, until = z.signer.KeyLifetime()
+		z.refresh, z.validFrom, until = z.signer.KeyLifetime()
 		z.validUntil = earliest(z.validUntil, until)
 	}
 	if config.Transfer {
@@ -115,7 +117,7 @@ func Compile(config ZoneConfig) (*Zone, error) {
 // exportImage signs and stores the transfer image, so that publication needs
 // no signing callback.
 func (z *Zone) exportImage() error {
-	export, err := z.ExportSnapshot()
+	export, err := z.snapshot(true)
 	if err != nil {
 		return err
 	}
@@ -421,7 +423,7 @@ func (z *Zone) Serial() uint32 {
 }
 
 func (z *Zone) expired(now time.Time) bool {
-	return !z.validUntil.IsZero() && !now.Before(z.validUntil)
+	return !rrcheck.ValidAt(now, z.validFrom, z.validUntil)
 }
 
 // Records returns a mutable copy of the default records, including the signer's
@@ -431,6 +433,7 @@ func (z *Zone) Records() []dns.RR { return cloneRecords(z.records) }
 // ExportRecords returns a complete default snapshot suitable for a zone file or
 // authorized transfer. Signed zones include fresh signatures and the denial chain.
 // Publish a higher SOA serial whenever defaults or transferred signatures change.
+// Inactive external keys or pre-signed images cause dnssec.ErrInactive.
 func (z *Zone) ExportRecords() ([]dns.RR, error) {
 	if z.signer != nil {
 		return z.proofs.Export(z.signer)
@@ -447,6 +450,10 @@ func (z *Zone) ExportRecords() ([]dns.RR, error) {
 // it with its own publication lease and flatten-cache deadlines, advance the SOA
 // serial for changed exports, then publish and notify authorized secondaries.
 func (z *Zone) ExportSnapshot() (dnssec.SignedSnapshot, error) {
+	return z.snapshot(false)
+}
+
+func (z *Zone) snapshot(offline bool) (dnssec.SignedSnapshot, error) {
 	if z.refused {
 		return dnssec.SignedSnapshot{}, ErrZone
 	}
@@ -455,9 +462,23 @@ func (z *Zone) ExportSnapshot() (dnssec.SignedSnapshot, error) {
 		if !ok {
 			return dnssec.SignedSnapshot{}, fmt.Errorf("%w: missing refresh schedule", dnssec.ErrConfig)
 		}
+		if offline {
+			// Sign inside the external key window even during an offline
+			// load. The transfer snapshot checks the live clock on use.
+			_, from, until := publisher.KeyLifetime()
+			now := publisher.Now()
+			if !from.IsZero() && now.Before(from) {
+				publisher = publisher.At(from)
+			} else if !until.IsZero() && !now.Before(until) {
+				publisher = publisher.At(until.Add(-time.Second))
+			}
+		}
 		return z.proofs.ExportSnapshot(publisher)
 	}
 	if z.signed != nil {
+		if !offline && z.expired(z.exportClock.Now()) {
+			return dnssec.SignedSnapshot{}, dnssec.ErrInactive
+		}
 		records := append(z.Records(), z.proofs.DenialRecords()...)
 		for _, set := range z.signed {
 			records = append(records, cloneRecords(set)...)

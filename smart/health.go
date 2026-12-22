@@ -1,6 +1,7 @@
 package smart
 
 import (
+	"maps"
 	"math"
 	"slices"
 )
@@ -149,6 +150,8 @@ func DefaultMergePolicy() MergePolicy {
 }
 
 // Evidence is the deterministic merged observation consumed by NextHealth.
+// Pass the result of Merge directly so that NextHealth can distinguish the
+// supporting reports. Persist HealthState and CollectorCheckpoint instead.
 type Evidence struct {
 	At         int64
 	Until      int64
@@ -157,6 +160,9 @@ type Evidence struct {
 	State      State
 	SelfOnly   bool
 	Conflict   bool
+
+	support []Observation // newest first, one per observer
+	quorum  int
 }
 
 // Merge distinguishes missing data from failure. One self success is not
@@ -187,8 +193,8 @@ func (c *Collector) Merge(now int64, p MergePolicy) (Evidence, error) {
 	}
 	switch {
 	case selfState == Down:
-		out.State, out.At, out.Until, out.SelfOnly = Down, selfReport.At, selfReport.Until, out.RemoteDown < p.FailureQuorum
-		return out, nil
+		out.State, out.SelfOnly = Down, out.RemoteDown < p.FailureQuorum
+		out.support, out.quorum = []Observation{selfReport}, 1
 	case out.RemoteDown >= p.FailureQuorum && out.RemoteUp >= p.RecoveryQuorum:
 		out.Conflict = true
 		return out, nil
@@ -197,44 +203,63 @@ func (c *Collector) Merge(now int64, p MergePolicy) (Evidence, error) {
 	case out.RemoteUp >= p.RecoveryQuorum && out.RemoteDown < p.FailureQuorum:
 		out.State = Up
 	case out.RemoteDown == 0 && out.RemoteUp == 0 && selfState == Up && p.AllowSelfOnly:
-		out.State, out.At, out.Until, out.SelfOnly = Up, selfReport.At, selfReport.Until, true
-		return out, nil
+		out.State, out.SelfOnly = Up, true
+		out.support, out.quorum = []Observation{selfReport}, 1
 	default:
 		return out, nil
 	}
-	var local [16]Observation
-	support := local[:0]
-	if c.n > len(local) {
-		support = make([]Observation, 0, c.n)
-	}
-	for i := range c.n {
-		o := &c.observers[i]
-		if o.config.Source != Self && o.seen && o.latest.At <= now && o.latest.Until > now && o.latest.State == out.State {
-			support = append(support, o.latest)
+	if out.quorum == 0 {
+		out.quorum = p.RecoveryQuorum
+		if out.State == Down {
+			out.quorum = p.FailureQuorum
 		}
-	}
-	slices.SortFunc(support, func(a, b Observation) int {
-		if newerObservation(a, b) {
-			return -1
+		for i := range c.n {
+			o := &c.observers[i]
+			if o.config.Source != Self && o.seen && o.latest.At <= now && o.latest.Until > now && o.latest.State == out.State {
+				out.support = append(out.support, o.latest)
+			}
 		}
-		if newerObservation(b, a) {
-			return 1
-		}
-		return 0
-	})
-	quorum := p.RecoveryQuorum
-	if out.State == Down {
-		quorum = p.FailureQuorum
+		slices.SortFunc(out.support, func(a, b Observation) int {
+			if newerObservation(a, b) {
+				return -1
+			}
+			if newerObservation(b, a) {
+				return 1
+			}
+			return 0
+		})
 	}
-	// Every counted sample needs an entirely fresh supporting quorum, not one
-	// fresh reporter repeatedly renewing another observer's old vote.
-	out.At, out.Until = support[quorum-1].At, math.MaxInt64
-	for i := range quorum {
-		if support[i].Until < out.Until {
-			out.Until = support[i].Until
-		}
-	}
+	out.selectQuorum(nil)
 	return out, nil
+}
+
+// selectQuorum takes the newest complete set of unused reports. A consumed
+// report may still confirm a finding, but cannot advance a streak again.
+func (e *Evidence) selectQuorum(consumed map[uint64]ReportVersion) []Observation {
+	if e.quorum == 0 {
+		return nil // A direct sample has only its timestamp.
+	}
+	votes := e.support[:e.quorum]
+	if len(consumed) != 0 {
+		votes = make([]Observation, 0, e.quorum)
+		for _, r := range e.support {
+			if v := consumed[r.ReporterID]; v.Generation == r.Generation && v.Sequence >= r.Sequence {
+				continue
+			}
+			votes = append(votes, r)
+			if len(votes) == e.quorum {
+				break
+			}
+		}
+		if len(votes) < e.quorum {
+			return nil
+		}
+	}
+	e.At, e.Until = votes[e.quorum-1].At, math.MaxInt64
+	for _, r := range votes {
+		e.Until = min(e.Until, r.Until)
+	}
+	return votes
 }
 
 func newerObservation(a, b Observation) bool {
@@ -260,6 +285,11 @@ func DefaultHealthPolicy() HealthPolicy {
 	return HealthPolicy{Failures: 3, Successes: 2, SampleSpacing: 5000, HoldDown: 30000, LastGoodFor: DefaultLastGoodMillis}
 }
 
+// ReportVersion identifies the last report counted from one observer.
+type ReportVersion struct {
+	Generation, Sequence uint64
+}
+
 // HealthState is an endpoint-and-address-generation state, persisted by the
 // caller. Do not transfer it to a different IP or a newly configured listener.
 // RemoteFailure prevents a self-only report from recovering a failure that
@@ -274,6 +304,9 @@ type HealthState struct {
 	Failures          uint16
 	Successes         uint16
 	RemoteFailure     bool
+	// Consumed maps observer IDs to counted reports. Persist it with the
+	// collector's accepted reports and treat it as immutable.
+	Consumed map[uint64]ReportVersion
 }
 
 // NextHealth is pure. Sample streaks only advance on NEW supporting evidence
@@ -291,6 +324,7 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 		return previous, ErrEvidence
 	}
 	next := previous
+	next.Consumed = maps.Clone(previous.Consumed)
 	next.LastNow = now
 	if next.State != Unknown && next.At(now) == Unknown {
 		if next.State == Down {
@@ -302,6 +336,15 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 		next.Failures, next.Successes = 0, 0
 		return next, nil
 	}
+	// A self veto and a later independent confirmation can have the same
+	// sample time. Strengthen the recovery requirement even between samples.
+	if next.State == Down && sample.State == Down && !sample.SelfOnly {
+		next.RemoteFailure = true
+	}
+	votes := sample.selectQuorum(previous.Consumed)
+	if len(votes) != sample.quorum || sample.Until <= now {
+		return next, nil
+	}
 	if sample.At <= next.LastSampleAt || (next.LastSampleAt != 0 && sample.At-next.LastSampleAt < p.SampleSpacing) {
 		return next, nil
 	}
@@ -310,6 +353,12 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 	}
 	if next.LastEvidenceUntil != 0 && sample.At >= next.LastEvidenceUntil {
 		next.Failures, next.Successes = 0, 0
+	}
+	if len(votes) != 0 && next.Consumed == nil {
+		next.Consumed = make(map[uint64]ReportVersion, len(votes))
+	}
+	for _, r := range votes {
+		next.Consumed[r.ReporterID] = ReportVersion{Generation: r.Generation, Sequence: r.Sequence}
 	}
 	next.LastSampleAt = sample.At
 	next.LastEvidenceUntil = sample.Until

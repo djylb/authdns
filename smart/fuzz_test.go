@@ -2,6 +2,7 @@ package smart
 
 import (
 	"net/netip"
+	"reflect"
 	"testing"
 )
 
@@ -138,7 +139,7 @@ func FuzzHealthNoStaleRevival(f *testing.F) {
 				t.Fatal("unknown extended grace")
 			}
 			repeat := advance(t, h, e, now)
-			if repeat != h {
+			if !reflect.DeepEqual(repeat, h) {
 				t.Fatal("same evidence advanced state")
 			}
 		}

@@ -74,7 +74,7 @@ func TestZoneSigningKeyOnly(t *testing.T) {
 		t.Fatal("transfer image", server.RefreshAt(zone.origin))
 	}
 
-	_, until := signer.KeyLifetime()
+	_, _, until := signer.KeyLifetime()
 	if !server.Ready(0, until.Sub(clock.Now())-time.Second, zone.origin) || server.Ready(0, until.Sub(clock.Now()), zone.origin) {
 		t.Fatal("readiness ignores the key set lifetime")
 	}
@@ -207,7 +207,11 @@ func TestKeyChangeEndToEnd(t *testing.T) {
 				observed[i] = *ds
 			}
 			var wait dnssec.Wait
-			state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: step, Parent: []dnssec.ParentServer{{Known: true, DS: observed}}}, dnssec.Timing{})
+			var advanceErr error
+			state, wait, advanceErr = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: step, Parent: []dnssec.ParentServer{{Known: true, DS: observed}}}, dnssec.Timing{})
+			if advanceErr != nil {
+				t.Fatal(advanceErr)
+			}
 			if state.Step != step {
 				publish()
 			}

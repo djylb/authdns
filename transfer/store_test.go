@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -203,7 +204,11 @@ func TestIXFRWrapAndFallback(t *testing.T) {
 	if err := store.Publish(testSnapshot(t, 3, 2)); err != nil {
 		t.Fatal(err)
 	}
-	if plan, ok = store.view.Load().plan("example.test.", dns.TypeIXFR, 2); !ok || len(plan.deltas) != 0 {
+	h, clock := testHandler(t, 0, time.Unix(1700000000, 0))
+	h.config.Store = store
+	_, raw := signedRequest(t, dns.TypeIXFR, 2, clock.Now())
+	got := collect(t, h, raw, testPeer())
+	if len(got) != 1 || len(got[0].Answer) != 6 || got[0].Answer[1].Header().Rrtype == dns.TypeSOA {
 		t.Fatal("changes larger than the zone")
 	}
 }

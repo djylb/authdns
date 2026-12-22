@@ -102,6 +102,12 @@ func TestRequestForms(t *testing.T) {
 		{name: "offline", query: host + "&offline=YES", offline: true},
 		{name: "not offline", query: host + "&offline=NOCHG", sender: "192.0.2.10"},
 
+		{name: "preserve before repeated myipv4", query: host + "&myip=preserve&myipv4=bad&myipv4=bad", reject: ReasonRepeated},
+		{name: "address before malformed myipv4", query: host + "&myip=192.0.2.1&myipv4=bad", reject: ReasonAddress},
+		{name: "empty myipv6 before wrong family", query: host + "&myipv6=&ipv6=192.0.2.1", reject: ReasonAddress},
+		{name: "preserve before conflicting shared list", query: host + "&myip=preserve&ip=2001:db8::1,2001:db8::/64", reject: ReasonConflict},
+		{name: "malformed override after preserve", query: host + "&myip:a.example.test=preserve&myipv4:a.example.test=bad", reject: ReasonAddress},
+		{name: "override replaces repeated generic family", query: host + "&myipv4=bad&myipv4=bad&myipv4:a.example.test=preserve", v4: preserve.with(false, true)},
 		{name: "repeated address parameter", query: host + "&myip=192.0.2.1&myip=192.0.2.1", reject: ReasonRepeated},
 		{name: "address and preserve", query: host + "&myipv4=192.0.2.1,preserve", reject: ReasonConflict},
 		{name: "network and address", query: host + "&myipv6=2001:db8::/64,2001:db8::1", reject: ReasonConflict},
@@ -271,6 +277,11 @@ func TestFormPostAndBounds(t *testing.T) {
 	}
 	if _, err := Parse(post("hostname=a.example.test", "hostname=b.example.test"), Options{}); codeOf(err) != BadAgent {
 		t.Fatalf("ambiguous query and form: %v", err)
+	}
+	got, err := Parse(post("hostname=a.example.test,b.example.test&myip=preserve&myipv4=bad", "myipv4=bad&myipv4:a.example.test="), Options{})
+	if err != nil || len(got.Hosts) != 1 || got.Hosts[0].Name != "a.example.test." ||
+		len(got.Rejected) != 1 || got.Rejected[0].Name != "b.example.test" || got.Rejected[0].Err.Reason != ReasonRepeated {
+		t.Fatalf("merged query and form: %+v %v", got, err)
 	}
 	if _, err := Parse(requestFor(body+"&"+strings.Repeat("x", 5000)), Options{}); codeOf(err) != BadAgent {
 		t.Fatalf("oversized query: %v", err)

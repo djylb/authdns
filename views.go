@@ -71,11 +71,12 @@ func (s *Server) Ready(minRevision uint64, margin time.Duration, origins ...stri
 	if v.revision < minRevision || margin < 0 || len(origins) == 0 {
 		return false
 	}
-	at := s.clock.Now().Add(margin)
+	now := s.clock.Now()
+	at := now.Add(margin)
 	for _, input := range origins {
 		name, err := Name(input)
 		zone := v.zones[name]
-		if err != nil || zone == nil || zone.refused || zone.expired(at) {
+		if err != nil || zone == nil || zone.refused || zone.expired(now) || zone.expired(at) {
 			return false
 		}
 	}

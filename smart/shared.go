@@ -50,9 +50,16 @@ func (f HealthFrame) Advance(target uint64, now int64, a Aggregation, reports ..
 		return HealthFrame{}, err
 	}
 	next := HealthFrame{AlgorithmVersion: AlgorithmVersion, Generation: f.Generation + 1, Targets: make(map[uint64]HealthState, len(f.Targets)+1), Reports: make(map[uint64]CollectorCheckpoint, len(f.Reports)+1)}
-	maps.Copy(next.Targets, f.Targets)
+	for id, saved := range f.Targets {
+		if id != target {
+			saved.Consumed = maps.Clone(saved.Consumed)
+			next.Targets[id] = saved
+		}
+	}
 	for id, c := range f.Reports {
-		next.Reports[id] = CollectorCheckpoint{Observations: slices.Clone(c.Observations)}
+		if id != target {
+			next.Reports[id] = CollectorCheckpoint{Observations: slices.Clone(c.Observations)}
+		}
 	}
 	next.Targets[target] = state
 	next.Reports[target] = c.Checkpoint()

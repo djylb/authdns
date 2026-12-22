@@ -137,7 +137,7 @@ func (n *Notifier) Notify(ctx context.Context, snapshot *Snapshot, target Target
 	if err != nil {
 		return err
 	}
-	if response == nil || !response.Response || response.Id != request.Id || response.Opcode != dns.OpcodeNotify || len(response.Question) != 1 || response.Question[0].Qtype != request.Question[0].Qtype || response.Question[0].Qclass != request.Question[0].Qclass || !sameName(response.Question[0].Name, snapshot.origin) || !validRecordTypes(response) {
+	if response == nil || !response.Response || response.Id != request.Id || response.Opcode != dns.OpcodeNotify || len(response.Question) != 1 || response.Question[0].Qtype != request.Question[0].Qtype || response.Question[0].Qclass != request.Question[0].Qclass || !sameName(response.Question[0].Name, snapshot.origin) || !validRecordTypes(response) || transaction.Sections(response) != 0 {
 		return ErrResponse
 	}
 	if !target.Unsigned {

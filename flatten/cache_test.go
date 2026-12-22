@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/authdns"
@@ -104,12 +105,9 @@ func TestConfig(t *testing.T) {
 func TestChainTTLAndCopiedExports(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
 	clock := timeshim.NewFake(start)
-	var calls int
+	var calls atomic.Int32
 	resolver := LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
-		calls++
-		if calls == 1 {
-			clock.Advance(2 * time.Second)
-		}
+		calls.Add(1)
 		if name == "target.example.net." {
 			return response(t, name, qtype, "target.example.net. 90 IN CNAME middle.example.net."), nil
 		}
@@ -130,12 +128,12 @@ func TestChainTTLAndCopiedExports(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := update.Snapshot
-	if !update.Changed || view.Generation != 1 || calls != 4 ||
-		!view.NextRefresh.Equal(start.Add(22*time.Second)) || !view.AAAA.RefreshedAt.Equal(start.Add(2*time.Second)) ||
+	if !update.Changed || view.Generation != 2 || calls.Load() != 4 ||
+		!view.NextRefresh.Equal(start.Add(20*time.Second)) || !view.AAAA.RefreshedAt.Equal(start) ||
 		!view.A.ValidUntil.Equal(start.Add(30*time.Second)) ||
-		len(view.A.Records) != 2 || view.A.Records[0].Header().Ttl != 28 ||
+		len(view.A.Records) != 2 || view.A.Records[0].Header().Ttl != 30 ||
 		view.AAAA.Records[0].Header().Ttl != 20 {
-		t.Fatalf("incorrect chain publication: %+v calls=%d", update, calls)
+		t.Fatalf("incorrect chain publication: %+v calls=%d", update, calls.Load())
 	}
 	if view.A.Records[0].(*dns.A).A.String() != "192.0.2.1" || view.A.Records[0].Header().Name != "example." {
 		t.Fatal("flattening did not normalize owner and address order")
@@ -153,7 +151,7 @@ func TestChainTTLAndCopiedExports(t *testing.T) {
 		t.Fatalf("export mutated cache: %+v %v", answer, err)
 	}
 	second, err := cache.Refresh(t.Context())
-	if err != nil || second.Changed || second.Snapshot.Generation != 2 {
+	if err != nil || second.Changed || second.Snapshot.Generation != 4 {
 		t.Fatalf("same data must renew without content change: %+v %v", second, err)
 	}
 	if clock.Pending() != 0 {
@@ -231,6 +229,10 @@ func TestReceivedTTLIsNoChange(t *testing.T) {
 }
 
 func TestAtomicPublicationAndOverlap(t *testing.T) {
+	synctest.Test(t, testAtomicPublicationAndOverlap)
+}
+
+func testAtomicPublicationAndOverlap(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
 	var second atomic.Bool
 	entered := make(chan struct{})
@@ -265,6 +267,7 @@ func TestAtomicPublicationAndOverlap(t *testing.T) {
 		done <- result{update: update, err: err}
 	}()
 	<-entered
+	synctest.Wait()
 	if _, err := cache.Refresh(t.Context()); !errors.Is(err, ErrBusy) {
 		t.Fatal("overlapping refresh accepted", err)
 	}
@@ -273,9 +276,9 @@ func TestAtomicPublicationAndOverlap(t *testing.T) {
 		readers.Go(func() {
 			for range 50 {
 				view := cache.Snapshot()
-				if view.Generation != 1 || view.A.Records[0].(*dns.A).A[3] != 1 ||
+				if view.Generation != 3 || view.A.Records[0].(*dns.A).A[3] != 2 ||
 					view.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 1 {
-					t.Error("partial generation became visible")
+					t.Error("the completed family was not published independently")
 				}
 			}
 		})
@@ -283,7 +286,7 @@ func TestAtomicPublicationAndOverlap(t *testing.T) {
 	readers.Wait()
 	close(release)
 	completed := <-done
-	if completed.err != nil || completed.update.Snapshot.Generation != 2 ||
+	if completed.err != nil || completed.update.Snapshot.Generation != 4 ||
 		completed.update.Snapshot.A.Records[0].(*dns.A).A[3] != 2 ||
 		completed.update.Snapshot.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 2 {
 		t.Fatal("publication did not replace both families", completed)
@@ -291,6 +294,10 @@ func TestAtomicPublicationAndOverlap(t *testing.T) {
 }
 
 func TestInjectedTimeout(t *testing.T) {
+	synctest.Test(t, testInjectedTimeout)
+}
+
+func testInjectedTimeout(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
 	entered := make(chan struct{})
 	cache := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
@@ -307,6 +314,7 @@ func TestInjectedTimeout(t *testing.T) {
 		done <- err
 	}()
 	<-entered
+	synctest.Wait()
 	clock.Advance(5 * time.Second)
 	if err := <-done; err != nil {
 		t.Fatal("hanging family starved the other", err)
@@ -341,17 +349,26 @@ func TestExpiryRecoveryAndSubsecondTTL(t *testing.T) {
 }
 
 func TestLateResolverCannotPublishAfterDeadline(t *testing.T) {
-	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
-	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+		cache := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+			<-ctx.Done()
+			return positive(name, qtype, 60, 1), nil
+		}))
+		done := make(chan error, 1)
+		go func() {
+			_, err := cache.Refresh(t.Context())
+			done <- err
+		}()
+		synctest.Wait()
 		clock.Advance(6 * time.Second)
-		return positive(name, qtype, 60, 1), nil
-	}))
-	if _, err := cache.Refresh(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal("late successful response bypassed timeout", err)
-	}
-	if cache.Snapshot().Generation != 0 {
-		t.Fatal("late response published a generation")
-	}
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("late successful response bypassed timeout", err)
+		}
+		if cache.Snapshot().Generation != 0 || clock.Pending() != 0 {
+			t.Fatal("late response published a generation or leaked a timer")
+		}
+	})
 }
 
 func negative(tb testing.TB, name string, qtype uint16, rcode int) *dns.Msg {
@@ -403,15 +420,15 @@ func TestNegativeIsUnavailableAndHasBoundedDeadline(t *testing.T) {
 
 func TestResolveNeverLooksUpClientNames(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
-	calls := 0
+	var calls atomic.Int32
 	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
-		calls++
+		calls.Add(1)
 		return positive(name, qtype, 60, 1), nil
 	}))
 	if _, err := cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA)); !errors.Is(err, authdns.ErrUnavailable) {
 		t.Fatal("uninitialized resolver returned data")
 	}
-	if calls != 0 {
+	if calls.Load() != 0 {
 		t.Fatal("Resolve invoked upstream")
 	}
 	if _, err := cache.Refresh(t.Context()); err != nil {
@@ -430,8 +447,8 @@ func TestResolveNeverLooksUpClientNames(t *testing.T) {
 			t.Fatal("mismatched query accepted", request, err)
 		}
 	}
-	if calls != 2 {
-		t.Fatal("query path performed additional lookups", calls)
+	if calls.Load() != 2 {
+		t.Fatal("query path performed additional lookups", calls.Load())
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -510,16 +527,21 @@ func TestRefreshWorker(t *testing.T) {
 }
 
 func TestRefreshWorkerRetriesOnlyFailedFamily(t *testing.T) {
+	synctest.Test(t, testRefreshWorkerRetriesOnlyFailedFamily)
+}
+
+func testRefreshWorkerRetriesOnlyFailedFamily(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1700000000, 0))
-	calls := make(map[uint16]int)
+	var calls4, calls6 int
 	c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
-		calls[qtype]++
 		if qtype == dns.TypeAAAA {
-			if calls[qtype] < 3 {
+			calls6++
+			if calls6 < 3 {
 				return nil, errors.New("upstream unavailable")
 			}
 			return negative(t, name, qtype, dns.RcodeSuccess), nil
 		}
+		calls4++
 		return positive(name, qtype, 60, 1), nil
 	}))
 	ctx, cancel := context.WithCancel(t.Context())
@@ -545,16 +567,15 @@ func TestRefreshWorkerRetriesOnlyFailedFamily(t *testing.T) {
 	next := func() event { return <-events }
 	step := func() {
 		t.Helper()
-		if err := clock.WaitPending(t.Context(), 1); err != nil {
-			t.Fatal(err)
-		}
+		synctest.Wait()
 		clock.Advance(time.Second)
 	}
-	if e := next(); e.err == nil {
-		t.Fatal("failure not reported")
+	failed, published := next(), next()
+	if failed.err == nil {
+		failed, published = published, failed
 	}
-	if e := next(); !e.update.Changed || e.update.Snapshot.A.State != Positive {
-		t.Fatalf("partial result not published: %+v", e)
+	if failed.err == nil || !published.update.Changed || published.update.Snapshot.A.State != Positive {
+		t.Fatalf("missing publication or error: %+v %+v", published, failed)
 	}
 	step()
 	if e := next(); e.err == nil {
@@ -568,7 +589,332 @@ func TestRefreshWorkerRetriesOnlyFailedFamily(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if calls[dns.TypeA] != 1 || calls[dns.TypeAAAA] != 3 {
-		t.Fatal("lookups", calls)
+	if calls4 != 1 || calls6 != 3 {
+		t.Fatal("lookups", calls4, calls6)
+	}
+}
+
+func TestShortTTLWhileOtherFamilyTimesOut(t *testing.T) {
+	for _, fast := range familyTypes {
+		t.Run(dns.TypeToString[fast], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Unix(1700000000, 0)
+				clock := timeshim.NewFake(start)
+				c := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, kind uint16) (*dns.Msg, error) {
+					if kind == fast {
+						return positive(name, kind, 4, 1), nil
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}))
+				done := make(chan error, 1)
+				go func() {
+					_, err := c.Refresh(t.Context())
+					done <- err
+				}()
+				synctest.Wait()
+				answer, err := c.Resolve(t.Context(), query(clock.Now(), fast))
+				if err != nil || !answer.ValidUntil.Equal(start.Add(4*time.Second)) {
+					t.Errorf("during the lookup: %+v %v", answer, err)
+				}
+				clock.Advance(5 * time.Second)
+				synctest.Wait()
+				if err = <-done; err != nil || clock.Pending() != 0 {
+					t.Fatal("refresh", err, clock.Pending())
+				}
+				if _, err = c.Resolve(t.Context(), query(clock.Now(), fast)); !errors.Is(err, authdns.ErrUnavailable) {
+					t.Fatal("delayed lookup extended the TTL", err)
+				}
+			})
+		})
+	}
+}
+
+func TestChangedWhenResultExpiresDuringRefresh(t *testing.T) {
+	for _, state := range []string{"positive", "negative"} {
+		t.Run(state, func(t *testing.T) {
+			clock := timeshim.NewFake(time.Unix(1700000000, 0))
+			delay := false
+			c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+				if kind == dns.TypeAAAA {
+					return nil, ErrResponse
+				}
+				if delay {
+					clock.Advance(2 * time.Second)
+				}
+				if state == "negative" {
+					m := negative(t, name, kind, dns.RcodeSuccess)
+					m.Ns[0].Header().Ttl = 4
+					return m, nil
+				}
+				return positive(name, kind, 4, 1), nil
+			}))
+			if _, err := c.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(3 * time.Second)
+			delay = true
+			update, err := c.Refresh(t.Context())
+			if err != nil || !update.Changed || update.Snapshot.A.State == Unavailable || update.Snapshot.A.ValidUntil.Sub(clock.Now()) != 2*time.Second {
+				t.Fatal("missed restoration", update, err)
+			}
+		})
+	}
+}
+
+func TestRunInvalidRetry(t *testing.T) {
+	c := newCache(t, timeshim.NewFake(time.Unix(1700000000, 0)), LookupFunc(func(context.Context, string, uint16) (*dns.Msg, error) {
+		return nil, ErrResponse
+	}))
+	for _, retry := range []time.Duration{-time.Second, 0} {
+		err := c.Run(t.Context(), retry, func(context.Context, Update) error { return nil }, nil)
+		if !errors.Is(err, authdns.ErrConfig) || !errors.Is(err, ErrConfig) {
+			t.Fatalf("retry %v: %v", retry, err)
+		}
+	}
+}
+
+func TestRunRenewsShortTTLBeforeOtherFamilyTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Unix(1700000000, 0)
+		clock := timeshim.NewFake(start)
+		c := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, kind uint16) (*dns.Msg, error) {
+			if kind == dns.TypeA {
+				return positive(name, kind, 4, 1), nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var updates []Update
+		var failure error
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(ctx, time.Second, func(_ context.Context, u Update) error {
+				updates = append(updates, u)
+				return nil
+			}, func(err error) { failure = err })
+		}()
+		for i := range 3 {
+			clock.AdvanceTo(start.Add(time.Duration(2*i) * time.Second))
+			synctest.Wait()
+			if len(updates) != i+1 || updates[i].Changed != (i == 0) || failure != nil ||
+				!updates[i].Snapshot.A.RefreshedAt.Equal(clock.Now()) || !updates[i].Snapshot.A.ValidUntil.Equal(clock.Now().Add(4*time.Second)) {
+				t.Fatalf("round %d: %+v, %v", i, updates, failure)
+			}
+		}
+		clock.Advance(time.Second)
+		synctest.Wait()
+		if !errors.Is(failure, context.DeadlineExceeded) || c.Snapshot().A.State != Positive {
+			t.Fatal(failure, c.Snapshot())
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || clock.Pending() != 0 {
+			t.Fatal(err, clock.Pending())
+		}
+	})
+}
+
+func TestPublishErrorStopsOtherLookup(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1700000000, 0))
+	entered := make(chan struct{})
+	var stopped atomic.Bool
+	c := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, kind uint16) (*dns.Msg, error) {
+		if kind == dns.TypeA {
+			<-entered
+			return positive(name, kind, 4, 1), nil
+		}
+		close(entered)
+		<-ctx.Done()
+		stopped.Store(true)
+		return nil, ctx.Err()
+	}))
+	failure := errors.New("publication failed")
+	err := c.Run(t.Context(), time.Second, func(ctx context.Context, _ Update) error {
+		if _, refreshErr := c.Refresh(ctx); !errors.Is(refreshErr, ErrBusy) {
+			t.Error(refreshErr)
+		}
+		return failure
+	}, nil)
+	if !errors.Is(err, failure) || !stopped.Load() || clock.Pending() != 0 {
+		t.Fatal(err, stopped.Load(), clock.Pending())
+	}
+}
+
+func TestRunErrorCallbackCannotDelayPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := timeshim.NewFake(time.Unix(1700000000, 0))
+		reporting := make(chan struct{})
+		c := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, kind uint16) (*dns.Msg, error) {
+			if kind == dns.TypeAAAA {
+				return nil, ErrResponse
+			}
+			select {
+			case <-reporting:
+				return positive(name, kind, 4, 1), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		var published int
+		go func() {
+			done <- c.Run(ctx, time.Second, func(_ context.Context, _ Update) error {
+				published++
+				return nil
+			}, func(error) {
+				close(reporting)
+				<-ctx.Done()
+			})
+		}()
+		synctest.Wait()
+		clock.Advance(2 * time.Second)
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || published != 2 || clock.Pending() != 0 {
+			t.Fatal(err, published, clock.Pending())
+		}
+	})
+}
+
+func TestRefreshDuringRunPublishesAndReschedules(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := timeshim.NewFake(time.Unix(1700000000, 0))
+		short := false
+		c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+			if short {
+				return positive(name, kind, 4, 2), nil
+			}
+			return positive(name, kind, 60, 1), nil
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var updates []Update
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(ctx, time.Second, func(_ context.Context, u Update) error {
+				updates = append(updates, u)
+				return nil
+			}, nil)
+		}()
+		synctest.Wait()
+		clock.Advance(time.Second)
+		short = true
+		u, err := c.Refresh(ctx)
+		if err != nil || !u.Changed || u.Snapshot.Generation != 4 || !u.Snapshot.A.ValidUntil.Equal(clock.Now().Add(4*time.Second)) {
+			t.Fatal(u, err)
+		}
+		synctest.Wait()
+		if len(updates) != 4 {
+			t.Fatal("missing manual publication", updates)
+		}
+		clock.Advance(2 * time.Second)
+		synctest.Wait()
+		cancel()
+		if err = <-done; !errors.Is(err, context.Canceled) || clock.Pending() != 0 || len(updates) != 6 {
+			t.Fatal(err, clock.Pending(), updates)
+		}
+		for i, update := range updates {
+			if update.Snapshot.Generation != uint64(i+1) || update.Changed != (i < 4) {
+				t.Fatalf("publication %d: %+v", i, update)
+			}
+		}
+	})
+}
+
+func TestRunJoinsManualRefreshAtShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := timeshim.NewFake(time.Unix(1700000000, 0))
+		blocked := false
+		c := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, kind uint16) (*dns.Msg, error) {
+			if blocked {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return positive(name, kind, 60, 1), nil
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(ctx, time.Second, func(context.Context, Update) error { return nil }, nil)
+		}()
+		synctest.Wait()
+		blocked = true
+		manual := make(chan error, 1)
+		go func() {
+			_, err := c.Refresh(t.Context())
+			manual <- err
+		}()
+		synctest.Wait()
+		if _, err := c.Refresh(ctx); !errors.Is(err, ErrBusy) {
+			t.Fatal("overlap", err)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || clock.Pending() != 0 {
+			t.Fatal(err, clock.Pending())
+		}
+		if err := <-manual; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		blocked = false
+		if _, err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestRefreshFromRunCallbacks(t *testing.T) {
+	for _, callback := range []string{"publish", "onError"} {
+		t.Run(callback, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clock := timeshim.NewFake(time.Unix(1700000000, 0))
+				var fail atomic.Bool
+				fail.Store(callback == "onError")
+				c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+					if kind == dns.TypeAAAA && fail.Swap(false) {
+						return nil, ErrResponse
+					}
+					return positive(name, kind, 60, 1), nil
+				}))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				trigger := make(chan struct{})
+				manual := make(chan error, 1)
+				refresh := func() {
+					<-trigger
+					_, err := c.Refresh(ctx)
+					manual <- err
+				}
+				done := make(chan error, 1)
+				var published int
+				go func() {
+					done <- c.Run(ctx, time.Second, func(_ context.Context, _ Update) error {
+						published++
+						if callback == "publish" && published == 2 {
+							refresh()
+						}
+						return nil
+					}, func(error) { refresh() })
+				}()
+				synctest.Wait()
+				close(trigger)
+				synctest.Wait()
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) || clock.Pending() != 0 {
+					t.Fatal(err, clock.Pending())
+				}
+				want := 4
+				if callback == "onError" {
+					want = 3
+				}
+				if err := <-manual; err != nil || published != want {
+					t.Fatal(err, published)
+				}
+			})
+		})
 	}
 }

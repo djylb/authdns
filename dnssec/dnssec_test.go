@@ -571,3 +571,29 @@ func TestWildcardNextCloser(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshAtRequiresCommonSignatureWindow(t *testing.T) {
+	signer, _, clock := testSigner(t, dns.ED25519, 8)
+	now := uint32(clock.Now().Unix())
+	current := &dns.RRSIG{Inception: now - 10, Expiration: now + 10}
+	for _, tc := range []struct {
+		name       string
+		start, end uint32
+		want       error
+	}{
+		{"future", now + 1, now + 15, ErrInactive},
+		{"expired", now - 15, now, ErrInactive},
+		{"disjoint", now + 10, now + 15, ErrRRset},
+		{"empty", now, now, ErrRRset},
+		{"ambiguous", now, now + 1<<31, ErrRRset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := &dns.RRSIG{Inception: tc.start, Expiration: tc.end}
+			for _, records := range [][]dns.RR{{current, other}, {other, current}} {
+				if _, err := signer.RefreshAt(records); !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			}
+		})
+	}
+}

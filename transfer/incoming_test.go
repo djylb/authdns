@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
@@ -128,7 +129,7 @@ func TestIncomingIXFRBoundaries(t *testing.T) {
 		{"missing deletion", []dns.RR{final.soa, base.soa, next.body[3], final.soa, final.soa}, ErrResponse},
 		{"duplicate addition", []dns.RR{final.soa, base.soa, final.soa, base.body[0], final.soa}, ErrResponse},
 		{"trailing records", append(slices.Clone(valid), base.body[0]), ErrResponse},
-		{"inconsistent current", []dns.RR{base.soa, base.body[0]}, ErrResponse},
+		{"delta at same serial", []dns.RR{base.soa, base.soa}, ErrResponse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := incoming{origin: base.origin, base: base, limits: limits}
@@ -217,15 +218,22 @@ func TestFetchIXFRRejectsIncompleteOrUnauthenticatedStream(t *testing.T) {
 // a failed authentication gets no second try.
 func TestFetchFallsBackOnce(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		serial  uint32
-		answer  func(request *dns.Msg, reply *dns.Msg)
-		secret  string
-		dials   int
-		want    error
-		records int
+		name      string
+		answer    func(request *dns.Msg, reply *dns.Msg)
+		secret    string
+		dials     int
+		want      error
+		records   int
+		serial    uint32
+		identical bool
 	}{
 		{name: "refused", serial: 12, dials: 2, records: 5, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeRefused }},
+		{name: "unchanged after refusal", identical: true, serial: 10, dials: 2, records: 4, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeRefused }},
+		{name: "changed after refusal", serial: 10, dials: 2, want: ErrSerialConflict, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeRefused }},
+		{name: "unordered after refusal", serial: 10 + 1<<31, dials: 2, want: ErrSerial, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeRefused }},
+		{name: "unknown IXFR current SOA", serial: 10, dials: 2, records: 4, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeNotImplemented }},
+		{name: "unknown IXFR newer SOA", serial: 12, dials: 3, records: 5, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeNotImplemented }},
+		{name: "unknown IXFR older SOA", serial: 9, dials: 2, want: ErrSerial, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeNotImplemented }},
 		{name: "foreign history", serial: 12, dials: 2, records: 5, answer: func(_, reply *dns.Msg) {
 			next, other := testSnapshot(t, 12, 2), testSnapshot(t, 10, 9)
 			reply.Answer = []dns.RR{next.soa, other.soa, other.body[len(other.body)-1], next.soa, next.soa}
@@ -236,6 +244,11 @@ func TestFetchFallsBackOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				base := testSnapshot(t, 10, 1)
+				clock := timeshim.NewFake(time.Now())
+				full := testSnapshot(t, tc.serial, 2)
+				if tc.identical {
+					full = base
+				}
 				dials := 0
 				serve := func(peer net.Conn) {
 					defer closeConnection(peer)
@@ -250,13 +263,16 @@ func TestFetchFallsBackOnce(t *testing.T) {
 						return
 					}
 					reply := new(dns.Msg).SetReply(request)
-					if request.Question[0].Qtype == dns.TypeIXFR {
+					switch request.Question[0].Qtype {
+					case dns.TypeIXFR:
 						tc.answer(request, reply)
-					} else {
-						full := testSnapshot(t, tc.serial, 2)
+					case dns.TypeSOA:
+						reply.Authoritative = true
+						reply.Answer = []dns.RR{full.soa}
+					case dns.TypeAXFR:
 						reply.Answer = append(full.Records(), full.soa)
 					}
-					reply.SetTsig(testKey, dns.HmacSHA256, 300, time.Now().Unix())
+					reply.SetTsig(testKey, dns.HmacSHA256, 300, clock.Now().Unix())
 					raw, _, err := dns.TsigGenerate(reply, secret, request.IsTsig().MAC, false)
 					if err == nil {
 						_, err = conn.Write(raw)
@@ -265,7 +281,7 @@ func TestFetchFallsBackOnce(t *testing.T) {
 						t.Error(err)
 					}
 				}
-				fetcher, err := NewFetcher(FetchOptions{Keys: testKeys(), Dial: func(context.Context, string, string) (net.Conn, error) {
+				fetcher, err := NewFetcher(FetchOptions{Clock: clock, Keys: testKeys(), Dial: func(context.Context, string, string) (net.Conn, error) {
 					client, peer := net.Pipe()
 					dials++
 					go serve(peer)
@@ -275,7 +291,7 @@ func TestFetchFallsBackOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 				got, err := fetcher.FetchIXFR(t.Context(), base, Target{Address: netip.MustParseAddrPort("192.0.2.53:53"), KeyName: testKey})
-				if !errors.Is(err, tc.want) || dials != tc.dials || err == nil && len(got.Records()) != tc.records {
+				if !errors.Is(err, tc.want) || dials != tc.dials || err == nil && (len(got.Records()) != tc.records || (got == base) != (tc.serial == base.Serial())) {
 					t.Fatal(got, err, dials)
 				}
 			})
@@ -351,4 +367,42 @@ func TestFetchSparseChain(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestIncomingFullAtCurrentSerial(t *testing.T) {
+	base := testSnapshot(t, 3, 1)
+	limits, err := FetchLimits{}.normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func([]dns.RR)
+		want error
+	}{
+		{"canonical content", func(records []dns.RR) {
+			records[1].(*dns.NS).Ns = "NS.EXAMPLE.TEST."
+			slices.Reverse(records[1:])
+		}, nil},
+		{"changed TTL", func(records []dns.RR) { records[1].Header().Ttl++ }, ErrSerialConflict},
+		{"changed data", func(records []dns.RR) { records[1].(*dns.NS).Ns = "other.example.test." }, ErrSerialConflict},
+		{"changed SOA", func(records []dns.RR) { records[0].(*dns.SOA).Retry++ }, ErrSerialConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := incoming{origin: base.origin, base: base, limits: limits}
+			records := base.Records()
+			tc.edit(records)
+			if got, receiveErr := in.receive(records, 512); got != nil || receiveErr != nil {
+				t.Fatal("premature result", got, receiveErr)
+			}
+			got, receiveErr := in.receive(records[:1], 100)
+			want := base
+			if tc.want != nil {
+				want = nil
+			}
+			if !errors.Is(receiveErr, tc.want) || got != want {
+				t.Fatal(got, receiveErr)
+			}
+		})
+	}
 }

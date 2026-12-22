@@ -1,6 +1,10 @@
 package smart
 
-import "testing"
+import (
+	"bytes"
+	"encoding/gob"
+	"testing"
+)
 
 func collector(tb testing.TB) *Collector {
 	tb.Helper()
@@ -287,5 +291,108 @@ func TestCollectorScale(t *testing.T) {
 	}
 	if _, err = RestoreCollector(reporters, 100, 0, 2, c.Checkpoint()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInterleavedQuorumAfterRestart(t *testing.T) {
+	a := Aggregation{
+		Reporters: []Reporter{{ID: 2, Generation: 1, Source: Peer}, {ID: 3, Generation: 1, Source: External}},
+		MaxAge:    30_000, Merge: DefaultMergePolicy(), Health: DefaultHealthPolicy(),
+	}
+	a.Merge.RecoveryQuorum = 2
+	for _, test := range []struct {
+		name  string
+		state State
+	}{
+		{name: "failures", state: Down},
+		{name: "recoveries", state: Up},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var frame HealthFrame
+			for i, at := range []int64{1000, 6000, 11000, 16000, 21000, 26000} {
+				r := observation(uint64(2+i%2), uint64(1+i/2), at, test.state)
+				next, err := frame.Advance(7, at, a, r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := next.Targets[7]
+				count, threshold := h.Failures, a.Health.Failures
+				if test.state == Up {
+					count, threshold = h.Successes, a.Health.Successes
+				}
+				want := min(uint16((i+1)/2), threshold)
+				if count != want || (h.State == test.state) != (want == threshold) {
+					t.Fatalf("at %d: want %d samples, got %+v", at, want, h)
+				}
+				var saved bytes.Buffer
+				if err = gob.NewEncoder(&saved).Encode(next); err != nil {
+					t.Fatal(err)
+				}
+				frame = HealthFrame{}
+				if err = gob.NewDecoder(&saved).Decode(&frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestLateExternalConfirmationRequiresRemoteRecovery(t *testing.T) {
+	c := collector(t)
+	var h HealthState
+	for i, at := range []int64{1000, 6000, 11000} {
+		observe(t, c, observation(1, uint64(i+1), at, Down))
+		h = advance(t, h, merge(t, c, at), at)
+	}
+	if h.State != Down || h.RemoteFailure {
+		t.Fatalf("self failure: %+v", h)
+	}
+	for id := uint64(2); id <= 3; id++ {
+		at := 11000 + int64(id)*1000
+		observe(t, c, observation(id, 1, at, Down))
+		e := merge(t, c, at)
+		h = advance(t, h, e, at)
+		if e.SelfOnly != (id == 2) || h.RemoteFailure != (id == 3) || h.LastSampleAt != 11000 {
+			t.Fatalf("observer %d: %+v %+v", id, e, h)
+		}
+	}
+	for i, at := range []int64{45000, 50000} {
+		observe(t, c, observation(1, uint64(i+4), at, Up))
+		h = advance(t, h, merge(t, c, at), at)
+	}
+	if h.State != Unknown || !h.RemoteFailure || h.Successes != 0 {
+		t.Fatalf("self recovery: %+v", h)
+	}
+	for i, at := range []int64{55000, 60000} {
+		observe(t, c, observation(2, uint64(i+2), at, Up))
+		h = advance(t, h, merge(t, c, at), at)
+	}
+	if h.State != Up || h.RemoteFailure {
+		t.Fatalf("remote recovery: %+v", h)
+	}
+}
+
+func TestUnusedQuorumBehindNewerConsumedReport(t *testing.T) {
+	reporters := []Reporter{
+		{ID: 1, Generation: 1, Source: Peer}, {ID: 2, Generation: 1, Source: Peer},
+		{ID: 3, Generation: 1, Source: Peer}, {ID: 4, Generation: 1, Source: Peer},
+	}
+	c, err := NewCollector(reporters, 30_000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe(t, c, observation(1, 1, 1000, Down))
+	observe(t, c, observation(2, 1, 16000, Down))
+	first := advance(t, HealthState{}, merge(t, c, 16000), 16000)
+	for i, at := range []int64{6000, 11000} {
+		r := observation(uint64(3+i), 1, at, Down)
+		if _, err = c.Observe(16000, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	second := advance(t, first, merge(t, c, 16000), 16000)
+	if second.Failures != 2 || second.LastSampleAt != 6000 || second.LastEvidenceUntil != 36000 ||
+		len(first.Consumed) != 2 || len(second.Consumed) != 4 {
+		t.Fatalf("first %+v, second %+v", first, second)
 	}
 }

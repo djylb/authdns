@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"crypto"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +91,8 @@ type SigningDrop struct {
 
 // SigningObservation is the JSON form of dnssec.Observation.
 type SigningObservation struct {
+	// ClockReset reports a discontinuity in the coordinator clock.
+	ClockReset bool `json:"clockReset,omitempty"`
 	// Parent has one entry for each server of the parent zone.
 	Parent []SigningParent `json:"parent,omitempty"`
 	// Applied is the lowest step that any answering server publishes.
@@ -135,7 +138,12 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 			failure(w, http.StatusNotFound)
 			return
 		}
-		a.respondSigning(w, state, now, nil)
+		body, buildErr := signingDocument(state, now, a.Signing.Timing, nil)
+		if buildErr != nil {
+			failure(w, http.StatusInternalServerError)
+			return
+		}
+		respond(w, body)
 		return
 	}
 	var request SigningRequest
@@ -153,6 +161,11 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 		respond(w, map[string]string{"error": err.Error()})
 		return
 	}
+	body, err := signingDocument(next, now, a.Signing.Timing, wait)
+	if err != nil {
+		failure(w, http.StatusInternalServerError)
+		return
+	}
 	raw, err := json.Marshal(next)
 	if err == nil {
 		err = a.Registry.Save(r.Context(), signing+"/"+name, revision, raw)
@@ -165,24 +178,23 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 		a.Signing.Changed(r.Context(), name, next)
 	}
 	tag(w, revision+1)
-	a.respondSigning(w, next, now, wait)
+	respond(w, body)
 }
 
-func (a *api) respondSigning(w http.ResponseWriter, state dnssec.State, now time.Time, wait *SigningWait) {
-	body, err := describe(state, now, a.Signing.Timing)
+func signingDocument(state dnssec.State, now time.Time, timing dnssec.Timing, wait *SigningWait) (json.RawMessage, error) {
+	body, err := describe(state, now, timing)
 	if err != nil {
-		failure(w, http.StatusInternalServerError)
-		return
+		return nil, err
 	}
 	body.Wait = wait
-	respond(w, body)
+	return json.Marshal(body)
 }
 
 func describe(state dnssec.State, now time.Time, timing dnssec.Timing) (Signing, error) {
 	body := Signing{Step: state.Step, Phase: state.Phase.String(), Keys: make([]SigningKey, len(state.Keys)), Parent: []string{}, Signals: []string{}}
-	for i := range state.Keys {
+	for i, signer := range state.SignerKeys(func(dns.DNSKEY) crypto.Signer { return nil }) {
 		key := &state.Keys[i]
-		body.Keys[i] = SigningKey{DNSKEY: key.DNSKEY.String(), Role: key.Role.String(), Active: key.Active.String(), Leaving: !key.Target}
+		body.Keys[i] = SigningKey{DNSKEY: signer.DNSKEY.String(), Role: key.Role.String(), Active: signer.Role.String(), Leaving: !key.Target}
 	}
 	delegation, err := state.ParentDS(0)
 	if err != nil {
@@ -199,7 +211,10 @@ func describe(state dnssec.State, now time.Time, timing dnssec.Timing) (Signing,
 		body.Signals = append(body.Signals, record.String())
 	}
 	if len(state.Dropped) != 0 {
-		exposure := state.Exposure(now, timing)
+		exposure, exposureErr := state.Exposure(now, timing)
+		if exposureErr != nil {
+			return body, exposureErr
+		}
 		body.Exposure = &SigningExposure{FailUntil: exposure.FailUntil, MisuseUntil: exposure.MisuseUntil, Parent: exposure.Parent.String(), Settled: exposure.Settled}
 	}
 	return body, nil
@@ -208,6 +223,7 @@ func describe(state dnssec.State, now time.Time, timing dnssec.Timing) (Signing,
 func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, timing dnssec.Timing) (dnssec.State, *SigningWait, error) {
 	observation := dnssec.Observation{Now: now}
 	if q.Observation != nil {
+		observation.ClockReset = q.Observation.ClockReset
 		observation.Applied, observation.Latest = q.Observation.Applied, q.Observation.Latest
 		for _, server := range q.Observation.Parent {
 			records := make([]dns.DS, len(server.DS))
@@ -265,7 +281,10 @@ func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, 
 		next, _, err := state.Drop(compromised, observation, timing)
 		return next, nil, err
 	default:
-		next, wait := state.Advance(observation, timing)
+		next, wait, err := state.Advance(observation, timing)
+		if err != nil {
+			return state, nil, err
+		}
 		return next, &SigningWait{For: wait.For.String(), Until: wait.Until}, nil
 	}
 }

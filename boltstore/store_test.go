@@ -282,7 +282,7 @@ func TestSigningSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Anchored: true, HeldFrom: clock.Now(), Cached: dnssec.CachedAll}}}
+	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Requested: true, Anchored: true, HeldFrom: clock.Now(), Cached: dnssec.CachedAll}}}
 	state, err := stable.Change([]dnssec.Key{next})
 	if err != nil {
 		t.Fatal(err)
@@ -290,7 +290,11 @@ func TestSigningSchedule(t *testing.T) {
 	handles := map[string]crypto.Signer{old.DNSKEY.PublicKey: old.Private, next.DNSKEY.PublicKey: next.Private}
 	policy := func(context.Context, string) (authdns.SigningPolicy, error) {
 		var wait dnssec.Wait
-		state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: state.Step}, dnssec.Timing{})
+		var advanceErr error
+		state, wait, advanceErr = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: state.Step}, dnssec.Timing{})
+		if advanceErr != nil {
+			return authdns.SigningPolicy{}, advanceErr
+		}
 		keys := state.SignerKeys(func(public dns.DNSKEY) crypto.Signer { return handles[public.PublicKey] })
 		signer, e := dnssec.New(dnssec.Config{Clock: clock, Keys: keys, NextChange: wait.Until})
 		if e != nil {

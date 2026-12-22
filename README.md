@@ -126,8 +126,9 @@ Reserve port 853 for encrypted DNS and port 53 for plaintext DNS. Use
 listener whose address hides the port, enforce the port rules at bind time.
 Use `errors.Is(err, authdns.ErrConfig)` to diagnose configuration errors.
 
-A zero option always selects its default. A negative value removes a bound or
-turns a feature off where the option says so, and is an error elsewhere.
+A zero option selects its default unless the option says that it must be set.
+A negative value removes a bound or turns a feature off where the option says
+so, and is a configuration error elsewhere.
 
 ## Capabilities
 
@@ -170,15 +171,20 @@ Run `Secondary.Run` for every secondary zone and bind `Secondary.Notify` to
 `transfer.Config.OnNotify`. A notification is acknowledged at once and wakes
 the running service, which refreshes the zone. If an incremental transfer
 cannot be used, the fetcher requests the full zone once. An unchanged IXFR
-response can renew the lease while the signatures remain valid. Changed
-signatures require a new serial. An expired lease stops answers. The next
-refresh then takes the full zone with any serial, for example from a primary
-that was restored from a backup. Cancel the service context and use
-`WaitRefresh` before closing the store.
+response or an identical full transfer renews the lease. Different content at
+the same serial returns `transfer.ErrSerialConflict`. Signatures outside their
+validity stop answers at once, but an older serial is refused until SOA EXPIRE.
+After the lease has expired, the next refresh takes the full zone with any
+serial, for example from a primary that was restored from a backup. Before
+closing the store, cancel the service context and wait until every `Run` and
+`Refresh` call has returned. `WaitRefresh` reports the result of the last
+refresh and does not wait for error callbacks.
 
 Set `transfer.Limits` on the handler and `transfer.FetchLimits` on the fetcher
-for concurrent operations, transfer size, record count and duration. An
-incremental answer is never larger than the full zone. For catalog consumers, persist
+for concurrent operations, transfer size, record count and duration. Before
+the first message, the handler compares the complete DNS messages of an
+incremental and a full answer and sends the smaller one that fits the limits.
+For catalog consumers, persist
 `Consumer.Checkpoint()` with the corresponding catalog snapshots. Use
 `catalogzone.Restore` to resume pending ownership changes.
 
@@ -186,7 +192,9 @@ incremental answer is never larger than the full zone. For catalog consumers, pe
 
 Set only `Origin` and `Refused` in a `ZoneConfig` to answer REFUSED for a name
 and everything below it. It overrides wildcards, records and delegations of
-the enclosing zone. A zone with a more specific origin still answers. Compile
+the enclosing zone. A zone with a more specific origin still answers, and a
+DS query for such a signed zone gets its delegation or the proof that none
+exists. Compile
 and publish it like any zone, or pass it to `Commit` on a transactional
 server, which stores and replicates it. Publish a normal zone or remove the
 origin to end it. `Server.Zones` lists refused names with the zones.
@@ -205,8 +213,13 @@ subtree. With `Open`, pass `Server.CommitUpdate` as the commit. With `New`,
 apply the request to your own records with `UpdateRequest.Check` and `Apply`.
 [The memory example](memory_example_test.go) shows both updates and transfers.
 
-Updates and notifications run beside the queries in slots of their own. Each
-has `NetworkOptions.ServiceTimeout` to finish, 5 seconds by default. A handler
+Updates, notifications and transfers run beside the queries and share the
+slots of `Limits.Services`, of which `Limits.ReservedServices` stay free for
+updates and notifications, so that transfers cannot hold them all. DNS over
+QUIC also has its own connection and stream limits. An update or notification
+has `NetworkOptions.ServiceTimeout` to finish, 5 seconds by default.
+`UpdateRequest.Check` tests prerequisites against the published records,
+including generated ones, and `Apply` edits your input records. A handler
 that acts on the source address can require `Client.Verified`, which is true on
 streams and for a UDP packet with a valid cookie. Clients such as `nsupdate -v`
 use TCP. An update without a net effect changes neither records nor serial.
@@ -233,8 +246,14 @@ or `Disable`. After each new `Step`, store the state, give every answering
 server the result of `SignerKeys` and `Signals`, and bring the parent to
 `ParentDS`. Call `Advance` with the lowest and the highest step that the servers
 publish and the DS records of each parent server. Mark a parent server that did
-not answer as unknown. `Wait` tells what is missing. Pass its `Until` as
-`Config.NextChange` to have `RefreshAt` include it.
+not answer as unknown: it neither confirms nor refutes anything. A known server
+that differs ends a confirmation at once, and a confirmation lapses unless all
+servers are seen again within one DS TTL. A DS record with an unknown digest
+type, or one that names a key which is not a key-signing key, confirms nothing
+and holds back every withdrawal until the parent has dropped it. `Wait` tells
+what is missing. Pass its `Until` as `Config.NextChange` to have `RefreshAt`
+include it. Set `Observation.ClockReset` after the coordinator's clock was
+stepped. `Advance` and `Exposure` return `ErrConfig` for a negative `Timing`.
 
 If secondaries transfer the zone, publish each step with a new SOA serial. A
 secondary publishes the step once it serves that serial.
@@ -275,14 +294,20 @@ in `DatabaseOptions.Policy` and open the private keys there. Publish the step wi
 To keep the key-signing key off the answering servers, call `SignKeySet`
 where it is held and pass the records as `Config.SignedKeys`. The servers then
 hold only zone-signing keys. Deliver a renewed set before the `RefreshAt` of
-the old one. When a set expires, the whole zone is answered with SERVFAIL, so
-a server that was cut off for longer cannot hold up a key change.
+the old one. A set can be loaded before its signatures are valid. The zone is
+answered, transferred and reported ready only inside their validity and with
+SERVFAIL outside, so a server that was cut off for longer cannot hold up a key
+change. The same holds for a zone from `CompileSigned`.
 
 ### Keep signatures fresh
 
-Publish the DS records returned by `Signer.DS` at the parent. Keep private
+Publish the DS records returned by `Signer.DS` at the parent, or those of
+`State.ParentDS` while `dnssec.State` leads a key change: `Signer.DS` names
+every key-signing key, also one that the parent must not hold yet. Keep private
 signing handles outside the zone. On a transactional writer, use `RunSigner`
-to refresh signatures and advance the serial. For manual publication,
+to refresh signatures and advance the serial. It returns `dnssec.ErrConfig`
+when a deadline is still due after signing, for example a `NextChange` in the
+past: change the policy or renew the external key set, then start it again. For manual publication,
 distribute the complete `ExportSnapshot` image before `RefreshAt`, allowing
 time for retries. Renewing a signature on a query only updates the local cache.
 
@@ -337,14 +362,22 @@ considered down. A server that has not received a health image yet is in the
 same state. `Explain` gives the evidence level and the reason for each node that
 was not returned.
 
+With several observers, each report counts once towards a failure or a
+recovery, however often other observers report in between. A failure that
+independent observers confirmed, also after the node itself reported it, needs
+independent evidence to recover. Store `HealthState` with its `Consumed` field.
+
 ### Follow an alias target
 
 `flatten.Cache` resolves an apex alias outside the query path. Set `MaxStale`
 to keep the former addresses while the target cannot be looked up. IPv4 and IPv6
-are refreshed separately: each has its own `RefreshedAt`, deadlines, `State` and
-`Err`, and one can fail without holding back the other. Results past their
-expiry are marked `Stale`. Default records use `DefaultTTL`, so `Changed` is set
-only when addresses or states differ. When the
+are looked up at the same time and installed as each answer arrives: each has
+its own `RefreshedAt`, deadlines, `State` and `Err`, and a slow or failing
+family neither delays nor shortens the result of the other. The resolver must
+allow one lookup per family at a time. Results past their expiry are marked
+`Stale`; a negative answer is never kept beyond its expiry. Default records use
+`DefaultTTL`, so `Changed` is set only when the usable addresses or states
+differ at the moment of installation. When the
 target answers that it has no address of a family, the family has the state
 `Negative` and `Resolve` returns `flatten.ErrNegative`. Withdraw the record type
 in the zone, or serve its published default from a wrapping resolver.
@@ -353,9 +386,12 @@ in the zone, or serve its published default from a wrapping resolver.
 ### Accept address updates over HTTP
 
 `ddns.NewHandler` implements dyndns2 at `/nic/update` and `/v3/update`. It calls
-your function once per request with all valid host names and writes one result
-line for each name sent. The function authorizes the credential and commits.
-A malformed name or address only affects its own line.
+your function once per request with all valid host names, if there is at least
+one, and writes one result line for each name sent. `Options.Observe` sees the
+outcome of every request. The function authorizes the credential and commits.
+A malformed name or address only affects its own line. All address parameters
+of one kind that are present must be well formed, also when another one
+decides; a parameter for one name replaces the general one for that name.
 
 - IPv4 comes from `myip`, `myipv4` or `ip`, and IPv6 from `myipv6`, `ipv6`, `myip`
   or `ip`, in this order. Lists may mix families in `myip` and `ip`. A network

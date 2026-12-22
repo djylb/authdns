@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/authdns"
@@ -71,7 +72,7 @@ func TestStaleResultAfterFailedRefresh(t *testing.T) {
 	}
 }
 
-func TestStaleNegativeAndMaterialize(t *testing.T) {
+func TestNegativeExpiresEvenWithMaxStale(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
 	cache, err := New(Config{Origin: "example.", Target: "target.example.net.", Clock: clock, MaxStale: time.Minute,
 		Resolver: LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
@@ -90,16 +91,71 @@ func TestStaleNegativeAndMaterialize(t *testing.T) {
 	if _, err = cache.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	// The negative result of the target lives for 15 seconds.
-	clock.Advance(20 * time.Second)
-	if view := cache.Snapshot(); view.AAAA.State != Negative || !view.AAAA.Stale || view.A.Stale {
-		t.Fatalf("stale negative %+v", view)
-	}
-	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); !errors.Is(err, ErrNegative) {
-		t.Fatal(err)
-	}
 	zone, err := cache.Materialize(authdns.ZoneConfig{Origin: "example."})
-	if err != nil || len(zone.Records) != 1 || !zone.ValidUntil.Equal(started.Add(75*time.Second)) {
+	if err != nil || len(zone.Records) != 1 || !zone.ValidUntil.Equal(started.Add(15*time.Second)) {
 		t.Fatal(zone, err)
 	}
+	clock.Advance(15 * time.Second)
+	if view := cache.Snapshot(); view.AAAA.State != Unavailable || view.AAAA.Stale || view.A.State != Positive {
+		t.Fatalf("expired negative %+v", view)
+	}
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); errors.Is(err, ErrNegative) || !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err = cache.Materialize(authdns.ZoneConfig{Origin: "example."}); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("static publication relied on expired negative evidence", err)
+	}
+}
+
+func TestZeroTTLPositiveUsesMaxStaleAndRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Unix(1700000000, 0)
+		clock := timeshim.NewFake(start)
+		var fail bool
+		c, err := New(Config{Clock: clock, Origin: "example.", Target: "target.example.net.", MaxStale: 3 * time.Second,
+			Resolver: LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+				if fail {
+					return nil, ErrResponse
+				}
+				return positive(name, kind, 0, 1), nil
+			})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(ctx, 2*time.Second, func(_ context.Context, u Update) error {
+				if u.Snapshot.Generation > 2 {
+					return errors.New("early retry")
+				}
+				return nil
+			}, nil)
+		}()
+		synctest.Wait()
+		if s := c.Snapshot(); s.Generation != 2 || !s.A.Stale || !s.AAAA.Stale || !s.A.ValidUntil.Equal(start) {
+			t.Fatal(s)
+		}
+		fail = true
+		clock.Advance(time.Second)
+		synctest.Wait()
+		if c.Snapshot().A.Err != nil {
+			t.Fatal("lookup before retry")
+		}
+		clock.Advance(time.Second)
+		synctest.Wait()
+		answer, err := c.Resolve(ctx, query(clock.Now(), dns.TypeA))
+		if err != nil || !errors.Is(c.Snapshot().A.Err, ErrResponse) || !answer.ValidUntil.Equal(start.Add(3*time.Second)) || answer.Records[0].Header().Ttl != 0 {
+			t.Fatal(answer, err, c.Snapshot())
+		}
+		clock.Advance(time.Second)
+		if c.Snapshot().A.State != Unavailable {
+			t.Fatal("failed retry extended stale deadline")
+		}
+		cancel()
+		if err = <-done; !errors.Is(err, context.Canceled) || clock.Pending() != 0 {
+			t.Fatal(err, clock.Pending())
+		}
+	})
 }

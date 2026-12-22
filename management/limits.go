@@ -8,10 +8,10 @@ import (
 	"github.com/djylb/authdns"
 )
 
-// TrafficLimits is the document of /v1/limits. Its fields have the meaning of
-// authdns.Limits and authdns.RRL: zero or absent selects the default, a negative
-// value removes the limit, and responses.responses must be positive to take
-// effect.
+// TrafficLimits is the document of /v1/limits. Its fields follow authdns.Limits
+// and authdns.RRL. Zero or absent selects the default. Negative values disable
+// slip or a reservation or remove a bound. Only a positive responses.responses
+// enables response rate limiting.
 type TrafficLimits struct {
 	Queries   QueryLimits    `json:"queries"`
 	Responses ResponseLimits `json:"responses"`
@@ -26,10 +26,12 @@ type QueryLimits struct {
 	Shared           int `json:"shared"`
 	Slip             int `json:"slip"`
 
-	Connections          int `json:"connections"`
-	ConnectionsPerPrefix int `json:"connectionsPerPrefix"`
-	Services             int `json:"services"`
-	ServicesPerPrefix    int `json:"servicesPerPrefix"`
+	Connections               int `json:"connections"`
+	ConnectionsPerPrefix      int `json:"connectionsPerPrefix"`
+	Services                  int `json:"services"`
+	ServicesPerPrefix         int `json:"servicesPerPrefix"`
+	ReservedServices          int `json:"reservedServices"`
+	ReservedServicesPerPrefix int `json:"reservedServicesPerPrefix"`
 }
 
 // ResponseLimits is the JSON form of authdns.RRL.

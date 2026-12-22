@@ -15,8 +15,9 @@ import (
 
 // Limits bounds one handler's transfers. Zero values choose 2 concurrent stream
 // transfers, 1,000,000 records, 64 MiB per transfer, 32768-byte messages and
-// 30 seconds between the first and last write. The serving listener must also
-// bound each blocking socket write.
+// 30 seconds for planning and sending. Bytes counts complete DNS messages,
+// including signatures and padding, without the transport length prefixes.
+// The serving listener must also bound each blocking socket write.
 type Limits struct {
 	Concurrent int
 	Records    int
@@ -186,7 +187,7 @@ func (h *Handler) StreamDoQ(ctx context.Context, raw []byte, peer netip.Addr, se
 
 func (h *Handler) notify(ctx context.Context, x *exchange, origin string) error {
 	request := x.request
-	if request.Question[0].Qtype != dns.TypeSOA || len(request.Ns) != 0 || len(request.Answer) > 1 || h.config.OnNotify == nil {
+	if request.Question[0].Qtype != dns.TypeSOA || len(request.Answer) > 1 || h.config.OnNotify == nil {
 		return x.refuse(dns.RcodeRefused)
 	}
 	notice := Notice{Origin: origin, Peer: x.peer}
@@ -202,6 +203,9 @@ func (h *Handler) notify(ctx context.Context, x *exchange, origin string) error 
 	}
 	response := x.reply(dns.RcodeSuccess)
 	response.Authoritative = true
+	if x.pad {
+		x.addPadding(response, 0)
+	}
 	if err := x.write(response); err != nil {
 		h.stats.failed.Add(1)
 		return err
@@ -225,7 +229,7 @@ func (h *Handler) transfer(ctx context.Context, x *exchange, origin string) erro
 	if len(x.request.Answer) != 0 {
 		return x.refuse(dns.RcodeRefused)
 	}
-	serial, ok := requestSerial(x.request, origin)
+	serial, ok := requestSerial(x.request.Msg, origin)
 	if !ok {
 		return x.refuse(dns.RcodeFormatError)
 	}
@@ -236,6 +240,9 @@ func (h *Handler) transfer(ctx context.Context, x *exchange, origin string) erro
 	plan, exists := view.plan(origin, question.Qtype, serial)
 	if !exists {
 		return x.refuse(dns.RcodeNotAuth)
+	}
+	if plan.snapshot.Expired(h.config.Clock.Now()) {
+		return x.refuse(dns.RcodeServerFailure)
 	}
 	if !x.stream {
 		if question.Qtype != dns.TypeIXFR {
@@ -249,10 +256,15 @@ func (h *Handler) transfer(ctx context.Context, x *exchange, origin string) erro
 	default:
 		return x.refuse(dns.RcodeServerFailure)
 	}
-	if !withinLimits(plan, h.config.Limits, x.room()) {
+	deadline := h.config.Clock.Now().Add(h.config.Limits.Duration)
+	plan, ok, err := x.choose(ctx, plan, deadline)
+	if err == nil && !ok {
 		return x.refuse(dns.RcodeServerFailure)
 	}
-	if err := x.image(ctx, plan); err != nil {
+	if err == nil {
+		_, _, err = x.frames(ctx, plan, deadline, true)
+	}
+	if err != nil {
 		h.stats.failed.Add(1)
 		return err
 	}
@@ -272,20 +284,6 @@ func requestSerial(request *dns.Msg, origin string) (uint32, bool) {
 		return 0, false
 	}
 	return soa.Serial, true
-}
-
-// withinLimits checks a whole plan. A single record must fit into room.
-func withinLimits(plan transferPlan, limits Limits, room int) bool {
-	count, bytes := 0, int64(0)
-	for rr := range plan.each {
-		count++
-		length := dns.Len(rr)
-		bytes += int64(length)
-		if count > limits.Records || bytes > limits.Bytes || length > room {
-			return false
-		}
-	}
-	return true
 }
 
 func sameName(name, canonical string) bool {

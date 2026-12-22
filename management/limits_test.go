@@ -48,9 +48,9 @@ func TestLimits(t *testing.T) {
 	call(http.MethodPut, "", `{}`, http.StatusPreconditionRequired)
 	call(http.MethodPut, first, `{"queries":{"perSource":1}}`, http.StatusBadRequest)
 	call(http.MethodPost, first, `{}`, http.StatusMethodNotAllowed)
-	second, _ := call(http.MethodPut, first, `{"queries":{"perPrefix":-1,"slip":3}}`, http.StatusNoContent)
+	second, _ := call(http.MethodPut, first, `{"queries":{"perPrefix":-1,"slip":3,"reservedServices":2,"reservedServicesPerPrefix":-1}}`, http.StatusNoContent)
 	call(http.MethodPut, first, `{}`, http.StatusPreconditionFailed)
-	want := authdns.Limits{PerPrefix: -1, Slip: 3}
+	want := authdns.Limits{PerPrefix: -1, Slip: 3, ReservedServices: 2, ReservedServicesPerPrefix: -1}
 	if server.Limits() != want || server.RRL() != (authdns.RRL{}) {
 		t.Fatal("stored limits not applied", server.Limits(), server.RRL())
 	}

@@ -13,7 +13,8 @@ import (
 // Positive responses use owner and type. Wildcard answers use the wildcard
 // owner. Negative answers, referrals and errors are grouped by zone and class.
 // Response limiting is off unless Responses is positive. In the other fields
-// zero selects the default and a negative value removes that limit.
+// zero selects the default. Negative values disable Slip or remove the bound
+// on Entries or Shared.
 type RRL struct {
 	Responses int
 	// Entries is the number of groups counted separately in one second. Default

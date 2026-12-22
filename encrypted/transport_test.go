@@ -12,11 +12,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/djylb/authdns"
+	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
 )
@@ -31,7 +33,29 @@ func TestEncryptedTransports(t *testing.T) {
 		t.Fatal(err)
 	}
 	metrics := new(authdns.ResponseCounters)
-	server := authdns.New(authdns.Config{Metrics: metrics})
+	cookies := new(authdns.CookieJar)
+	cookies.Rotate([16]byte{1})
+	server := authdns.New(authdns.Config{Metrics: metrics, Cookies: cookies})
+	handler, err := transfer.New(transfer.Config{
+		Policy:   transfer.Policy{Peers: []transfer.Peer{{Prefix: netip.MustParsePrefix("127.0.0.1/32"), SourceOnly: true, Zones: []string{"example."}}}},
+		OnNotify: func(context.Context, transfer.Notice) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := new(dns.Msg).SetNotify("example.").SetEdns0(1232, false)
+	notice.Id = 0
+	notice.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"}}
+	notice.Ns = records
+	notice.Extra = append(notice.Extra, records...)
+	checkNotice := func(m *dns.Msg) {
+		if m.Opcode != dns.OpcodeNotify || m.Rcode != 0 || !m.Authoritative || m.IsEdns0() == nil || len(m.IsEdns0().Option) == 0 {
+			t.Fatal(m)
+		}
+		if c, ok := m.IsEdns0().Option[0].(*dns.EDNS0_COOKIE); !ok || len(c.Cookie) != 48 {
+			t.Fatal(m)
+		}
+	}
 	if err = server.Publish(zone); err != nil {
 		t.Fatal(err)
 	}
@@ -88,8 +112,8 @@ func TestEncryptedTransports(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 2)
-	go func() { done <- server.ServeTLS(ctx, tcp, srv, authdns.NetworkOptions{}) }()
-	go func() { done <- ServeQUIC(ctx, server, udp, srv, QUICOptions{}) }()
+	go func() { done <- server.ServeTLS(ctx, tcp, srv, authdns.NetworkOptions{Transfers: handler}) }()
+	go func() { done <- ServeQUIC(ctx, server, udp, srv, QUICOptions{Transfers: handler}) }()
 	defer func() {
 		cancel()
 		for range 2 {
@@ -101,7 +125,16 @@ func TestEncryptedTransports(t *testing.T) {
 	dot := cfg.Clone()
 	dot.NextProtos = []string{"dot"}
 	client := dns.Client{Net: "tcp-tls", TLSConfig: dot}
-	response, _, err := client.ExchangeContext(ctx, query, tcp.Addr().String())
+	tlsConn, err := client.DialContext(ctx, tcp.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if e := tlsConn.Close(); e != nil {
+			t.Error(e)
+		}
+	}()
+	response, _, err := client.ExchangeWithConnContext(ctx, query, tlsConn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,19 +144,30 @@ func TestEncryptedTransports(t *testing.T) {
 	if opt := response.IsEdns0(); len(response.Answer) != 1 || opt == nil || len(opt.Option) != 1 {
 		t.Fatal(response, err)
 	}
+	// The next message on this connection runs after the query metrics
+	// have been recorded, which can be later than the client's read.
+	answer, _, err := client.ExchangeWithConnContext(ctx, notice, tlsConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkNotice(answer)
 	cfg.NextProtos = []string{"doq"}
 	conn, err := quic.DialAddr(ctx, udp.LocalAddr().String(), cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.CloseWithError(0, "") }()
-	for range 2 {
+	notifyWire, err := notice.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, packet := range [][]byte{wire, wire, notifyWire} {
 		stream, e := conn.OpenStreamSync(ctx)
 		if e != nil {
 			t.Fatal(e)
 		}
-		frame := binary.BigEndian.AppendUint16(nil, uint16(len(wire)))
-		frame = append(frame, wire...)
+		frame := binary.BigEndian.AppendUint16(nil, uint16(len(packet)))
+		frame = append(frame, packet...)
 		if _, e = stream.Write(frame); e != nil {
 			t.Fatal(e)
 		}
@@ -134,7 +178,15 @@ func TestEncryptedTransports(t *testing.T) {
 		if e != nil || len(reply) < 2 || int(binary.BigEndian.Uint16(reply)) != len(reply)-2 {
 			t.Fatal(e, len(reply))
 		}
-		check(reply[2:])
+		if i == 2 {
+			var m dns.Msg
+			if e = m.Unpack(reply[2:]); e != nil || len(reply[2:])%468 != 0 {
+				t.Fatal(e)
+			}
+			checkNotice(&m)
+		} else {
+			check(reply[2:])
+		}
 	}
 	for tr, n := range map[authdns.Transport]uint64{authdns.DoT: 1, authdns.DoQ: 2, authdns.DoH: 2} {
 		if totals := metrics.Totals(tr); totals.Success != n || totals.Bytes != n*468 {

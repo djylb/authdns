@@ -24,7 +24,8 @@ type Secondary struct {
 // guarded by database.mu.
 type refreshState struct {
 	// cycle is set from the first request until the zone is idle again.
-	cycle *refreshCycle
+	cycle   *refreshCycle
+	lastErr error
 	// wake tells Run about a request.
 	wake chan struct{}
 	// runs counts the active calls of Run.
@@ -53,6 +54,7 @@ func (s *refreshState) begin() *refreshCycle {
 func (s *refreshState) end(result refreshCycle) {
 	cycle := s.cycle
 	cycle.err, cycle.wait, cycle.abandoned = result.err, result.wait, result.abandoned
+	s.lastErr = result.err
 	s.cycle = nil
 	close(cycle.done)
 }
@@ -105,8 +107,12 @@ func (r Secondary) Notify(ctx context.Context, n transfer.Notice) error {
 	return nil
 }
 
-// WaitRefresh waits until no refresh is requested or in progress. It returns the
-// result of the last one.
+// WaitRefresh waits for requested and active refreshes of this zone to finish.
+// When idle it returns the last result, or nil before the first refresh.
+// Cancellation of ctx returns ctx.Err() without stopping the refresh. If Run
+// shuts down with an outstanding request, that request can end in cancellation.
+// WaitRefresh does not wait for Run or its callbacks. Before closing the store,
+// stop new requests, cancel Run and wait for all Run and Refresh calls to return.
 func (r Secondary) WaitRefresh(ctx context.Context) error {
 	_, state, err := r.state()
 	if err != nil {
@@ -115,10 +121,13 @@ func (r Secondary) WaitRefresh(ctx context.Context) error {
 	d := r.Server.db
 	for {
 		d.mu.Lock()
-		cycle := state.cycle
+		cycle, lastErr := state.cycle, state.lastErr
 		d.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if cycle == nil {
-			return err
+			return lastErr
 		}
 		select {
 		case <-ctx.Done():
@@ -128,15 +137,16 @@ func (r Secondary) WaitRefresh(ctx context.Context) error {
 		if !cycle.abandoned {
 			return cycle.err
 		}
-		err = cycle.err
 	}
 }
 
 // Refresh performs AXFR initially, then IXFR. On success it renews the lease
 // from SOA EXPIRE and returns the next refresh interval. On failure it keeps
-// the previous publication and returns SOA RETRY when available. After the
-// lease has expired it performs AXFR and accepts any serial. It never
-// replaces a refused name. Concurrent calls share one transfer.
+// the previous publication and returns SOA RETRY when available. Invalid
+// signatures stop answers and prompt AXFR. Only SOA lease expiry allows a
+// fresh start with any serial. An identical image renews the lease without
+// changing the zone image. Concurrent calls share one transfer. Refresh never
+// replaces a refused name.
 func (r Secondary) Refresh(ctx context.Context) (time.Duration, error) {
 	name, state, err := r.state()
 	if err != nil {
@@ -196,19 +206,23 @@ func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, err
 		return 0, ErrZone
 	}
 	base, exists := old.journal.Load(name)
-	// RFC 1034 section 4.3.5: expired data no longer counts as a copy, not even to
-	// compare serials with a primary that was restored from a backup.
-	expired := exists && initial.expired(s.clock.Now())
+	// Only SOA EXPIRE ends serial comparison (RFC 1034 section 4.3.5).
+	// Signatures can stop service earlier without invalidating the serial.
+	now := s.clock.Now()
+	leaseExpired := exists && !initial.lease.IsZero() && !now.Before(initial.lease)
 	var retry time.Duration
 	var snap *transfer.Snapshot
 	var err error
 	if exists {
 		retry = time.Second * time.Duration(initial.soa.Retry)
 	}
-	if exists && !expired {
+	if exists && !leaseExpired && !initial.expired(now) {
 		snap, err = r.Fetcher.FetchIXFR(ctx, base, r.Primary)
 	} else {
 		snap, err = r.Fetcher.FetchAXFR(ctx, name, r.Primary)
+		if err == nil && exists && !leaseExpired {
+			snap, err = base.Reconcile(snap)
+		}
 	}
 	if err != nil {
 		return retry, err
@@ -218,14 +232,14 @@ func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, err
 	if soa.Expire == 0 {
 		return retry, ErrZone
 	}
-	now := s.clock.Now()
+	now = s.clock.Now()
 	until := now.Add(time.Second * time.Duration(soa.Expire))
 	for {
 		old = s.view.Load()
 		if current, _ := old.journal.Load(name); current != base || old.zones[name] != initial {
 			return retry, ErrRevision
 		}
-		e := Entry{Origin: name, Revision: old.revision + 1, Actor: r.Primary.KeyName, At: now, ValidUntil: until, Replace: expired}
+		e := Entry{Origin: name, Revision: old.revision + 1, Actor: r.Primary.KeyName, At: now, ValidUntil: until, Replace: leaseExpired}
 		if snap == base {
 			e.Renew = true
 		} else {
@@ -246,12 +260,16 @@ func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, err
 
 // Run transfers the zone at once, after each Notify, and otherwise after SOA
 // REFRESH or RETRY. retry is used before the first successful transfer or for
-// zero intervals. A failed refresh never extends the serving lease. Run returns
-// on context cancellation, which also ends a transfer. onError, if supplied, runs
-// synchronously after each failure.
+// zero intervals. Zero retry selects one minute. A negative retry returns
+// ErrConfig. A failed refresh never extends the lease. Run returns on context
+// cancellation. It calls onError synchronously after each failure while active.
+// Wait for Run to return, including its callbacks, before closing the store.
 func (r Secondary) Run(ctx context.Context, retry time.Duration, onError func(error)) error {
-	if retry <= 0 {
-		return ErrZone
+	if retry < 0 {
+		return ErrConfig
+	}
+	if retry == 0 {
+		retry = time.Minute
 	}
 	_, state, err := r.state()
 	if err != nil {

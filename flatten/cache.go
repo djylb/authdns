@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +32,7 @@ func (e Error) Is(target error) bool {
 const (
 	// ErrConfig indicates an invalid origin, target, resolver or resource bound.
 	ErrConfig Error = "flatten: invalid configuration"
-	// ErrBusy indicates that another Refresh is still in progress.
+	// ErrBusy indicates an overlapping lookup or a second Run.
 	ErrBusy Error = "flatten: refresh already in progress"
 	// ErrResponse indicates an incomplete, truncated or inconsistent DNS response.
 	ErrResponse Error = "flatten: unusable target response"
@@ -52,7 +53,8 @@ const staleTTL = 30
 // TargetResolver obtains a complete IN-class response for a specific target and
 // either dns.TypeA or dns.TypeAAAA. It must honor ctx, return an untruncated
 // response, and retain no right to mutate that response after Lookup returns.
-// It owns recursive resolution, DNSSEC validation and permitted network access.
+// It must support concurrent calls for different address families. It owns
+// recursive resolution, DNSSEC validation and permitted network access.
 type TargetResolver interface {
 	Lookup(ctx context.Context, name string, qtype uint16) (*dns.Msg, error)
 }
@@ -74,9 +76,11 @@ func (f LookupFunc) Lookup(ctx context.Context, name string, qtype uint16) (*dns
 // DefaultTTL is the TTL of default records, which do not count down with the
 // cached result. Zero selects 60 seconds; MaxTTL caps it.
 //
-// MaxStale is how long a result stays in use after its expiry while no refresh
+// MaxStale is how long addresses stay in use after expiry while no refresh
 // succeeds. Zero stops at the expiry, a negative value keeps the last result
 // until the next success. Stale records have a TTL of at most 30 seconds.
+// A positive answer with a zero TTL is stale immediately. Negative answers
+// are never extended.
 //
 // PolicyEpoch identifies the caller's resolver view and trust/network policy.
 // A policy change requires a new Cache and a new epoch; cached data is never
@@ -137,7 +141,7 @@ type Family struct {
 }
 
 // Snapshot is a coherent, caller-owned view of both families. Generation counts
-// the refreshes that gave a result for at least one of them. NextRefresh is the
+// successful family lookups, including renewals. NextRefresh is the
 // earliest ValidUntil of the results, possibly already in the past, or zero
 // without any. Callers may refresh earlier, and must choose a separate bounded
 // retry delay for a family with an Err.
@@ -206,8 +210,8 @@ type generation struct {
 }
 
 // Cache is a fixed apex alias with atomically published A and AAAA results.
-// Construct it with New. It implements authdns.Resolver. Refresh calls serialize
-// by rejecting overlap, while Resolve never waits for a refresh or performs I/O.
+// Construct it with New. It implements authdns.Resolver.
+// Resolve never waits for a refresh or performs I/O.
 type Cache struct {
 	clock      timeshim.Clock
 	resolver   TargetResolver
@@ -219,11 +223,14 @@ type Cache struct {
 	maxRecords int
 	maxTTL     uint32
 	defaultTTL uint32
-	busy       atomic.Bool
+
+	mu     sync.Mutex
+	busy   [len(familyTypes)]bool
+	runner *refresher
 }
 
-// New validates a fixed alias. Refresh must succeed before any addresses can be
-// served. The local apex cannot directly or indirectly alias itself.
+// New validates a fixed alias. A family can be served as soon as its lookup
+// succeeds. The local apex cannot directly or indirectly alias itself.
 func New(config Config) (*Cache, error) {
 	origin, originErr := authdns.Name(config.Origin)
 	target, targetErr := authdns.Name(config.Target)
@@ -272,67 +279,120 @@ func wildcard(name string) bool {
 // Key returns the immutable target and policy identity.
 func (c *Cache) Key() Key { return c.key }
 
-// Refresh resolves the configured target's A and AAAA one after the other, each
-// under its own injected-clock timeout, and publishes the outcome at once. CNAME
-// TTLs and terminal RRset or negative SOA TTLs bound freshness. Time spent looking
-// up data consumes that lifetime: expiry is measured conservatively from the start
-// of the family's lookup.
+// Refresh looks up both families concurrently. Each result becomes visible as
+// soon as it arrives. Refresh waits for both lookups and returns a final snapshot.
+// Changed reports whether either installation changed the usable view. Refresh
+// returns a lookup error only if both families failed.
 //
-// A valid negative response replaces that family's old addresses. A temporary
-// lookup/protocol failure leaves the family's previous result and its original
-// expiry untouched and only sets Family.Err; the result is marked Stale once
-// Config.MaxStale extends it. Refresh returns an error if no family succeeded.
-// An injected resolver must honor context cancellation; this package does not
-// spawn an unbounded goroutine to compensate for a broken resolver.
+// CNAME TTLs and terminal RRset or negative SOA TTLs bound freshness from the
+// start of each family's lookup. A negative answer replaces old addresses.
+// A failed lookup sets Family.Err and leaves the old result and deadlines intact.
+//
+// Refresh can be called between scheduled lookups during Run. It returns
+// ErrBusy if either family already has a lookup in progress. Run publishes
+// successful manual results in the same order as scheduled results.
 func (c *Cache) Refresh(ctx context.Context) (Update, error) {
-	update, ok, err := c.refresh(ctx, [len(familyTypes)]bool{true, true})
-	if ok {
-		err = nil
+	c.mu.Lock()
+	if c.busy[0] || c.busy[1] {
+		c.mu.Unlock()
+		return Update{Snapshot: c.Snapshot()}, ErrBusy
 	}
-	return update, err
+	c.busy = [len(familyTypes)]bool{true, true}
+	r := c.runner
+	var results [len(familyTypes)]publication
+	if r == nil {
+		c.mu.Unlock()
+		var workers sync.WaitGroup
+		for i := range familyTypes {
+			workers.Go(func() { results[i] = c.refreshFamily(ctx, i) })
+		}
+		workers.Wait()
+	} else {
+		done := make(chan struct{}, len(familyTypes))
+		request := func(worker context.Context, i int) publication {
+			lookup, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(worker, cancel)
+			defer stop()
+			defer cancel()
+			results[i] = c.refreshFamily(lookup, i)
+			done <- struct{}{}
+			return results[i]
+		}
+		for i := range familyTypes {
+			r.requests[i] <- request
+		}
+		c.mu.Unlock()
+		for range familyTypes {
+			select {
+			case <-done:
+			case <-r.stopped:
+				// Both workers have exited. Prefer a completed lookup
+				// when publication and shutdown happened together.
+				select {
+				case <-done:
+				default:
+					return Update{Snapshot: c.Snapshot()}, context.Canceled
+				}
+			}
+		}
+	}
+	update := Update{Snapshot: c.Snapshot(), Changed: results[0].changed || results[1].changed}
+	if results[0].err != nil && results[1].err != nil {
+		return update, errors.Join(results[0].err, results[1].err)
+	}
+	return update, nil
 }
 
-// refresh looks up the selected families. It reports whether any of them
-// succeeded and the joined errors of those that failed.
-func (c *Cache) refresh(ctx context.Context, selected [len(familyTypes)]bool) (update Update, ok bool, err error) {
-	if !c.busy.CompareAndSwap(false, true) {
-		return Update{Snapshot: c.Snapshot()}, false, ErrBusy
+type refreshRequest func(context.Context, int) publication
+
+type publication struct {
+	view    *generation
+	at      time.Time
+	err     error
+	done    chan struct{}
+	changed bool
+}
+
+// Each worker may install one more result while its previous publication
+// is pending. The queue holds both pairs, so enqueuing under mu never blocks.
+type refresher struct {
+	*Cache
+	updates   chan publication
+	requests  [len(familyTypes)]chan refreshRequest
+	stopped   chan struct{}
+	callbacks sync.WaitGroup
+}
+
+func (c *Cache) refreshFamily(ctx context.Context, i int) publication {
+	start := c.clock.Now()
+	qtype := familyTypes[i]
+	found, err := c.lookupFamily(ctx, qtype)
+	var p publication
+	if err == nil {
+		c.setDeadlines(&found, start)
+	} else {
+		p.err = fmt.Errorf("flatten %s: %w", dns.TypeToString[qtype], err)
 	}
-	defer c.busy.Store(false)
+
+	p.at = c.clock.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	next := *c.current.Load()
-	var renewed [len(familyTypes)]*family
-	var failures []error
-	for i, qtype := range familyTypes {
-		if !selected[i] {
-			continue
-		}
-		started := c.clock.Now()
-		found, lookupErr := c.lookupFamily(ctx, qtype)
-		if lookupErr != nil {
-			next.families[i].err = lookupErr
-			failures = append(failures, fmt.Errorf("flatten %s: %w", dns.TypeToString[qtype], lookupErr))
-			continue
-		}
-		c.setDeadlines(&found, started)
-		renewed[i] = &found
-	}
-	published := c.clock.Now()
-	for i, found := range renewed {
-		if found == nil {
-			continue
-		}
-		old := next.families[i]
-		update.Changed = update.Changed || !sameFamily(old, *found) ||
-			available(old, found.refreshedAt) != available(*found, published)
-		next.families[i] = *found
-		ok = true
-	}
-	if ok {
+	p.view = &next
+	if err != nil {
+		next.families[i].err = err
+	} else {
+		p.changed = !sameFamily(next.families[i], found, p.at)
+		next.families[i] = found
 		next.number++
 	}
 	c.current.Store(&next)
-	update.Snapshot = c.view(&next, published)
-	return update, ok, errors.Join(failures...)
+	c.busy[i] = false
+	if err == nil && c.runner != nil {
+		p.done = make(chan struct{})
+		c.runner.updates <- p
+	}
+	return p
 }
 
 func (c *Cache) lookupFamily(ctx context.Context, qtype uint16) (family, error) {
@@ -346,7 +406,8 @@ func (c *Cache) setDeadlines(f *family, started time.Time) {
 	f.refreshedAt = started
 	f.validUntil = started.Add(time.Duration(f.ttl) * time.Second)
 	f.usableUntil = f.validUntil
-	if c.maxStale == 0 {
+	// RFC 2308 section 5 forbids reuse of an expired negative answer.
+	if c.maxStale == 0 || f.state == Negative {
 		return
 	}
 	f.usableUntil = time.Time{}
@@ -371,14 +432,17 @@ func (f *family) at(now time.Time) (state State, stale bool) {
 	return Unavailable, false
 }
 
-func available(f family, now time.Time) bool {
-	state, _ := f.at(now)
-	return state == Positive
-}
-
-// sameFamily compares what gets published, which excludes the received TTL.
-func sameFamily(left, right family) bool {
-	if left.state != right.state || len(left.records) != len(right.records) {
+// Compare the usable states and addresses at installation, ignoring TTLs.
+func sameFamily(left, right family, now time.Time) bool {
+	before, _ := left.at(now)
+	after, _ := right.at(now)
+	if before != after {
+		return false
+	}
+	if before != Positive {
+		return true
+	}
+	if len(left.records) != len(right.records) {
 		return false
 	}
 	for i, record := range left.records {
@@ -478,49 +542,120 @@ func remainingTTL(until, now time.Time) uint32 {
 	return uint32(seconds)
 }
 
-// Run refreshes both families immediately and then each of them halfway to its
-// expiry, or after retry if its lookup failed. It calls publish after every
-// refresh that gave a result, even if the other family failed, and onError with
-// the failures. These leave the prior result and deadlines intact. Publication
-// errors stop the worker so a supervisor can reconcile the serial and durable
-// image.
+// Run refreshes each family immediately and then halfway to its expiry. After
+// a failure or a result with no remaining lifetime it waits retry, which must
+// be positive. Run calls publish serially for each success in installation
+// order. Each worker reports its own failures to onError, if set, which may
+// run concurrently with publish and other error callbacks. A publication
+// error stops both workers so the caller can reconcile the durable image.
+// Run waits for all lookups and callbacks before returning.
 func (c *Cache) Run(ctx context.Context, retry time.Duration, publish func(context.Context, Update) error, onError func(error)) error {
 	if retry <= 0 || publish == nil {
-		return authdns.ErrZone
+		return ErrConfig
 	}
-	var due [len(familyTypes)]time.Time
+	c.mu.Lock()
+	if c.runner != nil || c.busy[0] || c.busy[1] {
+		c.mu.Unlock()
+		return ErrBusy
+	}
+	r := &refresher{Cache: c, updates: make(chan publication, 2*len(familyTypes)), stopped: make(chan struct{})}
+	for i := range familyTypes {
+		r.requests[i] = make(chan refreshRequest, 1)
+		c.busy[i] = true
+	}
+	c.runner = r
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+		close(r.stopped)
+		r.callbacks.Wait()
+		c.mu.Lock()
+		c.runner = nil
+		c.busy = [len(familyTypes)]bool{}
+		c.mu.Unlock()
+	}()
+	for i := range familyTypes {
+		workers.Go(func() { r.runFamily(ctx, i, retry, onError) })
+	}
 	for ctx.Err() == nil {
-		now := c.clock.Now()
-		var selected [len(familyTypes)]bool
-		for i := range due {
-			selected[i] = !now.Before(due[i])
-		}
-		update, ok, err := c.refresh(ctx, selected)
-		if err != nil && onError != nil {
-			onError(err)
-		}
-		if ok {
-			if err = publish(ctx, update); err != nil {
-				return err
-			}
-		}
-		snap, again := update.Snapshot, c.clock.Now().Add(retry)
-		for i, view := range [len(familyTypes)]Family{snap.A, snap.AAAA} {
-			if !selected[i] {
-				continue
-			}
-			due[i] = again
-			if span := view.ValidUntil.Sub(snap.ObservedAt); ok && view.Err == nil && span > 0 {
-				due[i] = snap.ObservedAt.Add(span / 2)
-			}
-		}
-		timer := timeshim.NewTimerAt(c.clock, slices.MinFunc(due[:], time.Time.Compare))
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
-		case <-timer.C:
+		case p := <-r.updates:
+			if err := publish(ctx, Update{Snapshot: c.view(p.view, p.at), Changed: p.changed}); err != nil {
+				return err
+			}
+			close(p.done)
 		}
 	}
 	return ctx.Err()
+}
+
+func (r *refresher) runFamily(ctx context.Context, i int, retry time.Duration, onError func(error)) {
+	var request refreshRequest
+	var previous chan struct{}
+	for ctx.Err() == nil {
+		var p publication
+		if request == nil {
+			p = r.refreshFamily(ctx, i)
+		} else {
+			p = request(ctx, i)
+		}
+		due := p.at.Add(retry)
+		if p.err != nil {
+			if onError != nil && ctx.Err() == nil {
+				// An error handler may itself request a manual refresh.
+				p.done = make(chan struct{})
+				r.callbacks.Go(func() {
+					defer close(p.done)
+					onError(p.err)
+				})
+			}
+		} else if span := p.view.families[i].validUntil.Sub(p.at); span > 0 {
+			due = p.at.Add(span / 2)
+		}
+		if previous != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-previous:
+			}
+		}
+		previous = p.done
+		request = r.wait(ctx, i, due, p.done)
+	}
+}
+
+// A manual request reserves both families under mu. If the timer fires at
+// the same time, take the reservation instead of starting a second lookup.
+func (r *refresher) wait(ctx context.Context, i int, due time.Time, done <-chan struct{}) refreshRequest {
+	if done != nil {
+		select {
+		case <-ctx.Done():
+			return nil
+		case request := <-r.requests[i]:
+			return request
+		case <-done:
+		}
+	}
+	timer := timeshim.NewTimerAt(r.clock, due)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil
+	case request := <-r.requests[i]:
+		return request
+	case <-timer.C:
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.busy[i] {
+			return <-r.requests[i]
+		}
+		r.busy[i] = true
+		return nil
+	}
 }

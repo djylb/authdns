@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -101,5 +102,81 @@ func TestSigning(t *testing.T) {
 	state, _, err := SigningState(t.Context(), registry, "EXAMPLE.")
 	if err != nil || state.Step != document.Step || published[len(published)-1] != state.Step {
 		t.Fatal(state.Step, published, err)
+	}
+}
+
+func TestSigningTiming(t *testing.T) {
+	for _, timing := range []dnssec.Timing{{KeySetValidity: -1}, {DSValidity: -1}} {
+		_, err := New(t.Context(), Options{Server: authdns.New(authdns.Config{}), Registry: &memory{}, Authorize: func(*http.Request) string { return "writer" }, Signing: &SigningOptions{Timing: timing}})
+		if !errors.Is(err, dnssec.ErrConfig) || !errors.Is(err, authdns.ErrConfig) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSigningPublication(t *testing.T) {
+	registry := &memory{data: map[string][]byte{}, versions: map[string]uint64{}}
+	// A default validity from this date cannot be represented in the response.
+	clock := timeshim.NewFake(time.Date(9999, time.December, 31, 12, 0, 0, 0, time.UTC))
+	var published []uint64
+	handler, err := New(t.Context(), Options{Server: authdns.New(authdns.Config{}), Registry: registry, Clock: clock, Authorize: func(*http.Request) string { return "writer" }, Signing: &SigningOptions{
+		Timing:  dnssec.Timing{DSTTL: 200},
+		Changed: func(_ context.Context, _ string, s dnssec.State) { published = append(published, s.Step) },
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := caller(t, handler, "/v1/signing/example.")
+	tag, _ := call(http.MethodGet, "", "", http.StatusNotFound)
+	key := func(role dnssec.Role) (SigningKey, string) {
+		t.Helper()
+		k, keyErr := dnssec.GenerateRole("example.", dns.ED25519, 100, role)
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		return SigningKey{DNSKEY: k.DNSKEY.String(), Role: role.String()}, k.DNSKEY.ToDS(dns.SHA256).String()
+	}
+	ksk, a := key(dnssec.KeySigning)
+	spare, b := key(dnssec.KeySigning)
+	zsk, z := key(dnssec.ZoneSigning)
+	next, _ := key(dnssec.ZoneSigning)
+	post := func(request SigningRequest, status int) Signing {
+		t.Helper()
+		raw, marshalErr := json.Marshal(request)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		etag, answer := call(http.MethodPost, tag, string(raw), status)
+		var document Signing
+		if status == http.StatusOK {
+			tag = etag
+			if err = json.Unmarshal([]byte(answer), &document); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return document
+	}
+	o := &SigningObservation{Parent: []SigningParent{{Known: true, DS: []string{a, z}}}}
+	adopt := SigningRequest{Adopt: []SigningKey{ksk, spare, zsk}, Observation: o}
+	first := post(adopt, http.StatusOK)
+	if len(first.Parent) != 1 || len(first.Signals) != 2 || len(published) != 1 {
+		t.Fatal(first, published)
+	}
+	call(http.MethodGet, "", "", http.StatusOK)
+	o.Applied = first.Step
+	o.Parent[0].DS = []string{a, b}
+	observed := post(SigningRequest{Observation: o}, http.StatusOK)
+	if observed.Step != first.Step || len(observed.Signals) != 2 || len(published) != 1 {
+		t.Fatal(observed, published)
+	}
+	second := post(adopt, http.StatusOK)
+	if second.Step <= first.Step || len(second.Signals) != 4 || len(published) != 2 {
+		t.Fatal(second, published)
+	}
+	before := tag
+	post(SigningRequest{Drop: []SigningDrop{{DNSKEY: zsk.DNSKEY, Successor: &next}}}, http.StatusInternalServerError)
+	after, _ := call(http.MethodGet, "", "", http.StatusOK)
+	if before != after || len(published) != 2 {
+		t.Fatal("unencodable response committed", before, after, published)
 	}
 }

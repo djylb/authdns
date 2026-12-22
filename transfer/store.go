@@ -65,9 +65,7 @@ type Snapshot struct {
 	keys    []string
 	soaWire string
 	bytes   int64
-	// expires is the earliest signature expiration, valid when signed is set.
-	expires uint32
-	signed  bool
+	window  rrcheck.SignatureWindow
 }
 
 type rrsetKey struct {
@@ -115,8 +113,8 @@ func NewSnapshot(origin string, records []dns.RR) (*Snapshot, error) {
 		// Each RRSIG shares the TTL of the RRset it covers (RFC 4035 §2.2).
 		if sig, ok := rr.(*dns.RRSIG); ok {
 			key.typeCode = sig.TypeCovered
-			if !s.signed || SerialAfter(s.expires, sig.Expiration) {
-				s.expires, s.signed = sig.Expiration, true
+			if !s.window.Include(sig) {
+				return nil, fmt.Errorf("%w: signature validity", ErrSnapshot)
 			}
 		}
 		if ttl, exists := sets[key]; exists && ttl != header.Ttl {
@@ -163,10 +161,10 @@ func (s *Snapshot) Origin() string { return s.origin }
 // Serial returns the snapshot's SOA serial.
 func (s *Snapshot) Serial() uint32 { return s.soa.Serial }
 
-// Expired reports whether any signature of a signed image has expired. An
-// unsigned image never expires.
+// Expired reports whether the image is outside its signatures' common
+// serving interval, including before inception. Unsigned images never expire.
 func (s *Snapshot) Expired(now time.Time) bool {
-	return s.signed && !SerialAfter(s.expires, uint32(now.Unix()))
+	return !s.window.Contains(now)
 }
 
 // Records returns a fresh complete zone image with the SOA first, exactly once.
@@ -209,12 +207,19 @@ type StoreOptions struct {
 	MaxZones       int
 }
 
+// Keep the exact uncompressed size from publication. Presentation escapes
+// in records such as TXT can make dns.Len overestimate the wire size.
+type sizedRecord struct {
+	rr   dns.RR
+	size int
+}
+
 type change struct {
 	origin  string
 	before  *dns.SOA
 	after   *dns.SOA
-	deleted []dns.RR
-	added   []dns.RR
+	deleted []sizedRecord
+	added   []sizedRecord
 	bytes   int64
 }
 
@@ -353,14 +358,14 @@ func difference(before, after *Snapshot) change {
 		key := after.keys[i]
 		newRecords[key] = rr
 		if _, exists := old[key]; !exists {
-			delta.added = append(delta.added, rr)
+			delta.added = append(delta.added, sizedRecord{rr, len(key)})
 			delta.bytes += int64(len(key))
 		}
 	}
 	for i, rr := range before.body {
 		key := before.keys[i]
 		if _, exists := newRecords[key]; !exists {
-			delta.deleted = append(delta.deleted, rr)
+			delta.deleted = append(delta.deleted, sizedRecord{rr, len(key)})
 			delta.bytes += int64(len(key))
 		}
 	}
@@ -374,8 +379,8 @@ type transferPlan struct {
 	single   bool
 }
 
-// plan selects the smallest form of a transfer: the changes since serial, unless
-// they are larger than the full image.
+// plan finds a continuous history. Only the exchange knows how much it
+// costs to frame that history for this request.
 func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, bool) {
 	snapshot := v.zones[origin]
 	if snapshot == nil {
@@ -390,13 +395,8 @@ func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, b
 		return plan, true
 	}
 	nextSerial := serial
-	records, bytes := 0, int64(len(snapshot.soaWire))
 	for _, delta := range v.history {
 		if delta.origin == origin && delta.before.Serial == nextSerial {
-			records += 2 + len(delta.deleted) + len(delta.added)
-			if bytes += delta.bytes; records > len(snapshot.body) || bytes > snapshot.bytes {
-				break
-			}
 			plan.deltas = append(plan.deltas, delta)
 			nextSerial = delta.after.Serial
 			if nextSerial == snapshot.Serial() {
@@ -408,37 +408,39 @@ func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, b
 	return plan, true
 }
 
-func (p transferPlan) each(yield func(dns.RR) bool) {
-	if !yield(p.snapshot.soa) || p.single {
+func (p transferPlan) each(yield func(dns.RR, int) bool) {
+	soa := p.snapshot.soa
+	size := len(p.snapshot.soaWire)
+	if !yield(soa, size) || p.single {
 		return
 	}
 	if len(p.deltas) == 0 {
-		for _, rr := range p.snapshot.body {
-			if !yield(rr) {
+		for i, rr := range p.snapshot.body {
+			if !yield(rr, len(p.snapshot.keys[i])) {
 				return
 			}
 		}
 	} else {
 		for _, delta := range p.deltas {
-			if !yield(delta.before) {
+			if !yield(delta.before, dns.Len(delta.before)) {
 				return
 			}
-			for _, rr := range delta.deleted {
-				if !yield(rr) {
+			for _, r := range delta.deleted {
+				if !yield(r.rr, r.size) {
 					return
 				}
 			}
-			if !yield(delta.after) {
+			if !yield(delta.after, dns.Len(delta.after)) {
 				return
 			}
-			for _, rr := range delta.added {
-				if !yield(rr) {
+			for _, r := range delta.added {
+				if !yield(r.rr, r.size) {
 					return
 				}
 			}
 		}
 	}
-	yield(p.snapshot.soa)
+	yield(soa, size)
 }
 
 // View captures a read-only generation for a transfer.

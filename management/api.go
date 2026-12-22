@@ -100,6 +100,11 @@ func New(ctx context.Context, o Options) (http.Handler, error) {
 	if o.Health != nil && o.Health.Store == nil {
 		return nil, authdns.ErrConfig
 	}
+	if o.Signing != nil {
+		if _, err := o.Signing.Timing.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	if o.MaxBytes == 0 {
 		o.MaxBytes = 32 << 20
 	}

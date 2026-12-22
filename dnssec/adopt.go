@@ -2,7 +2,7 @@ package dnssec
 
 import (
 	"fmt"
-	"slices"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -15,7 +15,7 @@ import (
 // Keys lists every key that any server publishes, with the role in which it is
 // used now. Private handles are ignored. The observation must know every server
 // of the parent. Set Observation.Latest to the highest step that any server
-// reports, or leave it zero if the servers know no steps. The new Step is higher.
+// reports, or leave it zero if the servers know no steps. A new publication takes a higher Step.
 //
 // The result is Stable and assumes the least about caches. Give it to all
 // servers like any other step, then use Change with the keys to keep. Change
@@ -24,21 +24,22 @@ import (
 // parent only has DS records of unknown keys, resolvers reject the zone, and
 // ParentDS asks at once for those of the present key-signing keys.
 func (s State) Adopt(keys []Key, o Observation, t Timing) (State, error) {
-	t = t.withDefaults()
-	keys, _, err := normalizeKeys(keys)
+	t, err := t.Validate()
 	if err != nil {
 		return s, err
+	}
+	keys, _, err = stateKeys(keys)
+	if err != nil {
+		return s, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	if len(keys) == 0 {
 		return s, fmt.Errorf("%w: no key to adopt", ErrConfig)
 	}
-	if len(o.Parent) == 0 || slices.ContainsFunc(o.Parent, func(p ParentServer) bool { return !p.Known }) {
+	if !o.complete() {
 		return s, fmt.Errorf("%w: unknown content of the parent zone", ErrConfig)
 	}
 	published := make([]dns.RR, len(keys))
-	next := State{Dropped: s.Dropped, Step: max(s.Step, o.latest()), DSTTL: max(s.DSTTL, o.dsTTL(t.DSTTL))}
-	next = next.corrected(o.Now, t)
-	next.AdoptedUntil = o.Now.Add(seconds(next.DSTTL))
+	next := State{Dropped: s.Dropped, Step: max(s.Step, o.latest()), DSTTL: s.DSTTL, ObservedAt: s.ObservedAt, Unverified: s.Unverified}
 	for i := range keys {
 		key := &keys[i]
 		if s.dropped(&key.DNSKEY) {
@@ -46,27 +47,19 @@ func (s State) Adopt(keys []Key, o Observation, t Timing) (State, error) {
 		}
 		published[i] = &key.DNSKEY
 		k := StateKey{DNSKEY: key.DNSKEY, Role: key.Role, Active: key.Role, Target: key.Role != Standby, Cached: CachedSome}
-		everywhere, _ := o.parent(func(ds []dns.DS) bool { return delegates(ds, &k.DNSKEY) })
-		_, somewhere := o.parent(func(ds []dns.DS) bool { return !delegates(ds, &k.DNSKEY) })
-		if somewhere {
-			if k.Role == Standby {
-				k.Role = KeySigning
-			}
-			k.Anchored = true
-		}
-		if everywhere {
-			k.HeldFrom = next.AdoptedUntil
-		}
 		if key.Role == KeySigning {
 			k.Cached = CachedNone
 		}
 		next.Keys = append(next.Keys, k)
 	}
 	if err = validateCoverage(published, keys, true, true); err != nil {
-		return s, err
+		return s, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
-	if _, foreign := o.parent(func(ds []dns.DS) bool { return len(ds) == 0 }); foreign && !next.delegated() {
-		next.anchor()
+	next = next.observe(o, t, true)
+	next.AppliedAt = time.Time{}
+	if o.latest() > s.Step {
+		next.Step++
+		return next, nil
 	}
-	return next.enter(Stable), nil
+	return s.publish(next), nil
 }

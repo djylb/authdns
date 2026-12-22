@@ -4,7 +4,6 @@ import (
 	"crypto"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -54,19 +53,25 @@ const (
 
 // StateKey is one published key of a State.
 type StateKey struct {
-	// HeldFrom is when every DS RRset in caches includes the key. It is zero
-	// before the parent is known to hold the record and after the state withdrew it.
+	// PresentAt and AbsentAt start uninterrupted confirmations by every parent
+	// server. Absence counts only while the DS is not being requested.
+	// An ambiguous DS can refute absence but cannot prove presence.
+	PresentAt time.Time `json:"presentAt"`
+	AbsentAt  time.Time `json:"absentAt"`
+	// HeldFrom records when a full DS TTL of confirmed presence elapsed.
 	HeldFrom time.Time  `json:"heldFrom"`
 	DNSKEY   dns.DNSKEY `json:"dnskey"`
+	// Requested selects this key for publication at the parent. Disable
+	// suspends the request until signing resumes.
+	Requested bool `json:"requested"`
 	// Role is the job of the key once it is in full use.
 	Role Role `json:"role"`
 	// Active is its job in the current step.
 	Active Role `json:"active"`
 	// Target reports that the key stays after the change.
 	Target bool `json:"target"`
-	// Anchored reports that the parent may hold a DS record for the key: the
-	// state asked for it or an observation had it. It lasts until the key leaves,
-	// also while the request is withdrawn.
+	// Anchored reports that the parent or a cache might name this key.
+	// A request or a possible match on any known server creates this risk.
 	Anchored bool `json:"anchored"`
 	// Cached describes the data that caches may hold.
 	Cached CacheState `json:"cached"`
@@ -90,15 +95,35 @@ type StateKey struct {
 // A State restored from a backup can be older than what the servers publish. It
 // must go through Adopt before anything else: a step number alone does not show
 // that two histories have parted.
+//
+// Invariants for a single history, with complete server lists, synchronized
+// observations and TTL bounds covering all answers still in circulation:
+//
+//   - I1. Every combination of cached DS, DNSKEY and data from any servers
+//     validates, except during a failure window reported by Drop. An outside
+//     change at the parent must itself preserve a validation path.
+//   - I2. Only Drop can remove a key while a DS may still depend on it.
+//   - I3. Event times never exceed the observation time. A clock reset
+//     restarts outstanding waits, without requiring time to run backwards.
+//   - I4. Equal steps have identical SignerKeys, ParentDS and Signals.
+//   - I5. Once the servers and parent follow the publication, every change
+//     finishes if complete parent observations recur within one DS TTL,
+//     even with missing answers between them.
 type State struct {
-	Keys []StateKey `json:"keys"`
+	// ObservedAt is the last observation. ParentAt is the last complete
+	// observation of all parent servers.
+	ObservedAt time.Time `json:"observedAt"`
+	ParentAt   time.Time `json:"parentAt"`
+	// CleanAt starts the wait for the last unverifiable DS to expire.
+	CleanAt time.Time  `json:"cleanAt"`
+	Keys    []StateKey `json:"keys"`
 	// Dropped lists compromised keys that still have effects. Change refuses
 	// them.
 	Dropped []DroppedKey `json:"dropped"`
 	// AppliedAt is when all servers were first seen at Step.
 	AppliedAt time.Time `json:"appliedAt"`
 	// ConfirmedAt is when all servers of the parent were first seen with the
-	// wanted DS records and no other key of this state.
+	// wanted DS records and no others.
 	ConfirmedAt time.Time `json:"confirmedAt"`
 	// AdoptedUntil is when caches have dropped every DS record that the parent
 	// withdrew before Adopt. No key leaves before. Advance clears it.
@@ -108,6 +133,8 @@ type State struct {
 	// DSTTL is the largest DS TTL that applied since the zone was signed.
 	DSTTL uint32 `json:"dsTtl"`
 	Phase Phase  `json:"phase"`
+	// Unverified means a DS without an eligible signer may still be cached.
+	Unverified bool `json:"unverified"`
 	// Full makes the Introduced phase wait for all record TTLs instead of the
 	// DNSKEY TTL, because cached data may lack a signature by these algorithms.
 	Full bool `json:"full"`
@@ -123,13 +150,19 @@ type ParentServer struct {
 
 // Observation is what the coordinator currently knows.
 type Observation struct {
-	// Now must come from a synchronized clock. Recorded times that turn out to
-	// lie in the future are corrected, but a clock that is behind shortens waits
-	// without a trace.
+	// Now must come from a synchronized clock. Use fresh observations.
+	// When correcting a slow clock, set ClockReset. Otherwise a forward
+	// adjustment can count as elapsed time and allow key withdrawal
+	// while resolvers still cache records that depend on the key.
 	Now time.Time
+	// ClockReset reports a discontinuity in Now. Backward jumps and gaps
+	// longer than all cache lifetimes are also detected automatically.
+	// A smaller forward adjustment is indistinguishable from elapsed time.
+	ClockReset bool
 	// Parent lists every server of the parent zone, also those that did not
-	// answer. Something is confirmed only if all of them are known. An empty list
-	// means that nothing is known.
+	// answer. Only a complete set of known answers can start or refresh a
+	// confirmation. A single known answer can refute one. Missing answers
+	// and an empty list leave unexpired confirmations unchanged.
 	Parent []ParentServer
 	// Applied is the lowest State.Step that any answering server publishes,
 	// including secondaries. Omit a server only when it can no longer answer. One
@@ -143,41 +176,14 @@ type Observation struct {
 
 func (o Observation) latest() uint64 { return max(o.Applied, o.Latest) }
 
-// parent compares the DS RRset of every parent server with a condition. One
-// known server is enough to refute it. All must be known to confirm it.
-func (o Observation) parent(holds func([]dns.DS) bool) (confirmed, refuted bool) {
-	confirmed = len(o.Parent) != 0
-	for _, server := range o.Parent {
-		switch {
-		case !server.Known:
-			confirmed = false
-		case !holds(server.DS):
-			refuted = true
-		}
-	}
-	return confirmed && !refuted, refuted
-}
-
-// dsTTL returns the largest DS TTL at the parent, or least if that is larger.
-func (o Observation) dsTTL(least uint32) uint32 {
-	for _, server := range o.Parent {
-		for i := range server.DS {
-			if server.Known {
-				least = max(least, server.DS[i].Hdr.Ttl)
-			}
-		}
-	}
-	return least
-}
-
 // Timing bounds how long caches keep records and how long signatures can be
 // replayed. Zero values select a day, and 30 days for DSValidity.
 type Timing struct {
 	// KeySetValidity is the Config.Validity of servers that sign the DNSKEY
-	// RRset themselves. Only Drop needs it.
+	// RRset themselves. Drop and Exposure use it.
 	KeySetValidity time.Duration
 	// DSValidity is the longest validity of the parent's signatures over DS
-	// records. Only Drop needs it.
+	// records. Drop and Exposure use it.
 	DSValidity time.Duration
 	// MaxTTL covers every record of the zone, including negative answers.
 	MaxTTL uint32
@@ -185,7 +191,11 @@ type Timing struct {
 	DSTTL uint32
 }
 
-func (t Timing) withDefaults() Timing {
+// Validate returns the effective timing or ErrConfig for a negative validity.
+func (t Timing) Validate() (Timing, error) {
+	if t.KeySetValidity < 0 || t.DSValidity < 0 {
+		return Timing{}, fmt.Errorf("%w: negative signature validity", ErrConfig)
+	}
 	if t.MaxTTL == 0 {
 		t.MaxTTL = defaultMaxTTL
 	}
@@ -198,7 +208,7 @@ func (t Timing) withDefaults() Timing {
 	if t.DSValidity == 0 {
 		t.DSValidity = 30 * 24 * time.Hour
 	}
-	return t
+	return t, nil
 }
 
 // WaitReason tells what a State needs before its next step.
@@ -217,7 +227,7 @@ const (
 	// content is unknown.
 	WaitParent
 	// WaitAdopt means that a server publishes a later step than this State,
-	// which is therefore outdated and stays unchanged. Use Adopt.
+	// which is therefore outdated. Use Adopt.
 	WaitAdopt
 )
 
@@ -262,7 +272,7 @@ func (s State) Change(next []Key) (State, error) {
 	if len(next) == 0 {
 		return s, fmt.Errorf("%w: use Disable to remove all keys", ErrConfig)
 	}
-	next, origin, err := normalizeKeys(next)
+	next, origin, err := stateKeys(next)
 	if err != nil {
 		return s, err
 	}
@@ -282,17 +292,6 @@ func (s State) Change(next []Key) (State, error) {
 	covered := s.dataAlgorithms(func(StateKey) bool { return true })
 	result := s
 	result.Keys = slices.Clone(s.Keys)
-	if adding && !disabling {
-		// Keys that left before the Parent phase are in no cache any more.
-		result.Keys = slices.DeleteFunc(result.Keys, func(k StateKey) bool {
-			return !k.Target && k.Active == Standby && k.Cached == CachedNone
-		})
-	}
-	// Until the first DS record is requested, caches may hold any older data.
-	// Adopt and Drop also leave a mixture of signatures behind.
-	result.Full = disabling || !s.delegated() || !s.AdoptedUntil.IsZero() || slices.ContainsFunc(s.Keys, func(k StateKey) bool {
-		return k.Cached != k.expected()
-	})
 	known := len(result.Keys)
 	for i := range result.Keys {
 		result.Keys[i].Target = false
@@ -316,17 +315,18 @@ func (s State) Change(next []Key) (State, error) {
 		// Caches cannot validate data signed by a key they have not seen, so a
 		// new key signs data only if no published key has its algorithm.
 		signsData := key.Role.signsData() && !covered[key.DNSKEY.Algorithm]
-		result.Full = result.Full || signsData
 		result.Keys = append(result.Keys, StateKey{DNSKEY: key.DNSKEY, Role: key.Role,
 			Active: roleOf(key.Role.signsKeys(), signsData), Target: true})
 	}
 	if !disabling && slices.Equal(result.Keys, s.Keys) && (s.Phase == Parent || s.settled()) {
 		return s, nil
 	}
-	if result.Full || len(result.Keys) != known || known != len(s.Keys) {
-		return result.enter(Introduced), nil
+	// Until the first DS record is requested, caches may hold any older data.
+	result.Full = disabling || !s.requested() || !s.AdoptedUntil.IsZero() || result.mixedSignatures()
+	if result.Full || len(result.Keys) != known {
+		return s.publish(result.enter(Introduced)), nil
 	}
-	return result.proceed(Introduced), nil
+	return s.publish(result.proceed(Introduced)), nil
 }
 
 // Disable starts the return to an unsigned zone. It is valid at any time and
@@ -336,36 +336,42 @@ func (s State) Disable() State {
 	if len(s.Keys) == 0 || s.Disabling() {
 		return s
 	}
+	old := s
 	s.Keys = slices.Clone(s.Keys)
 	for i := range s.Keys {
 		s.Keys[i].Target = false
 	}
-	return s.enter(Parent)
+	return old.publish(s.enter(Parent))
 }
 
 // Advance records an observation and moves at most one step forward. Store the
 // result even if the step is unchanged: it holds the start of the current wait.
-// Keep calling it while Dropped is not empty. An outdated State is returned
-// unchanged with WaitAdopt.
-func (s State) Advance(o Observation, t Timing) (State, Wait) {
+// While a change is pending or Dropped is nonempty, obtain a complete
+// observation at least once per DS TTL. Report partial observations too,
+// since known answers can refute confirmations. An outdated State records
+// the observation and returns WaitAdopt without changing publication.
+func (s State) Advance(o Observation, t Timing) (State, Wait, error) {
+	t, err := t.Validate()
+	if err != nil {
+		return s, Wait{}, err
+	}
+	next := s.observe(o, t, false)
 	if o.latest() > s.Step {
-		return s, Wait{For: WaitAdopt}
+		return next, Wait{For: WaitAdopt}, nil
 	}
-	t = t.withDefaults()
-	s = s.observe(o, t)
-	if !o.Now.Before(s.AdoptedUntil) {
-		s.AdoptedUntil = time.Time{}
-	}
-	if o.Applied < s.Step {
-		s.AppliedAt = time.Time{}
-	} else if s.AppliedAt.IsZero() {
-		s.AppliedAt = o.Now
+	next, wait := next.advance(o.Now, t)
+	return s.publish(next), wait, nil
+}
+
+func (s State) advance(now time.Time, t Timing) (State, Wait) {
+	if s.Phase != Stable && s.Unverified {
+		return s, Wait{For: WaitParent}
 	}
 	if s.Phase == Stable {
-		if !s.AppliedAt.IsZero() && !o.Now.Before(s.AppliedAt.Add(seconds(t.MaxTTL))) {
+		if !s.AppliedAt.IsZero() && !now.Before(s.AppliedAt.Add(seconds(t.MaxTTL))) {
 			s.renewed()
 		}
-		return s, s.dropWait(o.Now, t)
+		return s, s.dropWait(now, t)
 	}
 	if s.AppliedAt.IsZero() {
 		return s, Wait{For: WaitServers}
@@ -385,14 +391,14 @@ func (s State) Advance(o Observation, t Timing) (State, Wait) {
 			return s, Wait{For: WaitParent}
 		}
 		// Adding DS records needs no wait. Removing them does.
-		if slices.ContainsFunc(s.Keys, func(k StateKey) bool { return !k.Target && k.Role.signsKeys() }) {
+		if slices.ContainsFunc(s.Keys, func(k StateKey) bool { return !k.Target }) {
 			until = s.ConfirmedAt.Add(seconds(s.DSTTL))
 		}
 	}
 	if s.AdoptedUntil.After(until) {
 		until = s.AdoptedUntil
 	}
-	if o.Now.Before(until) {
+	if now.Before(until) {
 		return s, Wait{For: WaitCaches, Until: until}
 	}
 	if s.Phase == Switched || s.Phase == Introduced && s.Full {
@@ -400,7 +406,7 @@ func (s State) Advance(o Observation, t Timing) (State, Wait) {
 	}
 	s = s.proceed(s.Phase)
 	if s.Phase == Stable {
-		return s, s.dropWait(o.Now, t)
+		return s, s.dropWait(now, t)
 	}
 	return s, Wait{For: WaitServers}
 }
@@ -418,6 +424,12 @@ func (k StateKey) expected() CacheState {
 	return CachedNone
 }
 
+// mixedSignatures reports whether a DNSKEY TTL alone could leave cached
+// data without signatures from the signers of the proposed step.
+func (s State) mixedSignatures() bool {
+	return slices.ContainsFunc(s.Keys, func(k StateKey) bool { return k.Cached != k.expected() })
+}
+
 // renewed records that all older data has left the caches.
 func (s State) renewed() {
 	for i := range s.Keys {
@@ -430,23 +442,41 @@ func (s State) settled() bool {
 	return s.Phase == Stable && !s.awaitsParent() && !slices.ContainsFunc(s.Keys, func(k StateKey) bool { return !k.Target })
 }
 
+// publish compares the inputs to all three publication functions. A phase
+// change or a new observation alone requires no server update.
+func (s State) publish(next State) State {
+	if s.Disabling() != next.Disabling() || !slices.EqualFunc(s.Keys, next.Keys, func(a, b StateKey) bool {
+		return a.DNSKEY == b.DNSKEY && a.Active == b.Active && s.requests(a) == next.requests(b)
+	}) {
+		next.Step++
+		next.AppliedAt = time.Time{}
+	}
+	return next
+}
+
 func (s State) enter(phase Phase) State {
 	s.Keys = slices.Clone(s.Keys)
+	s.Phase = phase
+	disabling := s.Disabling()
 	for i := range s.Keys {
-		if k := &s.Keys[i]; k.Active.signsData() && k.Cached == CachedNone {
+		k := &s.Keys[i]
+		if k.Active.signsData() && k.Cached == CachedNone {
 			k.Cached = CachedSome
 		}
-	}
-	s.Phase = phase
-	for i := range s.Keys {
-		if k := &s.Keys[i]; s.requests(*k) {
+		if phase == Parent && !disabling {
+			k.Requested = k.Target && k.eligible()
+		}
+		if s.requests(*k) {
 			k.Anchored = true
+			k.AbsentAt = time.Time{}
 		} else {
-			k.HeldFrom = time.Time{}
+			k.PresentAt, k.HeldFrom = time.Time{}, time.Time{}
 		}
 	}
-	s.Step++
-	s.AppliedAt, s.ConfirmedAt = time.Time{}, time.Time{}
+	s.AppliedAt = time.Time{}
+	if phase != Stable {
+		s.ConfirmedAt = time.Time{}
+	}
 	return s
 }
 
@@ -471,15 +501,12 @@ func (s State) proceed(from Phase) State {
 			return s.enter(Switched)
 		}
 	}
-	if from < Parent && s.awaitsParent() {
+	if from < Parent && (s.awaitsParent() || slices.ContainsFunc(s.Keys, func(k StateKey) bool { return !k.Target })) {
 		return s.enter(Parent)
 	}
 	keys := make([]StateKey, 0, len(s.Keys))
 	for _, k := range s.Keys {
 		if k.Target {
-			if k.Role.signsKeys() && k.HeldFrom.IsZero() {
-				k.HeldFrom = s.ConfirmedAt.Add(seconds(s.DSTTL))
-			}
 			keys = append(keys, k)
 		}
 	}
@@ -494,25 +521,38 @@ func (s State) proceed(from Phase) State {
 func (s State) awaitsParent() bool {
 	return slices.ContainsFunc(s.Keys, func(k StateKey) bool {
 		if k.Target {
-			return k.Role.signsKeys() && k.HeldFrom.IsZero()
+			return k.Role.signsKeys() && !k.Requested
 		}
 		return k.Anchored
 	})
 }
 
-// delegated reports that the parent may hold a DS record for a published key.
-// Drop passes the fact on to the remaining keys, so it survives until the zone
-// is unsigned.
-func (s State) delegated() bool {
-	return slices.ContainsFunc(s.Keys, func(k StateKey) bool { return k.Anchored })
-}
-
 // requests reports whether the parent should hold a DS record for k.
 func (s State) requests(k StateKey) bool {
-	if s.Phase == Parent {
-		return k.Target && k.Role.signsKeys()
+	return k.Requested && k.eligible() && (s.Phase != Parent || k.Target)
+}
+
+func (k StateKey) eligible() bool {
+	return delegatable(k.Active, &k.DNSKEY)
+}
+
+func delegatable(role Role, key *dns.DNSKEY) bool {
+	return role.signsKeys() && key.Flags == 257
+}
+
+// stateKeys also checks the wire encoding before a future step needs to
+// generate DS and child signals, including for a successor or standby.
+func stateKeys(input []Key) ([]Key, string, error) {
+	keys, origin, err := normalizeKeys(input)
+	if err != nil {
+		return nil, "", err
 	}
-	return k.Anchored
+	for i := range keys {
+		if keys[i].DNSKEY.KeyTag() == 0 || keys[i].DNSKEY.ToDS(dns.SHA256) == nil {
+			return nil, "", fmt.Errorf("%w: unusable DNSKEY", ErrConfig)
+		}
+	}
+	return keys, origin, nil
 }
 
 // dataAlgorithms returns the algorithms that sign ordinary data, now for
@@ -525,76 +565,6 @@ func (s State) dataAlgorithms(include func(StateKey) bool) map[uint8]bool {
 		}
 	}
 	return algorithms
-}
-
-// observe records the state of the servers and the parent.
-func (s State) observe(o Observation, t Timing) State {
-	s = s.corrected(o.Now, t).track(o, t)
-	s.DSTTL = o.dsTTL(s.DSTTL)
-	for i := range s.Keys {
-		k := &s.Keys[i]
-		if _, seen := o.parent(func(ds []dns.DS) bool { return !delegates(ds, &k.DNSKEY) }); seen {
-			k.Anchored = true
-		}
-	}
-	if s.Phase != Parent {
-		return s
-	}
-	s.DSTTL = max(s.DSTTL, t.DSTTL)
-	confirmed, refuted := o.parent(func(ds []dns.DS) bool {
-		if s.Disabling() {
-			return len(ds) == 0
-		}
-		return !slices.ContainsFunc(s.Keys, func(k StateKey) bool {
-			return k.Role.signsKeys() && delegates(ds, &k.DNSKEY) != k.Target
-		})
-	})
-	switch {
-	case refuted:
-		s.ConfirmedAt = time.Time{}
-	case confirmed && s.ConfirmedAt.IsZero():
-		s.ConfirmedAt = o.Now
-	}
-	return s
-}
-
-// corrected returns a detached copy without times that a clock running ahead
-// recorded. An event cannot lie in the future, and HeldFrom is at most one DS
-// TTL away.
-func (s State) corrected(now time.Time, t Timing) State {
-	s.Keys, s.Dropped = slices.Clone(s.Keys), slices.Clone(s.Dropped)
-	s.AppliedAt, s.ConfirmedAt = earliest(s.AppliedAt, now), earliest(s.ConfirmedAt, now)
-	held := now.Add(seconds(max(s.DSTTL, t.DSTTL)))
-	s.AdoptedUntil = earliest(s.AdoptedUntil, held)
-	for i := range s.Keys {
-		s.Keys[i].HeldFrom = earliest(s.Keys[i].HeldFrom, held)
-	}
-	for i := range s.Dropped {
-		d := &s.Dropped[i]
-		d.ReplacedAt, d.GoneAt = earliest(d.ReplacedAt, now), earliest(d.GoneAt, now)
-	}
-	return s
-}
-
-// earliest keeps a zero time.
-func earliest(recorded, limit time.Time) time.Time {
-	if recorded.After(limit) {
-		return limit
-	}
-	return recorded
-}
-
-func delegates(records []dns.DS, key *dns.DNSKEY) bool {
-	return slices.ContainsFunc(records, func(ds dns.DS) bool { return identifies(&ds, key) })
-}
-
-func identifies(ds *dns.DS, key *dns.DNSKEY) bool {
-	if ds.KeyTag != key.KeyTag() || ds.Algorithm != key.Algorithm {
-		return false
-	}
-	// An unknown digest type can only be compared by tag and algorithm.
-	computed := key.ToDS(ds.DigestType)
-	return computed == nil || strings.EqualFold(computed.Digest, ds.Digest)
 }
 
 // parentKeys returns the keys that the parent should currently delegate to.

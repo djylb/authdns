@@ -592,3 +592,85 @@ func TestUDPAXFRRefusal(t *testing.T) {
 		t.Fatal(&m)
 	}
 }
+
+func TestIXFRFrameCost(t *testing.T) {
+	h, clock := testHandler(t, 4, time.Unix(1700000000, 0))
+	if err := h.config.Store.Publish(testSnapshot(t, 11, 4)); err != nil {
+		t.Fatal(err)
+	}
+	h.config.Limits.MessageBytes = 250
+	_, raw := signedRequest(t, dns.TypeIXFR, 10, clock.Now())
+	for _, tc := range []struct {
+		name          string
+		records       int
+		budget        int64
+		frames, bytes int
+		pad           bool
+	}{
+		{"only IXFR fits record limit", 4, 766, 4, 766, false},
+		{"both fit", 8, 766, 3, 701, false},
+		{"only AXFR fits byte limit", 8, 701, 3, 701, false},
+		{"neither fits", 8, 700, 1, 0, false},
+		{"padded IXFR", 8, 4 * paddingBlock, 4, 4 * paddingBlock, true},
+		{"padding exceeds limit", 8, 4*paddingBlock - 1, 1, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.config.Limits.Records, h.config.Limits.Bytes = tc.records, tc.budget
+			stream := h.Stream
+			if tc.pad {
+				stream = h.StreamDoQ
+			}
+			var frames, size int
+			err := stream(t.Context(), raw, testPeer(), func(packet []byte) error {
+				frames++
+				var m dns.Msg
+				if e := m.Unpack(packet); e != nil {
+					return e
+				}
+				if tc.bytes == 0 {
+					if m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
+						t.Fatal("partial transfer", &m)
+					}
+				} else {
+					if m.Rcode != 0 || len(m.Answer) == 0 {
+						t.Fatal(&m)
+					}
+					size += len(packet)
+				}
+				return nil
+			})
+			if err != nil || frames != tc.frames || size != tc.bytes {
+				t.Fatal(frames, size, err)
+			}
+		})
+	}
+}
+
+func TestTransferEscapedRecordBudget(t *testing.T) {
+	h, clock := testHandler(t, 0, time.Unix(1700000000, 0))
+	records := testRecords(t, 11, 0)
+	rr := &dns.TXT{Hdr: dns.RR_Header{Name: "example.test.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60}, Txt: []string{strings.Repeat(`\097`, 50)}}
+	snap, err := NewSnapshot("example.test.", append(records, rr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.config.Store.Publish(snap); err != nil {
+		t.Fatal(err)
+	}
+	_, raw := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
+	// The presentation of the TXT is 150 bytes longer than its wire data.
+	h.config.Limits.Bytes = paddingBlock
+	h.config.Limits.MessageBytes = paddingBlock
+	frames := 0
+	err = h.StreamDoQ(t.Context(), raw, testPeer(), func(b []byte) error {
+		frames++
+		var m dns.Msg
+		if e := m.Unpack(b); e != nil || m.Rcode != 0 || len(b) != paddingBlock || len(m.Answer) != 5 {
+			t.Fatal(e, len(b), &m)
+		}
+		return nil
+	})
+	if err != nil || frames != 1 {
+		t.Fatal(frames, err)
+	}
+}

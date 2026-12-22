@@ -3,6 +3,7 @@ package authdns
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/timeshim"
@@ -13,6 +14,8 @@ import (
 // generation on each call. Invoke Resign when an external event changes the
 // policy, e.g. a parent DS observation. Cancellation stops the timer.
 // A policy or persistence error is returned to the caller for supervision.
+// If the new publication is already due, RunSigner returns dnssec.ErrConfig.
+// Update the policy or renew external signatures before restarting it.
 func (s *Server) RunSigner(ctx context.Context, origin string) error {
 	if s.db == nil {
 		return ErrZone
@@ -54,8 +57,9 @@ func (s *Server) RunSigner(ctx context.Context, origin string) error {
 		if err != nil {
 			return err
 		}
-		if !s.RefreshAt(name).After(zone.refresh) {
-			return dnssec.ErrConfig
+		next := s.RefreshAt(name)
+		if !next.After(zone.refresh) || !next.After(s.clock.Now()) {
+			return fmt.Errorf("%w: signing %s did not advance the refresh deadline beyond completion, check policy and external signatures", dnssec.ErrConfig, name)
 		}
 	}
 }

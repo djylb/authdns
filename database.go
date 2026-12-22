@@ -111,7 +111,7 @@ func Open(ctx context.Context, config Config, options DatabaseOptions) (*Server,
 }
 
 // TransferView supplies transfer.Config.Current from the same atomic pointer
-// as query processing. Expired publications cannot start a transfer. With New,
+// as query processing. Only valid publications can start a transfer. With New,
 // only zones compiled with Transfer are offered.
 func (s *Server) TransferView(origin string) *transfer.View {
 	name, err := Name(origin)
@@ -120,7 +120,8 @@ func (s *Server) TransferView(origin string) *transfer.View {
 	}
 	v := s.view.Load()
 	image, offered := v.journal.Load(name)
-	if !offered || v.zones[name].expired(s.clock.Now()) || image.Expired(s.clock.Now()) {
+	now := s.clock.Now()
+	if !offered || v.zones[name].expired(now) || image.Expired(now) {
 		return nil
 	}
 	return v.journal.View()
@@ -415,18 +416,8 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 		case e.compiled != nil:
 			z = e.compiled
 		case len(policy.Trust) > 0:
-			now := s.clock.Now()
-			signed := SignedZoneConfig{Origin: name, Records: records, Now: now, Trust: policy.Trust, MaxAliasHops: e.MaxAliasHops}
-			z, err = CompileSigned(signed)
-			if err != nil && !write && !e.At.IsZero() && e.At.Before(now) {
-				// Authenticate the persisted image at publication time. Its original
-				// expiration still gates query, transfer and readiness paths.
-				signed.Now = e.At
-				z, err = CompileSigned(signed)
-				if err == nil && z.validUntil.After(now) {
-					return dnssec.ErrRRset
-				}
-			}
+			// An image outside its signature validity loads but is not served.
+			z, err = CompileSigned(SignedZoneConfig{Origin: name, Records: records, Now: s.clock.Now(), Trust: policy.Trust, MaxAliasHops: e.MaxAliasHops})
 			if err == nil && !e.ValidUntil.IsZero() && e.ValidUntil.Before(z.validUntil) {
 				z.validUntil = e.ValidUntil
 			}

@@ -8,13 +8,16 @@ import (
 	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/authdns/internal/digest"
 	"github.com/djylb/authdns/internal/rrcheck"
+	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
 // SignedZoneConfig supplies a complete, immutable signed image and trusted
-// parent DS records. Now is the caller's verification instant. ValidUntil
-// optionally shortens the serving deadline imposed by the signatures.
+// parent DS records. Now anchors 32-bit signature times to a calendar date.
+// Clock supplies live export time (default system time) and can supply Now
+// if omitted. ValidUntil optionally shortens the serving deadline.
 type SignedZoneConfig struct {
+	Clock        dnssec.Clock
 	Now          time.Time
 	ValidUntil   time.Time
 	Origin       string
@@ -27,7 +30,12 @@ type SignedZoneConfig struct {
 
 // CompileSigned verifies a pre-signed image for a read-only secondary. It
 // infers the denial mode and validates the supplied chain and its parameters.
+// Images can be loaded offline. Only the common signature interval permits
+// serving or exporting the image.
 func CompileSigned(config SignedZoneConfig) (*Zone, error) {
+	if config.Now.IsZero() && config.Clock != nil {
+		config.Now = config.Clock.Now()
+	}
 	if config.Now.IsZero() || len(config.Trust) == 0 {
 		return nil, ErrZone
 	}
@@ -71,6 +79,11 @@ func CompileSigned(config SignedZoneConfig) (*Zone, error) {
 	if digest.Validate(z.origin, config.Records, nil) != nil {
 		return nil, ErrZone
 	}
+	z.exportClock = config.Clock
+	if z.exportClock == nil {
+		z.exportClock = timeshim.Real
+	}
+	var window rrcheck.SignatureWindow
 	z.signed = make(map[rrkey][]dns.RR, len(signatures))
 	for name, sets := range z.nodes {
 		cut := z.cut(name)
@@ -87,7 +100,7 @@ func CompileSigned(config SignedZoneConfig) (*Zone, error) {
 			trusted := false
 			for _, record := range signatures[id] {
 				sig := record.(*dns.RRSIG)
-				if int(sig.Labels) != labels || !sig.ValidityPeriod(config.Now) || sig.Hdr.Ttl != set[0].Header().Ttl || sig.OrigTtl != sig.Hdr.Ttl || !strings.EqualFold(sig.SignerName, z.origin) {
+				if int(sig.Labels) != labels || !window.Include(sig) || sig.Hdr.Ttl != set[0].Header().Ttl || sig.OrigTtl != sig.Hdr.Ttl || !strings.EqualFold(sig.SignerName, z.origin) {
 					return nil, dnssec.ErrRRset
 				}
 				verified := false
@@ -105,14 +118,6 @@ func CompileSigned(config SignedZoneConfig) (*Zone, error) {
 				if !verified {
 					return nil, dnssec.ErrRRset
 				}
-				remaining := sig.Expiration - uint32(config.Now.Unix())
-				if remaining == 0 || remaining >= 1<<31 {
-					return nil, dnssec.ErrRRset
-				}
-				expires := config.Now.Truncate(time.Second).Add(time.Duration(remaining) * time.Second)
-				if z.validUntil.IsZero() || expires.Before(z.validUntil) {
-					z.validUntil = expires
-				}
 			}
 			if !trusted || len(covered) != len(algorithms) {
 				return nil, fmt.Errorf("%w: missing trusted signature for %s/%d", dnssec.ErrRRset, name, kind)
@@ -121,9 +126,11 @@ func CompileSigned(config SignedZoneConfig) (*Zone, error) {
 			delete(signatures, id)
 		}
 	}
-	if len(signatures) != 0 || !config.Now.Before(z.validUntil) {
+	if len(signatures) != 0 {
 		return nil, ErrZone
 	}
+	from, until := window.Bounds(config.Now)
+	z.validFrom, z.validUntil = from, earliest(until, config.ValidUntil)
 	if config.Transfer {
 		if err = z.exportImage(); err != nil {
 			return nil, err
