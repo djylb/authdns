@@ -13,16 +13,11 @@ Requires Go 1.27 or later.
 ## Run a zone
 
 From a fresh checkout, use a POSIX shell with Go and OpenSSL on your path.
-Create the command workspace once, then start the server.
 The sample configuration uses loopback ports 1053 for DNS and 8053 for
 management. The command generates a fresh management credential for this run.
 
 ```sh
 cd cmd/authdnsd
-export GOWORK="$PWD/go.work" GOFLAGS=
-go work init .
-base=github.com/djylb/authdns
-go work edit -replace="$base=../.." -replace="$base/management=../../management" -replace="$base/sqlite=../../sqlite"
 export AUTHDNS_ADMIN_TOKEN="$(openssl rand -hex 32)"
 go run . -config authdns.json
 ```

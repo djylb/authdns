@@ -16,16 +16,13 @@
 
 ## Local development
 
-From a fresh checkout with the standard Go environment, run the following once.
-The version-specific replacements allow all modules to build together before
-their dependencies are published.
+Nested modules pin a published version of the root module. To build them
+against this checkout, create an untracked workspace once:
 
 ```sh
 go work init . ./benchcmp ./cmd/authdnsd ./dnstap ./management ./pkcs11 ./prometheus ./sqlite
-base=github.com/djylb/authdns
-v=v0.0.0-00010101000000-000000000000
-go work edit -replace="$base@$v=." -replace="$base/management@$v=./management" -replace="$base/sqlite@$v=./sqlite"
 ```
 
 Run checks from each module directory. The root `./...` pattern stops at
-nested modules. Keep `go.work` and `go.work.sum` local.
+nested modules. Keep `go.work` and `go.work.sum` local. After pushing a root
+change that a nested module needs, update its pinned version.
