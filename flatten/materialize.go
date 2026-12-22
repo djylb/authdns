@@ -8,8 +8,11 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Materialize returns a static publication using one usable cache generation,
-// valid until the first of its families ceases to be usable.
+// Materialize returns a static publication using one coherent view, valid until
+// the first of its families ceases to be usable. Its addresses have
+// Config.DefaultTTL. A static zone without a type denies it, so both families
+// need a usable result, positive or negative; otherwise the error is
+// authdns.ErrUnavailable.
 // For an ALIAS or ANAME policy, configure the cache with its apex and target.
 // A matching apex CNAME in input is consumed and caps the resulting TTL.
 // Existing apex addresses or conflicting aliases cause an error. The caller

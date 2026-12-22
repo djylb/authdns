@@ -2,8 +2,10 @@ package flatten
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -63,9 +65,13 @@ func (f LookupFunc) Lookup(ctx context.Context, name string, qtype uint16) (*dns
 }
 
 // Config describes one immutable alias and its refresh policy. Zero bounds use
-// MaxTTL=300 seconds, MaxDepth=8 CNAME hops, MaxRecords=256 records across both
-// families and Timeout=5 seconds. MaxTTL cannot exceed the DNS signed TTL range.
-// Size the depth and record budgets for the trusted resolver in use.
+// MaxTTL=300 seconds, MaxDepth=8 CNAME hops, MaxRecords=256 records and
+// Timeout=5 seconds. The last three apply to each address family on its own, so
+// that one cannot exhaust the other. MaxTTL cannot exceed the DNS signed TTL
+// range. Size the depth and record budgets for the trusted resolver in use.
+//
+// DefaultTTL is the TTL of default records, which do not count down with the
+// cached result. Zero selects 60 seconds; MaxTTL caps it.
 //
 // MaxStale is how long a result stays in use after its expiry while no refresh
 // succeeds. Zero stops at the expiry, a negative value keeps the last result
@@ -85,6 +91,7 @@ type Config struct {
 	MaxDepth    int
 	MaxRecords  int
 	MaxTTL      uint32
+	DefaultTTL  uint32
 }
 
 // Key identifies the fixed target cache. Persisted storage must also separate
@@ -101,6 +108,7 @@ type State uint8
 
 const (
 	// Unavailable means that there is no usable result, positive or negative.
+	// It is no reason to withdraw the record type; only Negative is.
 	Unavailable State = iota
 	// Positive means that the target has the addresses in Records.
 	Positive
@@ -111,37 +119,43 @@ const (
 	Negative
 )
 
-// Family is a copied family view. Records contain the local origin's addresses
-// with TTL capped at the remaining lifetime. Stale marks a result past its
-// ValidUntil that Config.MaxStale keeps in use until UsableUntil. A zero
-// UsableUntil on a usable result means that it has no end.
+// Family is a copied view of one address family, which is refreshed, expires and
+// fails on its own. Records contain the local origin's addresses with TTL capped
+// at the remaining lifetime. Stale marks a result past its ValidUntil that
+// Config.MaxStale keeps in use until UsableUntil. A zero UsableUntil on a usable
+// result means that it has no end. RefreshedAt is the start of the lookup that
+// gave the result. Err is the failure of the last lookup, or nil if it succeeded.
 type Family struct {
+	RefreshedAt time.Time
 	ValidUntil  time.Time
 	UsableUntil time.Time
+	Err         error
 	Records     []dns.RR
 	State       State
 	Stale       bool
 }
 
-// Snapshot is a coherent, caller-owned view of one A/AAAA publication. Generation
-// zero means that no complete refresh has succeeded. NextRefresh is the earliest
-// absolute family deadline, possibly already in the past. Callers may schedule
-// an earlier refresh, and must choose a separate bounded retry delay on errors.
+// Snapshot is a coherent, caller-owned view of both families. Generation counts
+// the refreshes that gave a result for at least one of them. NextRefresh is the
+// earliest ValidUntil of the results, possibly already in the past, or zero
+// without any. Callers may refresh earlier, and must choose a separate bounded
+// retry delay for a family with an Err.
 type Snapshot struct {
-	RefreshedAt time.Time
 	ObservedAt  time.Time
 	NextRefresh time.Time
 	A           Family
 	AAAA        Family
 	Generation  uint64
+	defaultTTL  uint32
 }
 
 // DefaultRecords returns an independent copy of all positive records that were
-// usable at this view's ObservedAt. Without any it returns ErrNegative if the
-// target denied both families, and authdns.ErrUnavailable otherwise. Delayed
-// publishers must obtain a new Cache.Snapshot. A caller updating a previously
-// declared type must check the State of a missing family; it must not silently
-// publish a negative answer in its place.
+// usable at this view's ObservedAt, with Config.DefaultTTL. Without any it
+// returns ErrNegative if the target denied both families, and
+// authdns.ErrUnavailable otherwise. Delayed publishers must obtain a new
+// Cache.Snapshot. A caller updating a previously declared type must check the
+// State of a missing family: only Negative means that the target has no such
+// address. While it is Unavailable, keep what was published.
 func (s Snapshot) DefaultRecords() ([]dns.RR, error) {
 	if s.A.State == Negative && s.AAAA.State == Negative {
 		return nil, ErrNegative
@@ -152,16 +166,18 @@ func (s Snapshot) DefaultRecords() ([]dns.RR, error) {
 	records := make([]dns.RR, 0, len(s.A.Records)+len(s.AAAA.Records))
 	for _, family := range [2]Family{s.A, s.AAAA} {
 		for _, record := range family.Records {
-			records = append(records, dns.Copy(record))
+			record = dns.Copy(record)
+			record.Header().Ttl = s.defaultTTL
+			records = append(records, record)
 		}
 	}
 	return records, nil
 }
 
-// Update reports one refresh publication. Changed compares the normalized
-// addresses, original capped TTLs and negative states with the prior generation.
-// Recovery of a positive family that was no longer usable also marks Changed.
-// Renewal of a fresh or stale family alone does not. When Changed is true the
+// Update reports one refresh. Changed means that the default records or the
+// published types differ: a family has other addresses, another state, or
+// recovered after its addresses were no longer usable. A renewal with another
+// received TTL and a failed lookup do not count. When Changed is true the
 // embedding publisher must update default records, advance its persisted SOA
 // serial and notify secondaries as one zone publication.
 type Update struct {
@@ -170,22 +186,25 @@ type Update struct {
 }
 
 type family struct {
+	refreshedAt time.Time
 	validUntil  time.Time
 	usableUntil time.Time // zero means no end
 	records     []dns.RR
 	stale       []dns.RR // records with the TTL for use after validUntil
+	err         error
 	ttl         uint32
 	state       State
 }
 
+// familyTypes gives the index of each family in a generation.
+var familyTypes = [2]uint16{dns.TypeA, dns.TypeAAAA}
+
 type generation struct {
-	refreshedAt time.Time
-	a           family
-	aaaa        family
-	number      uint64
+	families [len(familyTypes)]family
+	number   uint64
 }
 
-// Cache is a fixed apex alias with an atomically published A/AAAA generation.
+// Cache is a fixed apex alias with atomically published A and AAAA results.
 // Construct it with New. It implements authdns.Resolver. Refresh calls serialize
 // by rejecting overlap, while Resolve never waits for a refresh or performs I/O.
 type Cache struct {
@@ -198,6 +217,7 @@ type Cache struct {
 	maxDepth   int
 	maxRecords int
 	maxTTL     uint32
+	defaultTTL uint32
 	busy       atomic.Bool
 }
 
@@ -215,6 +235,9 @@ func New(config Config) (*Cache, error) {
 	}
 	if config.MaxTTL == 0 {
 		config.MaxTTL = 300
+	}
+	if config.DefaultTTL == 0 {
+		config.DefaultTTL = 60
 	}
 	if config.MaxDepth == 0 {
 		config.MaxDepth = 8
@@ -234,6 +257,7 @@ func New(config Config) (*Cache, error) {
 		key:     Key{Origin: origin, Target: target, PolicyEpoch: config.PolicyEpoch},
 		timeout: config.Timeout, maxStale: config.MaxStale, maxDepth: config.MaxDepth,
 		maxRecords: config.MaxRecords, maxTTL: config.MaxTTL,
+		defaultTTL: min(config.DefaultTTL, config.MaxTTL),
 	}
 	cache.current.Store(&generation{})
 	return cache, nil
@@ -247,53 +271,78 @@ func wildcard(name string) bool {
 // Key returns the immutable target and policy identity.
 func (c *Cache) Key() Key { return c.key }
 
-// Refresh resolves the configured target's A and AAAA under one injected-clock
-// timeout and publishes both outcomes at once. CNAME TTLs and terminal RRset or
-// negative SOA TTLs bound freshness. Time spent looking up data consumes that
-// lifetime: expiry is measured conservatively from refresh start.
+// Refresh resolves the configured target's A and AAAA one after the other, each
+// under its own injected-clock timeout, and publishes the outcome at once. CNAME
+// TTLs and terminal RRset or negative SOA TTLs bound freshness. Time spent looking
+// up data consumes that lifetime: expiry is measured conservatively from the start
+// of the family's lookup.
 //
-// A valid negative response replaces that family's old addresses. Any temporary
-// lookup/protocol failure leaves the complete previous generation and its
-// original expiry untouched. The returned Snapshot then describes that unchanged
-// generation, whose families are marked Stale once Config.MaxStale extends them.
+// A valid negative response replaces that family's old addresses. A temporary
+// lookup/protocol failure leaves the family's previous result and its original
+// expiry untouched and only sets Family.Err; the result is marked Stale once
+// Config.MaxStale extends it. Refresh returns an error if no family succeeded.
 // An injected resolver must honor context cancellation; this package does not
 // spawn an unbounded goroutine to compensate for a broken resolver.
 func (c *Cache) Refresh(ctx context.Context) (Update, error) {
+	update, ok, err := c.refresh(ctx, [len(familyTypes)]bool{true, true})
+	if ok {
+		err = nil
+	}
+	return update, err
+}
+
+// refresh looks up the selected families. It reports whether any of them
+// succeeded and the joined errors of those that failed.
+func (c *Cache) refresh(ctx context.Context, selected [len(familyTypes)]bool) (update Update, ok bool, err error) {
 	if !c.busy.CompareAndSwap(false, true) {
-		return Update{Snapshot: c.Snapshot()}, ErrBusy
+		return Update{Snapshot: c.Snapshot()}, false, ErrBusy
 	}
 	defer c.busy.Store(false)
+	next := *c.current.Load()
+	var renewed [len(familyTypes)]*family
+	var failures []error
+	for i, qtype := range familyTypes {
+		if !selected[i] {
+			continue
+		}
+		started := c.clock.Now()
+		found, lookupErr := c.lookupFamily(ctx, qtype)
+		if lookupErr != nil {
+			next.families[i].err = lookupErr
+			failures = append(failures, fmt.Errorf("flatten %s: %w", dns.TypeToString[qtype], lookupErr))
+			continue
+		}
+		c.setDeadlines(&found, started)
+		renewed[i] = &found
+	}
+	published := c.clock.Now()
+	for i, found := range renewed {
+		if found == nil {
+			continue
+		}
+		old := next.families[i]
+		update.Changed = update.Changed || !sameFamily(old, *found) ||
+			available(old, found.refreshedAt) != available(*found, published)
+		next.families[i] = *found
+		ok = true
+	}
+	if ok {
+		next.number++
+	}
+	c.current.Store(&next)
+	update.Snapshot = c.view(&next, published)
+	return update, ok, errors.Join(failures...)
+}
+
+func (c *Cache) lookupFamily(ctx context.Context, qtype uint16) (family, error) {
 	ctx, cancel := timeshim.WithTimeout(ctx, c.clock, c.timeout)
 	defer cancel()
-	started := c.clock.Now()
 	budget := c.maxRecords
-	a, err := c.lookup(ctx, dns.TypeA, &budget)
-	if err != nil {
-		return Update{Snapshot: c.Snapshot()}, fmt.Errorf("flatten A: %w", err)
-	}
-	aaaa, err := c.lookup(ctx, dns.TypeAAAA, &budget)
-	if err != nil {
-		return Update{Snapshot: c.Snapshot()}, fmt.Errorf("flatten AAAA: %w", err)
-	}
-	if err = ctx.Err(); err != nil {
-		return Update{Snapshot: c.Snapshot()}, err
-	}
-	old := c.current.Load()
-	if old.number == math.MaxUint64 {
-		return Update{Snapshot: c.Snapshot()}, ErrLimit
-	}
-	c.setDeadlines(&a, started)
-	c.setDeadlines(&aaaa, started)
-	next := &generation{refreshedAt: started, a: a, aaaa: aaaa, number: old.number + 1}
-	published := c.clock.Now()
-	changed := old.number == 0 || !sameFamily(old.a, a) || !sameFamily(old.aaaa, aaaa) ||
-		available(old.a, started) != available(a, published) ||
-		available(old.aaaa, started) != available(aaaa, published)
-	c.current.Store(next)
-	return Update{Snapshot: next.snapshot(published), Changed: changed}, nil
+	return c.lookup(ctx, qtype, &budget)
 }
 
 func (c *Cache) setDeadlines(f *family, started time.Time) {
+	f.refreshedAt = started
 	f.validUntil = started.Add(time.Duration(f.ttl) * time.Second)
 	f.usableUntil = f.validUntil
 	if c.maxStale == 0 {
@@ -326,8 +375,9 @@ func available(f family, now time.Time) bool {
 	return state == Positive
 }
 
+// sameFamily compares what gets published, which excludes the received TTL.
 func sameFamily(left, right family) bool {
-	if left.state != right.state || left.ttl != right.ttl || len(left.records) != len(right.records) {
+	if left.state != right.state || len(left.records) != len(right.records) {
 		return false
 	}
 	for i, record := range left.records {
@@ -352,17 +402,12 @@ func (c *Cache) Resolve(ctx context.Context, query authdns.Query) (authdns.Dynam
 	if query.Name != c.key.Origin || query.Owner != c.key.Origin || query.Origin != c.key.Origin {
 		return authdns.DynamicAnswer{}, authdns.ErrUnavailable
 	}
-	current := c.current.Load()
-	var selected *family
-	switch query.Type {
-	case dns.TypeA:
-		selected = &current.a
-	case dns.TypeAAAA:
-		selected = &current.aaaa
-	default:
+	index := slices.Index(familyTypes[:], query.Type)
+	if index < 0 {
 		return authdns.DynamicAnswer{}, authdns.ErrUnavailable
 	}
-	if query.Now.Before(current.refreshedAt) {
+	selected := &c.current.Load().families[index]
+	if query.Now.Before(selected.refreshedAt) {
 		return authdns.DynamicAnswer{}, authdns.ErrUnavailable
 	}
 	state, stale := selected.at(query.Now)
@@ -378,31 +423,30 @@ func (c *Cache) Resolve(ctx context.Context, query authdns.Query) (authdns.Dynam
 	}
 }
 
-// Snapshot copies a coherent generation using one clock observation. Records
-// that are no longer usable are omitted and those past their expiry are marked
-// Stale, so a caller cannot mistake a retained generation for fresh data.
-func (c *Cache) Snapshot() Snapshot { return c.current.Load().snapshot(c.clock.Now()) }
+// Snapshot copies both families using one clock observation. Records that are
+// no longer usable are omitted and those past their expiry are marked Stale, so
+// a caller cannot mistake a retained result for fresh data.
+func (c *Cache) Snapshot() Snapshot { return c.view(c.current.Load(), c.clock.Now()) }
 
 // DefaultRecords returns usable copied default records from one coherent view.
 func (c *Cache) DefaultRecords() ([]dns.RR, error) { return c.Snapshot().DefaultRecords() }
 
-func (g *generation) snapshot(now time.Time) Snapshot {
-	if g.number == 0 {
-		return Snapshot{ObservedAt: now}
-	}
-	deadline := g.a.validUntil
-	if g.aaaa.validUntil.Before(deadline) {
-		deadline = g.aaaa.validUntil
+func (c *Cache) view(g *generation, now time.Time) Snapshot {
+	var next time.Time
+	for i := range g.families {
+		if until := g.families[i].validUntil; next.IsZero() || !until.IsZero() && until.Before(next) {
+			next = until
+		}
 	}
 	return Snapshot{
-		Generation: g.number, RefreshedAt: g.refreshedAt, ObservedAt: now,
-		NextRefresh: deadline, A: g.a.snapshot(now), AAAA: g.aaaa.snapshot(now),
+		Generation: g.number, ObservedAt: now, NextRefresh: next, defaultTTL: c.defaultTTL,
+		A: g.families[0].snapshot(now), AAAA: g.families[1].snapshot(now),
 	}
 }
 
 func (f *family) snapshot(now time.Time) Family {
 	state, stale := f.at(now)
-	result := Family{State: state, Stale: stale, ValidUntil: f.validUntil, UsableUntil: f.usableUntil}
+	result := Family{State: state, Stale: stale, RefreshedAt: f.refreshedAt, ValidUntil: f.validUntil, UsableUntil: f.usableUntil, Err: f.err}
 	if state != Positive {
 		return result
 	}
@@ -433,31 +477,43 @@ func remainingTTL(until, now time.Time) uint32 {
 	return uint32(seconds)
 }
 
-// Run refreshes both families immediately and halfway to the next expiry.
-// A failed refresh leaves the prior deadlines intact and only reaches onError,
-// where Snapshot tells whether a stale result is in use. Publication errors stop
-// the worker so a supervisor can reconcile the serial and durable image.
+// Run refreshes both families immediately and then each of them halfway to its
+// expiry, or after retry if its lookup failed. It calls publish after every
+// refresh that gave a result, even if the other family failed, and onError with
+// the failures. These leave the prior result and deadlines intact. Publication
+// errors stop the worker so a supervisor can reconcile the serial and durable
+// image.
 func (c *Cache) Run(ctx context.Context, retry time.Duration, publish func(context.Context, Update) error, onError func(error)) error {
 	if retry <= 0 || publish == nil {
 		return authdns.ErrZone
 	}
+	var due [len(familyTypes)]time.Time
 	for ctx.Err() == nil {
-		update, err := c.Refresh(ctx)
-		at := c.clock.Now().Add(retry)
-		if err != nil {
-			if onError != nil {
-				onError(err)
-			}
-		} else {
+		now := c.clock.Now()
+		var selected [len(familyTypes)]bool
+		for i := range due {
+			selected[i] = !now.Before(due[i])
+		}
+		update, ok, err := c.refresh(ctx, selected)
+		if err != nil && onError != nil {
+			onError(err)
+		}
+		if ok {
 			if err = publish(ctx, update); err != nil {
 				return err
 			}
-			snap := update.Snapshot
-			if span := snap.NextRefresh.Sub(snap.ObservedAt); span > 0 {
-				at = snap.ObservedAt.Add(span / 2)
+		}
+		snap, again := update.Snapshot, c.clock.Now().Add(retry)
+		for i, view := range [len(familyTypes)]Family{snap.A, snap.AAAA} {
+			if !selected[i] {
+				continue
+			}
+			due[i] = again
+			if span := view.ValidUntil.Sub(snap.ObservedAt); ok && view.Err == nil && span > 0 {
+				due[i] = snap.ObservedAt.Add(span / 2)
 			}
 		}
-		timer := timeshim.NewTimerAt(c.clock, at)
+		timer := timeshim.NewTimerAt(c.clock, slices.MinFunc(due[:], time.Time.Compare))
 		select {
 		case <-ctx.Done():
 			timer.Stop()

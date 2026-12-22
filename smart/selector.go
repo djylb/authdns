@@ -278,14 +278,15 @@ func (s *Selector) basis(a Address, now int64, r RuntimeReader) Basis {
 		return BasisNone
 	}
 	health := runtimeHealth(&a, r)
+	state := health.At(now)
 	switch {
-	case health.State == Up && now < health.FreshUntil:
+	case state == Up:
 		return BasisHealthy
 	case health.State != Down && s.lastGood && now < health.LastGoodUntil:
 		return BasisLastGood
 	case !s.unhealthy:
 		return BasisNone
-	case health.State == Down:
+	case state == Down:
 		return BasisUnhealthy
 	default:
 		return BasisUnverified
@@ -457,43 +458,74 @@ func (s *Selector) Explain(q Query, out *Explanation) {
 }
 
 func (s *Selector) explainWithRuntime(q Query, r RuntimeReader, out *Explanation) {
-	*out = Explanation{Count: s.n, NodeIDs: make([]uint64, s.n), Reasons: make([]Reason, s.n)}
+	*out = Explanation{}
 	s.selectWithRuntime(q, r, &out.Answer)
-	if out.Answer.Status == RuntimeUnavailable {
-		out.Count = 0
+	if out.Answer.Status == RuntimeUnavailable || out.Answer.Status == InvalidQuery {
 		return
+	}
+	out.Count = s.n
+	out.NodeIDs, out.Reasons, out.Bases = make([]uint64, s.n), make([]Reason, s.n), make([]Basis, s.n)
+	returned := make(map[uint64]struct{}, out.Answer.Count)
+	for _, choice := range out.Answer.Choices() {
+		returned[choice.NodeID] = struct{}{}
 	}
 	for i := range s.n {
 		n := &s.nodes[i]
-		e := getEndpoint(n, q.Family)
-		out.NodeIDs[i], out.Reasons[i] = n.id, n.reason
-		if q.Now >= n.validUntil {
-			out.Reasons[i] |= AuthorityExpired
-		}
-		if e.n == 0 {
-			out.Reasons[i] |= NoAddress
-		}
-		live, knownDown := false, false
-		for j := range e.n {
-			if basis := s.basis(e.addresses[j], q.Now, r); basis == BasisHealthy || basis == BasisLastGood {
-				live = true
-			}
-			if runtimeHealth(&e.addresses[j], r).State == Down {
-				knownDown = true
+		out.NodeIDs[i] = n.id
+		reason, basis := s.finding(n, q, r)
+		if reason == 0 {
+			out.Bases[i] = basis
+			if _, ok := returned[n.id]; ok {
+				continue
 			}
 		}
-		if !live && e.n != 0 {
-			if knownDown {
-				out.Reasons[i] |= KnownDown
-			} else {
-				out.Reasons[i] |= UnknownExpired
-			}
+		if load := runtimeLoad(n, r); load.Full && q.Now < load.Until && !out.Answer.IgnoredFull {
+			reason |= Saturated
 		}
-		load := runtimeLoad(n, r)
-		if load.Full && q.Now < load.Until {
-			out.Reasons[i] |= Saturated
+		if out.Bases[i] > out.Answer.Basis {
+			reason |= WeakerEvidence
 		}
+		switch {
+		case reason != 0:
+		case !out.Answer.RouteMask.Contains(i) && !out.Answer.RegionExpanded:
+			reason = OutsideRoute
+		default:
+			reason = NotNeeded
+		}
+		out.Reasons[i] = reason
 	}
+}
+
+// finding returns the reasons that keep a node from being ranked and, if there
+// are none, the strongest basis of its addresses.
+func (s *Selector) finding(n *candidate, q Query, r RuntimeReader) (Reason, Basis) {
+	reason, best := n.reason, BasisNone
+	e := getEndpoint(n, q.Family)
+	published, down := false, false
+	for _, a := range e.addresses {
+		if q.Now >= a.ValidUntil {
+			continue
+		}
+		published = true
+		if basis := s.basis(a, q.Now, r); basis != BasisNone && (best == BasisNone || basis < best) {
+			best = basis
+		}
+		down = down || runtimeHealth(&a, r).At(q.Now) == Down
+	}
+	switch {
+	case e.n == 0:
+		reason |= NoAddress
+	case !published:
+		reason |= AuthorityExpired
+	case best == BasisNone && down:
+		reason |= KnownDown
+	case best == BasisNone:
+		reason |= UnknownExpired
+	}
+	if q.Now >= n.validUntil || q.Now >= s.validUntil {
+		reason |= AuthorityExpired
+	}
+	return reason, best
 }
 
 func remainingTTL(deadline, now int64) uint32 {

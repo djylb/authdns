@@ -83,9 +83,11 @@ const (
 	BasisHealthy
 	// BasisLastGood means that the evidence expired within its last-good deadline.
 	BasisLastGood
-	// BasisUnverified means that there is no usable evidence for the addresses.
+	// BasisUnverified means that there is no current evidence for the addresses,
+	// be it that none was received or that it has expired.
 	BasisUnverified
-	// BasisUnhealthy means that every qualifying address is known to be down.
+	// BasisUnhealthy means that current evidence reports every qualifying address
+	// as down.
 	BasisUnhealthy
 )
 
@@ -105,7 +107,8 @@ func (b Basis) String() string {
 	}
 }
 
-// Reason is a bitset describing why a candidate is excluded.
+// Reason is a bitset describing why a candidate was not returned. It is zero
+// for exactly the candidates in the answer.
 type Reason uint32
 
 // Exclusion reasons distinguish policy, health and runtime observations.
@@ -113,19 +116,45 @@ const (
 	Ineligible Reason = 1 << iota
 	ZeroWeight
 	NoAddress
+	// KnownDown means that current evidence reports a published address of the
+	// node as down and that none of its addresses is usable.
 	KnownDown
+	// UnknownExpired means that there is no current evidence for the node.
 	UnknownExpired
+	// Saturated means that the node is full and others had capacity.
 	Saturated
+	// AuthorityExpired means that the publication deadline of the policy, of the
+	// node or of all its addresses of the family has passed.
 	AuthorityExpired
+	// WeakerEvidence means that other nodes have a stronger Basis.
+	WeakerEvidence
+	// OutsideRoute means that the matched rule does not contain the node.
+	OutsideRoute
+	// NotNeeded means that the node qualifies, but the answer was complete
+	// without it or already contained its addresses.
+	NotNeeded
 )
 
-// Availability deadlines are exclusive. LastGoodUntil never makes a Down
-// endpoint count as last-good. It is a fixed deadline derived from an actual success,
-// not a sliding deadline renewed by queries, restarts, or control disconnects.
+// Availability is the last finding for one address generation. FreshUntil is
+// the exclusive deadline of the evidence for State, whether good or bad. After
+// it there is no evidence: neither Up nor Down holds any longer.
+//
+// LastGoodUntil is a fixed deadline derived from an actual success, not a
+// sliding deadline renewed by queries, restarts, or control disconnects. It
+// extends an expired Up only; a Down finding ends it for good.
 type Availability struct {
 	State         State
 	FreshUntil    int64
 	LastGoodUntil int64
+}
+
+// At returns the state that the evidence supports at now, which is Unknown from
+// FreshUntil on.
+func (a Availability) At(now int64) State {
+	if now >= a.FreshUntil {
+		return Unknown
+	}
+	return a.State
 }
 
 // Address binds one public address generation to its hard deadline and health.
@@ -232,11 +261,13 @@ func (a *Answer) Choices() []Choice {
 }
 
 // Explanation is intended for a preview/API request, not per-query logging.
-// Reasons keep the health findings of a node even when Answer.Basis shows that
-// the selection had to override them.
+// The slices have one element per candidate. Bases holds the evidence that the
+// selection used to rank the candidate, or BasisNone if it was not ranked.
+// Count is zero if the query could not be evaluated.
 type Explanation struct {
 	Answer  Answer
 	NodeIDs []uint64
 	Reasons []Reason
+	Bases   []Basis
 	Count   int
 }

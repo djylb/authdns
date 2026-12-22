@@ -8,7 +8,10 @@ import (
 	"sync/atomic"
 )
 
-// HealthSource acquires an immutable runtime generation off the query path.
+// HealthSource acquires an immutable runtime generation off the query path. A
+// source that has not received any image yet returns an empty reader with
+// generation zero for a request of the latest one: having no evidence is an
+// ordinary state that the policy decides on, not an error.
 type HealthSource interface {
 	Snapshot(ctx context.Context, generation uint64) (RuntimeReader, error)
 }
@@ -21,6 +24,9 @@ type RuntimeImage struct {
 	Loads            map[uint64]LoadState
 	Targets          map[uint64]Availability
 }
+
+// emptyView is what a source holds before its first image.
+var emptyView = &runtimeView{image: RuntimeImage{AlgorithmVersion: AlgorithmVersion}}
 
 type runtimeView struct{ image RuntimeImage }
 
@@ -68,13 +74,17 @@ func (h *MemoryHealth) Publish(image RuntimeImage) error {
 	}
 }
 
-// Snapshot acquires the requested generation, or the latest when zero.
+// Snapshot acquires the requested generation, or the latest when zero. Before
+// the first Publish the latest is an empty reader without any evidence.
 func (h *MemoryHealth) Snapshot(ctx context.Context, generation uint64) (RuntimeReader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	v := h.view.Load()
-	if v == nil || generation != 0 && v.Generation() != generation {
+	if v == nil {
+		v = emptyView
+	}
+	if generation != 0 && v.Generation() != generation {
 		return nil, ErrObserverGeneration
 	}
 	return v, nil

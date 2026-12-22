@@ -131,10 +131,10 @@ func TestChainTTLAndCopiedExports(t *testing.T) {
 	}
 	view := update.Snapshot
 	if !update.Changed || view.Generation != 1 || calls != 4 ||
-		!view.NextRefresh.Equal(start.Add(20*time.Second)) ||
+		!view.NextRefresh.Equal(start.Add(22*time.Second)) || !view.AAAA.RefreshedAt.Equal(start.Add(2*time.Second)) ||
 		!view.A.ValidUntil.Equal(start.Add(30*time.Second)) ||
 		len(view.A.Records) != 2 || view.A.Records[0].Header().Ttl != 28 ||
-		view.AAAA.Records[0].Header().Ttl != 18 {
+		view.AAAA.Records[0].Header().Ttl != 20 {
 		t.Fatalf("incorrect chain publication: %+v calls=%d", update, calls)
 	}
 	if view.A.Records[0].(*dns.A).A.String() != "192.0.2.1" || view.A.Records[0].Header().Name != "example." {
@@ -161,49 +161,72 @@ func TestChainTTLAndCopiedExports(t *testing.T) {
 	}
 }
 
-func TestFailureNeverExtendsPreviousGeneration(t *testing.T) {
+func TestFamiliesRefreshIndependently(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
-	failAAAA := false
+	upstream := errors.New("upstream unavailable")
+	fail := map[uint16]bool{dns.TypeAAAA: true}
 	address := byte(1)
-	resolver := LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
-		if failAAAA && qtype == dns.TypeAAAA {
-			return nil, errors.New("upstream unavailable")
+	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		if fail[qtype] {
+			return nil, upstream
 		}
 		return positive(name, qtype, 10, address), nil
-	})
-	cache := newCache(t, clock, resolver)
+	}))
 	first, err := cache.Refresh(t.Context())
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !first.Changed || first.Snapshot.A.Err != nil || !errors.Is(first.Snapshot.AAAA.Err, upstream) || first.Snapshot.AAAA.State != Unavailable ||
+		!first.Snapshot.NextRefresh.Equal(clock.Now().Add(10*time.Second)) {
+		t.Fatalf("one working family: %+v %v", first, err)
+	}
+	if _, err = cache.Materialize(authdns.ZoneConfig{Origin: "example."}); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("unknown family denied by a static zone", err)
+	}
+	fail[dns.TypeAAAA] = false
+	if update, refreshErr := cache.Refresh(t.Context()); refreshErr != nil || !update.Changed || update.Snapshot.AAAA.Err != nil {
+		t.Fatalf("second family: %+v %v", update, refreshErr)
 	}
 	clock.Advance(5 * time.Second)
-	failAAAA, address = true, 2
-	if _, refreshErr := cache.Refresh(t.Context()); refreshErr == nil {
-		t.Fatal("expected AAAA refresh to fail")
+	fail[dns.TypeAAAA], address = true, 2
+	update, err := cache.Refresh(t.Context())
+	view := update.Snapshot
+	if err != nil || !update.Changed || view.A.Records[0].(*dns.A).A[3] != 2 || view.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 1 ||
+		!view.A.RefreshedAt.Equal(clock.Now()) || !view.AAAA.ValidUntil.Equal(first.Snapshot.A.ValidUntil) {
+		t.Fatalf("partial refresh: %+v %v", update, err)
 	}
-	failed := cache.Snapshot()
-	if failed.Generation != first.Snapshot.Generation ||
-		!failed.A.ValidUntil.Equal(first.Snapshot.A.ValidUntil) {
-		t.Fatalf("failed refresh changed generation or expiry: %+v", failed)
-	}
-	answer, err := cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA))
-	if err != nil || answer.Records[0].(*dns.A).A.String() != "192.0.2.1" {
-		t.Fatal("partial A update escaped", answer, err)
+	fail[dns.TypeA] = true
+	failed, err := cache.Refresh(t.Context())
+	if !errors.Is(err, upstream) || failed.Changed || failed.Snapshot.Generation != view.Generation || failed.Snapshot.A.Err == nil || !failed.Snapshot.A.ValidUntil.Equal(view.A.ValidUntil) {
+		t.Fatalf("failed refresh changed a result: %+v %v", failed, err)
 	}
 	clock.Advance(5 * time.Second)
-	if _, err = cache.Refresh(t.Context()); err == nil {
-		t.Fatal("refresh unexpectedly succeeded")
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA)); err != nil {
+		t.Fatal("current family lost", err)
 	}
-	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeA)); !errors.Is(err, authdns.ErrUnavailable) {
-		t.Fatal("expired prior success resurrected", err)
+	if _, err = cache.Resolve(t.Context(), query(clock.Now(), dns.TypeAAAA)); !errors.Is(err, authdns.ErrUnavailable) {
+		t.Fatal("failure extended the other family", err)
 	}
+	clock.Advance(5 * time.Second)
 	if _, err = cache.DefaultRecords(); !errors.Is(err, authdns.ErrUnavailable) {
 		t.Fatal("expired data exported", err)
 	}
-	failAAAA = false
-	recovered, err := cache.Refresh(t.Context())
-	if err != nil || !recovered.Changed || recovered.Snapshot.Generation != 2 {
-		t.Fatal("complete refresh did not recover", recovered, err)
+}
+
+func TestReceivedTTLIsNoChange(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	ttl := uint32(200)
+	cache := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		return positive(name, qtype, ttl, 1), nil
+	}))
+	for i, received := range []uint32{200, 53, 46} {
+		ttl = received
+		update, err := cache.Refresh(t.Context())
+		if err != nil || update.Changed != (i == 0) || update.Snapshot.A.Records[0].Header().Ttl != received {
+			t.Fatalf("TTL %d: %+v %v", received, update, err)
+		}
+		defaults, err := update.Snapshot.DefaultRecords()
+		if err != nil || defaults[0].Header().Ttl != 60 {
+			t.Fatal("default records follow the cache lifetime", defaults, err)
+		}
+		clock.Advance(7 * time.Second)
 	}
 }
 
@@ -270,7 +293,10 @@ func TestAtomicPublicationAndOverlap(t *testing.T) {
 func TestInjectedTimeout(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1_700_000_000, 0))
 	entered := make(chan struct{})
-	cache := newCache(t, clock, LookupFunc(func(ctx context.Context, _ string, _ uint16) (*dns.Msg, error) {
+	cache := newCache(t, clock, LookupFunc(func(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		if qtype == dns.TypeAAAA {
+			return positive(name, qtype, 60, 1), nil
+		}
 		close(entered)
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -282,11 +308,12 @@ func TestInjectedTimeout(t *testing.T) {
 	}()
 	<-entered
 	clock.Advance(5 * time.Second)
-	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal("injected timeout not enforced", err)
+	if err := <-done; err != nil {
+		t.Fatal("hanging family starved the other", err)
 	}
-	if cache.Snapshot().Generation != 0 || clock.Pending() != 0 {
-		t.Fatal("timeout published data or leaked timer")
+	view := cache.Snapshot()
+	if !errors.Is(view.A.Err, context.DeadlineExceeded) || view.A.State != Unavailable || view.AAAA.State != Positive || clock.Pending() != 0 {
+		t.Fatalf("injected timeout not enforced or timer leaked: %+v", view)
 	}
 }
 
@@ -479,5 +506,69 @@ func TestRefreshWorker(t *testing.T) {
 	}, nil)
 	if !called || !errors.Is(err, context.Canceled) {
 		t.Fatal(called, err)
+	}
+}
+
+func TestRefreshWorkerRetriesOnlyFailedFamily(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1700000000, 0))
+	calls := make(map[uint16]int)
+	c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, qtype uint16) (*dns.Msg, error) {
+		calls[qtype]++
+		if qtype == dns.TypeAAAA {
+			if calls[qtype] < 3 {
+				return nil, errors.New("upstream unavailable")
+			}
+			return negative(t, name, qtype, dns.RcodeSuccess), nil
+		}
+		return positive(name, qtype, 60, 1), nil
+	}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	type event struct {
+		update Update
+		err    error
+	}
+	events := make(chan event)
+	send := func(e event) {
+		select {
+		case events <- e:
+		case <-ctx.Done():
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, time.Second, func(_ context.Context, update Update) error {
+			send(event{update: update})
+			return nil
+		}, func(err error) { send(event{err: err}) })
+	}()
+	next := func() event { return <-events }
+	step := func() {
+		t.Helper()
+		if err := clock.WaitPending(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Second)
+	}
+	if e := next(); e.err == nil {
+		t.Fatal("failure not reported")
+	}
+	if e := next(); !e.update.Changed || e.update.Snapshot.A.State != Positive {
+		t.Fatalf("partial result not published: %+v", e)
+	}
+	step()
+	if e := next(); e.err == nil {
+		t.Fatal("failed family not retried")
+	}
+	step()
+	if e := next(); !e.update.Changed || e.update.Snapshot.AAAA.State != Negative {
+		t.Fatalf("recovery not published: %+v", e)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if calls[dns.TypeA] != 1 || calls[dns.TypeAAAA] != 3 {
+		t.Fatal("lookups", calls)
 	}
 }

@@ -153,18 +153,33 @@ func TestWholeFreshQuorumRequiredForAnotherFailure(t *testing.T) {
 	}
 }
 
-func TestDownLatchesAndSelfCannotUndoRemoteFailure(t *testing.T) {
-	h := HealthState{State: Down, LastGoodUntil: 999_999, RemoteFailure: true}
-	h = advance(t, h, Evidence{}, 1000)
+func TestFailureExpiresButSelfCannotUndoIt(t *testing.T) {
+	down := HealthState{State: Down, FreshUntil: 21_000, LastGoodUntil: 999_999, RemoteFailure: true}
+	h := advance(t, down, Evidence{}, 20_999)
 	if h.State != Down {
-		t.Fatal("missing evidence resurrected known down")
+		t.Fatal("missing evidence ended a current failure")
 	}
-	for i := int64(1); i <= 4; i++ {
+	renewed := advance(t, h, Evidence{State: Down, At: 20_999, Until: 50_000}, 20_999)
+	if renewed.State != Down || renewed.FreshUntil != 50_000 {
+		t.Fatalf("failure not renewed: %+v", renewed)
+	}
+	h = advance(t, h, Evidence{}, 21_000)
+	if h.State != Unknown || h.LastGoodUntil != 0 {
+		t.Fatalf("expired failure: %+v", h)
+	}
+	for i := int64(5); i <= 8; i++ {
 		at := i * 5000
 		h = advance(t, h, Evidence{State: Up, At: at, Until: at + 30000, SelfOnly: true}, at)
 	}
-	if h.State != Down {
+	if h.State != Unknown {
 		t.Fatal("self-only recovered externally confirmed failure")
+	}
+	for i := int64(9); i <= 10; i++ {
+		at := i * 5000
+		h = advance(t, h, Evidence{State: Up, At: at, Until: at + 30000}, at)
+	}
+	if h.State != Up || h.RemoteFailure {
+		t.Fatalf("remote recovery: %+v", h)
 	}
 	if _, err := NextHealth(h, Evidence{}, 1, DefaultHealthPolicy()); err == nil {
 		t.Fatal("backwards clock accepted")

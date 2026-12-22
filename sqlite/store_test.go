@@ -41,6 +41,9 @@ func TestCASAndRecovery(t *testing.T) {
 	if e, err := open("other").Read(t.Context(), 0); err != nil || len(e) != 0 {
 		t.Fatal(e, err)
 	}
+	if r, err := b.Snapshot(t.Context(), 0); err != nil || r.Generation() != 0 {
+		t.Fatal("missing evidence is an error", err)
+	}
 	frame := smart.HealthFrame{Generation: 1, Targets: map[uint64]smart.HealthState{9: {Availability: smart.Availability{State: smart.Up, FreshUntil: 100}}}}
 	if err := a.PublishHealth(t.Context(), frame); err != nil {
 		t.Fatal(err)
