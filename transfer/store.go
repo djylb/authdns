@@ -381,6 +381,12 @@ type transferPlan struct {
 
 // plan finds a continuous history. Only the exchange knows how much it
 // costs to frame that history for this request.
+//
+// A serial identifies a version only within half the serial space (RFC 1982
+// section 3.2), and the retained history can be longer. The search therefore
+// follows the chain of versions back from the current image, and a serial that
+// names two retained versions selects no history: the full zone is sent, as
+// RFC 1995 section 4 allows whenever the difference is not available.
 func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, bool) {
 	snapshot := v.zones[origin]
 	if snapshot == nil {
@@ -394,17 +400,31 @@ func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, b
 		plan.single = true
 		return plan, true
 	}
-	nextSerial := serial
-	for _, delta := range v.history {
-		if delta.origin == origin && delta.before.Serial == nextSerial {
+	start, after := -1, snapshot.soa
+	for i, delta := range slices.Backward(v.history) {
+		if delta.origin != origin {
+			continue
+		}
+		if delta.after != after {
+			break
+		}
+		after = delta.before
+		if delta.before.Serial != serial {
+			continue
+		}
+		if start >= 0 {
+			return plan, true
+		}
+		start = i
+	}
+	if start < 0 {
+		return plan, true
+	}
+	for _, delta := range v.history[start:] {
+		if delta.origin == origin {
 			plan.deltas = append(plan.deltas, delta)
-			nextSerial = delta.after.Serial
-			if nextSerial == snapshot.Serial() {
-				return plan, true
-			}
 		}
 	}
-	plan.deltas = nil
 	return plan, true
 }
 

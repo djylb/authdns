@@ -59,7 +59,9 @@ func (r UpdateRequest) check(records []dns.RR) error {
 // Apply returns the records after all changes, without evaluating the
 // prerequisites, and whether anything changed. The input is not modified. The
 // last accepted addition sets the TTL of its entire RRset. If the records
-// include the SOA and the changes do not already advance it, Apply does. Changes
+// include the SOA and the changes do not already advance it, Apply does. An SOA
+// whose serial does not follow both the current one and the one before the
+// request is ignored (RFC 2136 section 3.4.2.2, RFC 1982 section 3.2). Changes
 // that together leave every RRset and TTL as it was change nothing.
 func (r UpdateRequest) Apply(records []dns.RR) ([]dns.RR, bool, error) {
 	records, err := normalizedRecords(records)
@@ -435,7 +437,11 @@ func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error 
 				return err
 			}
 		}
-		records, changed := request.apply(zone.editable())
+		input := zone.editable()
+		if zone.generates(input, request.Changes) {
+			return UpdateError(dns.RcodeRefused)
+		}
+		records, changed := request.apply(input)
 		if !changed {
 			return nil
 		}
@@ -443,8 +449,32 @@ func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error 
 		if errors.Is(err, ErrRevision) && s.view.Load() != view && ctx.Err() == nil {
 			continue
 		}
+		// The policy generates an RRset that the request adds.
+		if errors.Is(err, errGenerated) {
+			return UpdateError(dns.RcodeRefused)
+		}
 		return err
 	}
+}
+
+// generates reports whether a change names an apex CDS, CDNSKEY or ZONEMD
+// RRset that is published without being part of the editable input. The
+// publication policy owns it (RFC 7344 section 4.1, RFC 8976 section 2), so
+// that no update can store a hidden record which a later policy would publish.
+func (z *Zone) generates(input, changes []dns.RR) bool {
+	for _, change := range changes {
+		h := change.Header()
+		if h.Name != z.origin || h.Rrtype != dns.TypeZONEMD && !isSignal(change) {
+			continue
+		}
+		editable := slices.ContainsFunc(input, func(rr dns.RR) bool {
+			return rr.Header().Rrtype == h.Rrtype && rr.Header().Name == z.origin
+		})
+		if !editable && len(z.nodes[z.origin][h.Rrtype]) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 const typeWKS = 11
@@ -505,10 +535,9 @@ func prerequisites(records, checks []dns.RR) int {
 				return dns.RcodeYXRrset
 			}
 		case dns.ClassINET:
+			// RFC 2136 section 3.2.5 compares the collected RRsets only
+			// after every other prerequisite.
 			data := recordData(rr)
-			if !sets[id][data] {
-				return dns.RcodeNXRrset
-			}
 			if want[id] == nil {
 				want[id] = make(map[string]bool)
 			}
@@ -520,6 +549,11 @@ func prerequisites(records, checks []dns.RR) int {
 	for id, values := range want {
 		if len(sets[id]) != len(values) {
 			return dns.RcodeNXRrset
+		}
+		for data := range values {
+			if !sets[id][data] {
+				return dns.RcodeNXRrset
+			}
 		}
 	}
 	return 0
@@ -563,18 +597,21 @@ func (s *editSet) changed(records []dns.RR) bool {
 	return false
 }
 
-// RFC 2136 gives WKS a five-byte replacement key. Deletion by value and
-// prerequisites still compare the complete RDATA.
+// editKey identifies a record within its RRset: an addition replaces the
+// record with the same key.
 func editKey(rr dns.RR) string {
 	switch rr.Header().Rrtype {
 	case dns.TypeCNAME, dns.TypeSOA:
 		return ""
-	case typeWKS:
-		data := recordData(rr)
-		return data[:min(len(data), 5)]
 	}
 	return recordData(rr)
 }
+
+// wksKey is the address and protocol of a WKS record. RFC 2136 section
+// 3.4.2.2 has an addition replace the records that match in both. A zone may
+// hold several of them, so they are not one position of the index. Deletion
+// by value and prerequisites compare the complete RDATA.
+func wksKey(data string) string { return data[:min(len(data), 5)] }
 
 // applyEdits returns the records after ops in order, and whether their net result
 // differs. It returns the records themselves if it does not.
@@ -596,11 +633,15 @@ func applyEdits(records []dns.RR, origin string, ops []dns.RR) ([]dns.RR, bool) 
 		}
 		return set
 	}
+	var start uint32
 	for i, rr := range edited {
 		h := rr.Header()
 		set := at(h.Name, h.Rrtype)
 		set.ttl = h.Ttl
 		set.positions[editKey(rr)] = i
+		if soa, ok := rr.(*dns.SOA); ok {
+			start = soa.Serial
+		}
 	}
 	exists := func(name string, only func(uint16) bool) bool {
 		for kind, set := range names[name] {
@@ -649,11 +690,24 @@ func applyEdits(records []dns.RR, origin string, ops []dns.RR) ([]dns.RR, bool) 
 			continue
 		}
 		position, replaces := set.positions[editKey(op)]
-		if replaces && kind == dns.TypeSOA && !transfer.SerialAfter(op.(*dns.SOA).Serial, edited[position].(*dns.SOA).Serial) {
+		// Each step must also follow the serial before the request: steps
+		// that are ordered one by one can add up to half the serial space,
+		// where RFC 1982 section 3.2 defines no order.
+		if soa, ok := op.(*dns.SOA); ok && replaces &&
+			(!transfer.SerialAfter(soa.Serial, edited[position].(*dns.SOA).Serial) || !transfer.SerialAfter(soa.Serial, start)) {
 			continue
 		}
 		set.touch(edited)
 		set.ttl = h.Ttl
+		if kind == typeWKS {
+			data := recordData(op)
+			for key, i := range set.positions {
+				if key != data && wksKey(key) == wksKey(data) {
+					edited[i] = nil
+					delete(set.positions, key)
+				}
+			}
+		}
 		if replaces {
 			edited[position] = op
 			continue

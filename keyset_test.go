@@ -39,8 +39,12 @@ func TestZoneSigningKeyOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := append(fixtureRecords(t), signals[0]) // The signer's copy replaces it.
-	zone, err := Compile(ZoneConfig{Origin: "example.test.", Records: records, Signer: signer, Denial: dnssec.NSEC3, Transfer: true})
+	// The signer is the only source of the signals.
+	records := append(fixtureRecords(t), signals[0])
+	if _, err = Compile(ZoneConfig{Origin: "example.test.", Records: records, Signer: signer, Denial: dnssec.NSEC3, Transfer: true}); !errors.Is(err, ErrZone) {
+		t.Fatal(err)
+	}
+	zone, err := Compile(ZoneConfig{Origin: "example.test.", Records: records[:len(records)-1], Signer: signer, Denial: dnssec.NSEC3, Transfer: true})
 	if err != nil {
 		t.Fatal(err)
 	}

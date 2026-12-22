@@ -122,14 +122,15 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 			kept = append(kept, k)
 		}
 	}
-	signerDropped := false
+	signerDropped, anchored := false, false
 	for _, c := range compromised {
 		i := slices.IndexFunc(s.Keys, func(k StateKey) bool { return samePublicKey(&k.DNSKEY, &c.Key) })
 		if i < 0 || next.dropped(&c.Key) {
 			return original, Exposure{}, fmt.Errorf("%w: dropped key is not published", ErrKey)
 		}
-		next.Dropped = append(next.Dropped, s.drop(s.Keys[i], kept, c.KeySetsUntil, o.Now))
+		next.Dropped = append(next.Dropped, s.drop(s.Keys[i], kept, c.KeySetsUntil))
 		signerDropped = signerDropped || s.Keys[i].Role.signsKeys()
+		anchored = anchored || s.trusted(s.Keys[i], s.ObservedAt)
 		if c.Successor != nil {
 			successor, err := succeed(s.Keys[i], *c.Successor)
 			if err != nil {
@@ -152,8 +153,7 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	phase := s.Phase
 	severed := s.requested() && !next.requested()
 	if phase == Stable && signerDropped && s.requested() && next.awaitsParent() {
-		recent := next.Dropped[len(s.Dropped):]
-		if slices.ContainsFunc(recent, func(d DroppedKey) bool { return d.Delegated }) {
+		if anchored {
 			phase, severed = Parent, true
 		} else {
 			// Nothing trusted the dropped keys, so their successors can wait.
@@ -173,29 +173,35 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	if signerDropped {
 		next.ConfirmedAt = time.Time{}
 	}
-	return next, next.exposure(o.Now, t), nil
+	return next, next.exposure(next.ObservedAt, t), nil
 }
 
 // drop describes the after-effects of removing k while kept stays published.
-func (s State) drop(k StateKey, kept []StateKey, setsUntil, now time.Time) DroppedKey {
+func (s State) drop(k StateKey, kept []StateKey, setsUntil time.Time) DroppedKey {
+	now := s.ObservedAt
 	among := func(keys []StateKey, member func(StateKey) bool) bool {
 		return slices.ContainsFunc(keys, func(other StateKey) bool {
 			return other.DNSKEY.Algorithm == k.DNSKEY.Algorithm && member(other)
 		})
 	}
-	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, DSTTL: s.DSTTL, Delegated: s.trusted(k, now), GoneAt: k.AbsentAt}
+	// A DS record that has left the caches can be replayed for as long as the
+	// parent's signature is valid (RFC 4035 section 5.3.3), so the record of a
+	// past delegation outlives the dependence of caches on it.
+	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, DSTTL: s.DSTTL, Delegated: k.Delegated || s.trusted(k, now), GoneAt: k.AbsentAt}
 	// Data fails if it is cached with a signature by this key only and a cached
 	// DS record demands its algorithm.
 	d.Signed = (k.Active.signsData() || k.Cached != CachedNone) && among(s.Keys, func(other StateKey) bool { return s.trusted(other, now) }) &&
 		!among(kept, func(other StateKey) bool { return other.Active.signsData() && other.Cached == CachedAll })
-	d.Severed = d.Delegated && !backed(&k.DNSKEY, kept)
+	d.Severed = s.trusted(k, now) && !backed(&k.DNSKEY, kept)
 	return d
 }
 
-// backed reports that every cached DS RRset names a kept key of the algorithm.
+// backed reports that a kept key of the algorithm takes the place of the
+// dropped one in every chain: each cached DS RRset names it, and each cached
+// DNSKEY RRset contains it with its signature (RFC 4035 section 5.2).
 func backed(dropped *dns.DNSKEY, kept []StateKey) bool {
 	return slices.ContainsFunc(kept, func(k StateKey) bool {
-		return k.DNSKEY.Algorithm == dropped.Algorithm && k.Target && k.Requested && k.eligible() && !k.HeldFrom.IsZero()
+		return k.DNSKEY.Algorithm == dropped.Algorithm && k.Target && k.Requested && k.eligible() && !k.HeldFrom.IsZero() && k.Known
 	})
 }
 
@@ -219,7 +225,7 @@ func (s State) anchor() bool {
 		if !k.eligible() || !k.Target && !s.Disabling() {
 			continue
 		}
-		k.Anchored, k.Requested, k.AbsentAt = true, true, time.Time{}
+		k.Anchored, k.Delegated, k.Requested, k.AbsentAt = true, true, true, time.Time{}
 		ready = ready && slices.ContainsFunc(s.Keys, func(other StateKey) bool {
 			return other.DNSKEY.Algorithm == k.DNSKEY.Algorithm && other.Active.signsData() && other.Cached == CachedAll
 		})
@@ -281,10 +287,10 @@ func (s State) dropped(key *dns.DNSKEY) bool {
 }
 
 // track records the progress of dropped keys and forgets harmless ones.
-func (s State) track(o Observation, t Timing, complete bool) State {
+func (s State) track(o Observation, t Timing, at time.Time, late, complete bool) State {
 	pending := s.Dropped[:0]
 	for _, d := range s.Dropped {
-		confirm(&d.ReplacedAt, o.Now, true, o.Applied < d.Step)
+		confirm(&d.ReplacedAt, at, !late, o.Applied < d.Step)
 		d.DSTTL = max(d.DSTTL, s.DSTTL)
 		seen := slices.ContainsFunc(o.Parent, func(server ParentServer) bool {
 			return server.Known && slices.ContainsFunc(server.DS, func(ds dns.DS) bool {
@@ -292,13 +298,13 @@ func (s State) track(o Observation, t Timing, complete bool) State {
 				return possible
 			})
 		})
-		confirm(&d.GoneAt, o.Now, complete, seen)
+		confirm(&d.GoneAt, at, complete, seen)
 		d.Delegated = d.Delegated || seen
-		if d.Delegated && d.GoneAt.IsZero() && !backed(&d.DNSKEY, s.Keys) {
+		if seen && !backed(&d.DNSKEY, s.Keys) {
 			d.Severed = true
 		}
-		failing, misuse := d.limits(o.Now, t)
-		if !d.settled() || o.Now.Before(failing) || o.Now.Before(misuse) {
+		failing, misuse := d.limits(s.ObservedAt, t)
+		if !d.settled() || s.ObservedAt.Before(failing) || s.ObservedAt.Before(misuse) {
 			pending = append(pending, d)
 		}
 	}
@@ -347,7 +353,9 @@ func latest(a, b time.Time) time.Time {
 
 // Exposure returns the current effects of all dropped keys. While servers or
 // the parent have not changed, it assumes that they do so at now. Pass a
-// deadline as now to learn the latest times if they meet it.
+// deadline as now to learn the latest times if they meet it. All times belong
+// to the clock epoch of the latest observation: after a correction of the
+// clock, report an observation first.
 func (s State) Exposure(now time.Time, t Timing) (Exposure, error) {
 	t, err := t.Validate()
 	if err != nil {

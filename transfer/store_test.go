@@ -322,3 +322,22 @@ func TestIXFRCanonicalRData(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestIXFRHistoryAcrossSerialWrap(t *testing.T) {
+	store := NewStore(StoreOptions{})
+	// Each step follows the one before (RFC 1982 section 3.2), and serial 1
+	// names two versions with different content.
+	for i, serial := range []uint32{1, 2, 1879048194, 3758096386, 1, 2} {
+		if err := store.Publish(testSnapshot(t, serial, i/5)); err != nil {
+			t.Fatal(serial, err)
+		}
+	}
+	view := store.View()
+	if plan, ok := view.plan("example.test.", dns.TypeIXFR, 1); !ok || plan.single || len(plan.deltas) != 0 {
+		t.Fatal("ambiguous base serial got a difference", plan.deltas)
+	}
+	plan, ok := view.plan("example.test.", dns.TypeIXFR, 3758096386)
+	if !ok || plan.single || len(plan.deltas) != 2 || plan.deltas[0].before.Serial != 3758096386 || len(plan.deltas[1].added) != 1 {
+		t.Fatal("unique base serial", plan.deltas)
+	}
+}

@@ -111,7 +111,8 @@ func Open(ctx context.Context, config Config, options DatabaseOptions) (*Server,
 }
 
 // TransferView supplies transfer.Config.Current from the same atomic pointer
-// as query processing. Only valid publications can start a transfer. With New,
+// as query processing. Only valid publications can start a transfer, and one
+// that leaves its signature validity on the way is aborted. With New,
 // only zones compiled with Transfer are offered.
 func (s *Server) TransferView(origin string) *transfer.View {
 	name, err := Name(origin)

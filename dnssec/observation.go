@@ -12,16 +12,10 @@ func (o Observation) complete() bool {
 	return len(o.Parent) > 0 && !slices.ContainsFunc(o.Parent, func(server ParentServer) bool { return !server.Known })
 }
 
-// observe owns all evidence about the parent. Only adoption uses evidence to
-// select an initial request. Later observations never edit the publication.
+// observe owns all evidence about the servers and the parent. Only adoption
+// uses evidence to select an initial request. Later observations never edit
+// the publication.
 func (s State) observe(o Observation, t Timing, adopting bool) State {
-	// A late answer may contradict newer evidence, but cannot establish
-	// that the parent or the answering servers have already changed.
-	late := o.Now.Before(s.ObservedAt)
-	if late {
-		o.Applied = 0
-	}
-	complete := o.complete() && !late
 	ttl := max(s.DSTTL, t.DSTTL)
 	for _, server := range o.Parent {
 		if !server.Known {
@@ -31,11 +25,26 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 			ttl = max(ttl, server.DS[i].Hdr.Ttl)
 		}
 	}
-	s = s.corrected(o, t, ttl)
-	if adopting {
-		s.AdoptedUntil = o.Now.Add(seconds(ttl))
+	s, late := s.corrected(o, t, ttl)
+	// now is the present. at places the observation among the starts of the
+	// confirmations: one of another clock has no place and is taken as new.
+	now, at := s.ObservedAt, o.Now
+	if o.Epoch != s.Epoch {
+		at = now
 	}
-	confirm(&s.AppliedAt, o.Now, o.Applied >= s.Step, o.Applied < s.Step)
+	applied := !late && o.Applied >= s.Step
+	// While a server publishes an older step, the parent can still follow
+	// its request and return to the content that the evidence denies.
+	complete := o.complete() && applied
+	if adopting {
+		s.AdoptedUntil = now.Add(seconds(ttl))
+	}
+	confirm(&s.AppliedAt, at, applied, o.Applied < s.Step)
+	if !s.AppliedAt.IsZero() && len(s.Keys) != 0 && now.Sub(s.AppliedAt) >= seconds(s.Keys[0].DNSKEY.Hdr.Ttl) {
+		for i := range s.Keys {
+			s.Keys[i].Known = true
+		}
+	}
 	matching, clean := true, true
 	for i := range s.Keys {
 		k := &s.Keys[i]
@@ -58,12 +67,12 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 			k.Requested = seen
 		}
 		requested := s.requests(*k)
-		confirm(&k.PresentAt, o.Now, complete, !present)
+		confirm(&k.PresentAt, at, complete, !present)
 		// A denial can precede fulfillment of an outstanding request.
 		// It cannot start the cache or replay wait for its withdrawal.
-		confirm(&k.AbsentAt, o.Now, complete, requested || !absent)
+		confirm(&k.AbsentAt, at, complete, requested || !absent)
 		switch {
-		case k.PresentAt.IsZero() || o.Now.Sub(k.PresentAt) < seconds(ttl):
+		case k.PresentAt.IsZero() || now.Sub(k.PresentAt) < seconds(ttl):
 			k.HeldFrom = time.Time{}
 		case complete:
 			k.HeldFrom = k.PresentAt.Add(seconds(ttl))
@@ -72,8 +81,8 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		// so only forget risk for unrequested keys.
 		switch {
 		case k.Requested || !absent:
-			k.Anchored = true
-		case complete && !k.AbsentAt.IsZero() && o.Now.Sub(k.AbsentAt) >= seconds(ttl):
+			k.Anchored, k.Delegated = true, true
+		case complete && !k.AbsentAt.IsZero() && now.Sub(k.AbsentAt) >= seconds(ttl):
 			k.Anchored = false
 		}
 		if requested && !present {
@@ -100,26 +109,26 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 	}
 	s.Unverified = s.Unverified || !clean
 	if s.Unverified {
-		confirm(&s.CleanAt, o.Now, complete, !clean)
-		if complete && !s.CleanAt.IsZero() && o.Now.Sub(s.CleanAt) >= seconds(ttl) {
+		confirm(&s.CleanAt, at, complete, !clean)
+		if complete && !s.CleanAt.IsZero() && now.Sub(s.CleanAt) >= seconds(ttl) {
 			s.Unverified, s.CleanAt = false, time.Time{}
 		}
 	}
-	confirm(&s.ConfirmedAt, o.Now, complete, !matching || s.Unverified)
-	if complete {
-		s.ParentAt = o.Now
+	confirm(&s.ConfirmedAt, at, complete, !matching || s.Unverified)
+	if o.complete() && !late {
+		s.ParentAt = now
 	}
-	return s.track(o, t, complete)
+	return s.track(o, t, at, late, complete)
 }
 
-// confirm starts a continuous run only on complete evidence. Even a partial
-// observation can end it.
-func confirm(since *time.Time, now time.Time, complete, refuted bool) {
+// confirm starts a continuous run only on current and complete evidence.
+// Any observation that is not older than the run can end it.
+func confirm(since *time.Time, at time.Time, establish, refuted bool) {
 	switch {
-	case refuted || since.After(now):
+	case refuted && !at.Before(*since):
 		*since = time.Time{}
-	case complete && since.IsZero():
-		*since = now
+	case establish && since.IsZero():
+		*since = at
 	}
 }
 
@@ -127,28 +136,37 @@ func (s State) fresh(now time.Time, t Timing) bool {
 	return !s.ParentAt.IsZero() && !s.ParentAt.After(now) && now.Sub(s.ParentAt) <= seconds(max(s.DSTTL, t.DSTTL))
 }
 
-// corrected detaches the state. A parent observation is usable for at most
-// one DS TTL. After that, every cache could hold a completely different set.
-// Use the previous bound before increasing it for a newly observed TTL.
-func (s State) corrected(o Observation, t Timing, ttl uint32) State {
+// corrected detaches the state and moves its present to the observation,
+// unless that is late: older than the present, or of an older clock epoch. A
+// parent observation is usable for at most one DS TTL. After that, every
+// cache could hold a completely different set. Use the previous bound before
+// increasing it for a newly observed TTL.
+func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 	s.Keys, s.Dropped = slices.Clone(s.Keys), slices.Clone(s.Dropped)
+	if o.Epoch < s.Epoch || o.Epoch == s.Epoch && o.Now.Before(s.ObservedAt) {
+		// What a late observation shows can only add to the risk.
+		s.DSTTL = ttl
+		return s, true
+	}
 	now := o.Now
-	age := now.Sub(s.ObservedAt)
 	longest := max(t.MaxTTL, ttl)
 	if len(s.Keys) > 0 {
 		longest = max(longest, s.Keys[0].DNSKEY.Hdr.Ttl)
 	}
-	reset := o.ClockReset || age < 0 || !s.ObservedAt.IsZero() && age > seconds(longest)
+	// Times of another epoch cannot be compared with now. Neither can
+	// times before a gap that no cache lifetime explains.
+	epoch := o.Epoch > s.Epoch
+	reset := epoch || !s.ObservedAt.IsZero() && now.Sub(s.ObservedAt) > seconds(longest)
 	stale := reset || !s.fresh(now, t)
 	if stale {
 		s.ParentAt, s.ConfirmedAt, s.CleanAt = time.Time{}, time.Time{}, time.Time{}
 	}
-	if reset || s.AppliedAt.After(now) {
+	if reset {
 		s.AppliedAt = time.Time{}
 	}
 	if !s.AdoptedUntil.IsZero() {
 		start := s.AdoptedUntil.Add(-seconds(s.DSTTL))
-		if reset || start.After(now) {
+		if reset {
 			start = now
 		}
 		s.AdoptedUntil = start.Add(seconds(ttl))
@@ -158,21 +176,21 @@ func (s State) corrected(o Observation, t Timing, ttl uint32) State {
 	}
 	for i := range s.Keys {
 		k := &s.Keys[i]
-		if stale || k.HeldFrom.After(now) {
+		if stale {
 			k.PresentAt, k.AbsentAt = time.Time{}, time.Time{}
 		}
 	}
 	for i := range s.Dropped {
 		d := &s.Dropped[i]
-		if o.ClockReset || age < 0 || d.ReplacedAt.After(now) || reset && s.ObservedAt.Sub(d.ReplacedAt) < seconds(longest) {
+		if epoch || reset && s.ObservedAt.Sub(d.ReplacedAt) < seconds(longest) {
 			d.ReplacedAt = time.Time{}
 		}
-		if stale || d.GoneAt.After(now) {
+		if stale {
 			d.GoneAt = time.Time{}
 		}
 	}
-	s.DSTTL, s.ObservedAt = ttl, now
-	return s
+	s.DSTTL, s.ObservedAt, s.Epoch = ttl, now, o.Epoch
+	return s, false
 }
 
 // compareDS separates proof (RFC 4035 section 5.2) from risk. A validator

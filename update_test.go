@@ -3,6 +3,8 @@ package authdns
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/djylb/authdns/dnssec"
@@ -177,5 +179,83 @@ func testPublishedPrerequisites(t *testing.T, mode dnssec.DenialMode, kinds []ui
 	input, rev, ok := s.ZoneInput(z.origin)
 	if !ok || rev != 2 || len(input.Records) != len(records) {
 		t.Fatal(rev, len(input.Records))
+	}
+	// The policy owns these apex RRsets: no update can add to, replace or
+	// delete them, nor store a record that a later policy would publish.
+	if mode != dnssec.NSEC {
+		return
+	}
+	removal, err := dnssec.DeleteSignals(z.origin, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []uint16{dns.TypeCDS, dns.TypeCDNSKEY, dns.TypeZONEMD} {
+		same := slices.IndexFunc(published, func(rr dns.RR) bool { return rr.Header().Rrtype == kind })
+		other := dns.RR(&dns.ZONEMD{Hdr: dns.RR_Header{Name: z.origin, Rrtype: kind, Class: dns.ClassINET, Ttl: 60}, Serial: 9, Scheme: 1, Hash: 1, Digest: strings.Repeat("00", 48)})
+		if i := slices.IndexFunc(removal, func(rr dns.RR) bool { return rr.Header().Rrtype == kind }); i >= 0 {
+			other = removal[i]
+		}
+		for name, change := range map[string]func(*dns.Msg){
+			"same":   func(m *dns.Msg) { m.Insert([]dns.RR{dns.Copy(published[same])}) },
+			"other":  func(m *dns.Msg) { m.Insert([]dns.RR{dns.Copy(other)}) },
+			"delete": func(m *dns.Msg) { m.RemoveRRset([]dns.RR{dns.Copy(other)}) },
+		} {
+			t.Run("generated/"+dns.TypeToString[kind]+"/"+name, func(t *testing.T) {
+				m := new(dns.Msg).SetUpdate(z.origin)
+				change(m)
+				r, code := parseUpdate(m)
+				if code != 0 {
+					t.Fatal(code)
+				}
+				if err := s.CommitUpdate(t.Context(), r); !errors.Is(err, UpdateError(dns.RcodeRefused)) {
+					t.Fatal(err)
+				}
+				if input, rev, _ := s.ZoneInput(z.origin); rev != 2 || len(input.Records) != len(records) {
+					t.Fatal("stored", rev, len(input.Records))
+				}
+			})
+		}
+	}
+	if err = s.Commit(t.Context(), 2, "", ZoneConfig{Origin: z.origin, Records: append(slices.Clone(records), removal[0])}); !errors.Is(err, ErrZone) {
+		t.Fatal("signal in the input of a signed zone", err)
+	}
+}
+
+func TestUpdatePrerequisiteOrder(t *testing.T) {
+	records := fixtureRecords(t)
+	origin := records[0].Header().Name
+	soa := dns.Copy(records[0]).(*dns.SOA)
+	soa.Serial += 5
+	m := new(dns.Msg).SetUpdate(origin)
+	m.Used([]dns.RR{soa})
+	m.NameNotUsed([]dns.RR{records[0]})
+	r, code := parseUpdate(m)
+	// RFC 2136 section 3.2.5 compares RRset values after all other checks.
+	if err := r.Check(records); code != 0 || !errors.Is(err, UpdateError(dns.RcodeYXDomain)) {
+		t.Fatal(code, err)
+	}
+	r.Prerequisites = r.Prerequisites[:1]
+	if err := r.Check(records); !errors.Is(err, UpdateError(dns.RcodeNXRrset)) {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateSerialSteps(t *testing.T) {
+	records := fixtureRecords(t)
+	origin := records[0].Header().Name
+	start := records[0].(*dns.SOA).Serial
+	step := func(serial uint32) dns.RR {
+		soa := dns.Copy(records[0]).(*dns.SOA)
+		soa.Serial = serial
+		return soa
+	}
+	r := UpdateRequest{Origin: origin, Changes: []dns.RR{step(start + 1<<30), step(start + 1<<31), step(start + 1<<31 - 1)}}
+	got, changed, err := r.Apply(records)
+	if err != nil || !changed {
+		t.Fatal(err, changed)
+	}
+	// The second step follows the first, but not the serial of the zone.
+	if serial := got[0].(*dns.SOA).Serial; serial != start+1<<31-1 || !transfer.SerialAfter(serial, start) {
+		t.Fatal(serial)
 	}
 }

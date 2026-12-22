@@ -1,6 +1,7 @@
 package authdns
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -25,7 +26,8 @@ type rrsets map[uint16][]dns.RR
 
 // ZoneConfig supplies all default records, including exactly one apex SOA and
 // at least one apex NS. Signer manages DNSKEY, RRSIG and the denial chain when
-// non-nil. Its CDS and CDNSKEY records, if any, replace those in Records.
+// non-nil. It is then the only source of apex CDS and CDNSKEY: Records that
+// contain them are refused.
 // ValidUntil is an optional hard lease deadline for the entire publication.
 // Externally signed key records also limit when the zone can be served.
 type ZoneConfig struct {
@@ -154,10 +156,11 @@ func compileZone(config ZoneConfig, keys, denial []dns.RR) (*Zone, error) {
 		z.maxHops = maxAliasHops
 	}
 	seen := make(map[rrkey]map[string]struct{})
-	signals := slices.ContainsFunc(keys, isSignal)
 	for i, record := range config.Records {
-		if signals && !rrcheck.IsNil(record) && isSignal(record) && dns.CanonicalName(record.Header().Name) == origin {
-			continue
+		// RFC 7344 section 4.1 wants CDS and CDNSKEY to agree with the keys
+		// in use, so a signer is their only source.
+		if config.Signer != nil && !rrcheck.IsNil(record) && isSignal(record) && dns.CanonicalName(record.Header().Name) == origin {
+			return nil, fmt.Errorf("record %d: %w: %w", i, ErrZone, errGenerated)
 		}
 		if err = z.add(record, false, seen); err != nil {
 			return nil, fmt.Errorf("record %d: %w", i, err)
@@ -223,6 +226,11 @@ func compileZone(config ZoneConfig, keys, denial []dns.RR) (*Zone, error) {
 	}
 	return z, nil
 }
+
+// errGenerated marks input that names an apex RRset which the publication
+// policy generates: CDS and CDNSKEY beside a signer, ZONEMD beside
+// SigningPolicy.ZoneMD.
+var errGenerated = errors.New("record type is generated")
 
 func isSignal(record dns.RR) bool {
 	kind := record.Header().Rrtype

@@ -918,3 +918,66 @@ func TestRefreshFromRunCallbacks(t *testing.T) {
 		})
 	}
 }
+
+func TestRepeatedRefreshFromPublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := timeshim.NewFake(time.Unix(1700000000, 0))
+		c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+			return positive(name, kind, 60, 1), nil
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var published int
+		var manual []error
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(ctx, time.Second, func(context.Context, Update) error {
+				published++
+				if published == 2 {
+					for range 3 {
+						_, err := c.Refresh(ctx)
+						manual = append(manual, err)
+					}
+				}
+				return nil
+			}, nil)
+		}()
+		synctest.Wait()
+		// The second and third request find two results of a family waiting
+		// for this callback.
+		if len(manual) != 3 || manual[0] != nil || !errors.Is(manual[1], ErrBusy) || !errors.Is(manual[2], ErrBusy) || published != 4 {
+			t.Fatal(manual, published)
+		}
+		if _, err := c.Refresh(ctx); err != nil {
+			t.Fatal("after the callback", err)
+		}
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || clock.Pending() != 0 || published != 6 {
+			t.Fatal(err, clock.Pending(), published)
+		}
+	})
+}
+
+func TestRefreshFromPublishAfterCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := timeshim.NewFake(time.Unix(1700000000, 0))
+		c := newCache(t, clock, LookupFunc(func(_ context.Context, name string, kind uint16) (*dns.Msg, error) {
+			return positive(name, kind, 60, 1), nil
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var manual error
+		err := c.Run(ctx, time.Second, func(running context.Context, _ Update) error {
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			// Only the end of Run can release this request.
+			_, manual = c.Refresh(context.WithoutCancel(running))
+			return nil
+		}, nil)
+		if !errors.Is(err, context.Canceled) || !errors.Is(manual, context.Canceled) || clock.Pending() != 0 {
+			t.Fatal(err, manual, clock.Pending())
+		}
+	})
+}

@@ -15,7 +15,7 @@ import (
 // the servers and the parent have. The coordinator also retains the highest issued step.
 func (m *zoneModel) restore(backup State) {
 	m.t.Helper()
-	o := Observation{Now: m.clock.Now()}
+	o := Observation{Now: m.clock.Now(), Epoch: m.epoch}
 	var keys []Key
 	for i := range m.servers {
 		n := &m.servers[i]
@@ -45,19 +45,21 @@ func (m *zoneModel) restore(backup State) {
 			m.t.Fatal("an outdated state continued", wait)
 		}
 	}
-	adopted, err := backup.Adopt(keys, o, m.timing)
+	adopted, _, err := backup.Adopt(keys, o, m.timing)
 	if err != nil {
 		m.t.Fatal(err)
 	}
 	if adopted.Step < o.Latest || adopted.Phase != Stable {
 		m.t.Fatalf("%+v", adopted)
 	}
-	m.checkTimes(adopted, o.Now)
+	m.checkTimes(adopted, adopted.ObservedAt)
 	m.adopt(adopted)
 }
 
-// misdate changes recorded times as if the clock had been far ahead.
+// misdate changes recorded times as if the clock had been far ahead and was
+// then corrected.
 func (m *zoneModel) misdate() {
+	m.epoch++
 	state := m.state
 	state.Keys = slices.Clone(state.Keys)
 	state.Dropped = slices.Clone(state.Dropped)
@@ -167,11 +169,15 @@ func TestStateHistory(t *testing.T) {
 			case parentChange:
 				m.changeParent()
 			case clockJump:
+				// One observation by a wrong clock, between two corrections.
 				o := m.observed
 				o.Now = o.Now.Add(24 * time.Hour)
 				if m.random.IntN(2) == 0 {
 					o.Now = m.clock.Now().Add(-24 * time.Hour)
 				}
+				m.epoch++
+				o.Epoch = m.epoch
+				m.epoch++
 				next, _ := advanceState(t, m.state, o, m.timing)
 				m.checkObservation(next, o)
 				m.adopt(next)
@@ -242,16 +248,15 @@ func TestAdopt(t *testing.T) {
 		parent []ParentServer
 		want   error
 	}{
-		"no keys":        {nil, heldBy(ds), ErrConfig},
 		"unknown parent": {keys, nil, ErrConfig},
 		"silent server":  {keys, append(heldBy(ds), ParentServer{}), ErrConfig},
 		"no signer":      {[]Key{ksk, idle}, heldBy(ds), ErrInactive},
 	} {
-		if _, err := (State{}).Adopt(tc.keys, Observation{Now: now, Parent: tc.parent}, timing); !errors.Is(err, tc.want) {
+		if _, _, err := (State{}).Adopt(tc.keys, Observation{Now: now, Parent: tc.parent}, timing); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, err := (State{Dropped: []DroppedKey{{DNSKEY: zsk.DNSKEY}}}).Adopt(keys, Observation{Now: now, Parent: heldBy(ds)}, timing); !errors.Is(err, ErrKey) {
+	if _, _, err := (State{Dropped: []DroppedKey{{DNSKEY: zsk.DNSKEY}}}).Adopt(keys, Observation{Now: now, Parent: heldBy(ds)}, timing); !errors.Is(err, ErrKey) {
 		t.Error("adopted a dropped key", err)
 	}
 	for _, tc := range []struct {
@@ -265,11 +270,11 @@ func TestAdopt(t *testing.T) {
 		{"not delegated", heldBy(nil, nil), 0, false},
 		{"unknown key", heldBy(foreign), 1, false},
 	} {
-		state, err := State{Step: 3}.Adopt(keys, Observation{Now: now, Latest: 12, Parent: tc.parent}, timing)
+		state, _, err := State{Step: 3}.Adopt(keys, Observation{Now: now, Latest: 12, Parent: tc.parent}, timing)
 		if err != nil || state.Step != 13 || state.Phase != Stable {
 			t.Fatal(tc.name, state.Phase, err)
 		}
-		if requested, dsErr := state.ParentDS(0); dsErr != nil || len(requested) != tc.requested || !state.Keys[0].HeldFrom.IsZero() || state.Keys[0].PresentAt.IsZero() == tc.present {
+		if requested, dsErr := state.ParentDS(0); dsErr != nil || len(requested) != tc.requested || !state.Keys[0].HeldFrom.IsZero() || !state.Keys[0].PresentAt.IsZero() {
 			t.Error(tc.name, requested, dsErr)
 		}
 		// The standby key can have signed data that is still cached.
@@ -277,7 +282,11 @@ func TestAdopt(t *testing.T) {
 		if err != nil || next.Phase != Introduced || !next.Full {
 			t.Error(tc.name, next.Phase, err)
 		}
-		state, wait := advanceState(t, state, Observation{Now: now, Applied: 13}, timing)
+		// The parent counts once the servers publish the adopted step.
+		state, wait := advanceState(t, state, Observation{Now: now, Applied: 13, Parent: tc.parent}, timing)
+		if state.Keys[0].PresentAt.IsZero() == tc.present {
+			t.Error(tc.name, state.Keys[0].PresentAt)
+		}
 		want := WaitParent
 		if tc.present || tc.requested == 0 {
 			want = WaitNothing
@@ -301,7 +310,7 @@ func TestAdoptWithdrawnDelegation(t *testing.T) {
 	now := time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC)
 	timing := Timing{MaxTTL: 300, DSTTL: 7200}
 	ksk, zsk, next := testKey(t, KeySigning), testKey(t, ZoneSigning), testKey(t, KeySigning)
-	adopted, err := State{}.Adopt([]Key{ksk, zsk}, Observation{Now: now, Parent: heldBy(nil)}, timing)
+	adopted, _, err := State{}.Adopt([]Key{ksk, zsk}, Observation{Now: now, Parent: heldBy(nil)}, timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +342,7 @@ func TestDropBeforeDelegation(t *testing.T) {
 	ksk, zsk, next := testKey(t, KeySigning), testKey(t, ZoneSigning), testKey(t, KeySigning)
 	idle := testKey(t, KeySigning)
 	parent := heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})
-	adopted, err := State{}.Adopt([]Key{ksk, zsk, idle}, Observation{Now: now, Parent: heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})}, timing)
+	adopted, _, err := State{}.Adopt([]Key{ksk, zsk, idle}, Observation{Now: now, Parent: heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})}, timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +364,7 @@ func TestDropBeforeDelegation(t *testing.T) {
 func TestDropKeepsDelegation(t *testing.T) {
 	now := time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC)
 	ksk, zsk, successor := testKey(t, KeySigning), testKey(t, ZoneSigning), testKey(t, KeySigning)
-	stable, err := State{}.Adopt([]Key{ksk, zsk}, Observation{Now: now, Parent: heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})}, Timing{})
+	stable, _, err := State{}.Adopt([]Key{ksk, zsk}, Observation{Now: now, Parent: heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})}, Timing{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +460,7 @@ func TestStateModelDetectsIgnoredContraryObservation(t *testing.T) {
 	first, second := m.key(dns.ED25519, Combined), m.key(dns.ED25519, Combined)
 	both := []dns.DS{*first.DNSKEY.ToDS(dns.SHA256), *second.DNSKEY.ToDS(dns.SHA256)}
 	o := Observation{Now: m.clock.Now(), Parent: heldBy(both, both)}
-	state, err := (State{}).Adopt([]Key{first, second}, o, m.timing)
+	state, _, err := (State{}).Adopt([]Key{first, second}, o, m.timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +520,7 @@ func TestStateUnverifiableDelegation(t *testing.T) {
 	unknown := ds
 	unknown.DigestType = 255
 	o := Observation{Now: m.clock.Now(), Parent: heldBy([]dns.DS{unknown})}
-	state, err := (State{}).Adopt([]Key{ksk, zsk, spare}, o, m.timing)
+	state, _, err := (State{}).Adopt([]Key{ksk, zsk, spare}, o, m.timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +532,7 @@ func TestStateUnverifiableDelegation(t *testing.T) {
 	for _, bad := range []Key{zsk, spare} {
 		extra := *bad.DNSKEY.ToDS(dns.SHA256)
 		o.Parent = heldBy([]dns.DS{ds, extra})
-		adopted, adoptErr := (State{}).Adopt([]Key{ksk, zsk, spare}, o, m.timing)
+		adopted, _, adoptErr := (State{}).Adopt([]Key{ksk, zsk, spare}, o, m.timing)
 		if adoptErr != nil {
 			t.Fatal(adoptErr)
 		}
@@ -569,7 +578,7 @@ func TestStateObservedSecondDelegation(t *testing.T) {
 	a, b := m.key(dns.ED25519, Combined), m.key(dns.ED25519, Combined)
 	ds := []dns.DS{*a.DNSKEY.ToDS(dns.SHA256), *b.DNSKEY.ToDS(dns.SHA256)}
 	o := Observation{Now: m.clock.Now(), Parent: heldBy(ds[:1])}
-	state, err := (State{}).Adopt([]Key{a, b}, o, m.timing)
+	state, _, err := (State{}).Adopt([]Key{a, b}, o, m.timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +600,7 @@ func TestStateTiming(t *testing.T) {
 	for _, timing := range []Timing{{KeySetValidity: -time.Hour}, {DSValidity: -time.Hour}} {
 		_, _, advanceErr := m.state.Advance(o, timing)
 		_, _, dropErr := m.state.Drop(c, o, timing)
-		_, adoptErr := m.state.Adopt([]Key{key}, o, timing)
+		_, _, adoptErr := m.state.Adopt([]Key{key}, o, timing)
 		_, exposureErr := m.state.Exposure(o.Now, timing)
 		for _, err := range []error{advanceErr, dropErr, adoptErr, exposureErr} {
 			if !errors.Is(err, ErrConfig) {
@@ -615,7 +624,7 @@ func TestDropOutOfOrder(t *testing.T) {
 	if err != nil || e.Parent != ParentFirst || !next.Dropped[0].GoneAt.IsZero() {
 		t.Fatal("a late denial replaced newer evidence", e, err)
 	}
-	m.checkTimes(next, late.Now)
+	m.checkTimes(next, next.ObservedAt)
 }
 
 // An explicit successor can also replace the only signer of a previously
@@ -626,7 +635,7 @@ func TestDropSuccessorBeforeDelegation(t *testing.T) {
 	zsk := m.key(dns.ED25519, ZoneSigning)
 	keys := []Key{first, m.key(dns.ED25519, KeySigning), zsk}
 	o := Observation{Now: m.clock.Now(), Parent: heldBy([]dns.DS{*first.DNSKEY.ToDS(dns.SHA256)})}
-	adopted, err := (State{}).Adopt(keys, o, m.timing)
+	adopted, _, err := (State{}).Adopt(keys, o, m.timing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +673,7 @@ func TestDropPendingRequestAfterDisable(t *testing.T) {
 	if err != nil || e.Parent != ParentFirst || !next.Dropped[0].GoneAt.IsZero() || e.MisuseUntil.Before(o.Now.Add(modelParent)) {
 		t.Fatal("counted a denial from before withdrawal", e, err)
 	}
-	o.Now, o.Parent = o.Now.Add(modelTick), heldBy(nil, nil)
+	o.Now, o.Applied, o.Parent = o.Now.Add(modelTick), next.Step, heldBy(nil, nil)
 	next, _ = advanceState(t, next, o, m.timing)
 	if next.Dropped[0].GoneAt != o.Now {
 		t.Fatal("missing confirmation after withdrawal")
@@ -707,13 +716,13 @@ func TestStateClockReset(t *testing.T) {
 	if wait.For != WaitCaches {
 		t.Fatal(wait)
 	}
-	o.Now, o.ClockReset = wait.Until, true
+	o.Now, o.Epoch = wait.Until, 1
 	s, wait = advanceState(t, s, o, m.timing)
 	if wait.For != WaitCaches || wait.Until != o.Now.Add(modelDSTTL*time.Second) {
 		t.Fatal("forward correction shortened wait", wait)
 	}
 	until, confirmed := wait.Until, s.ConfirmedAt
-	o.Now, o.ClockReset, o.Parent = o.Now.Add(modelTick), false, append(heldBy(nil), ParentServer{})
+	o.Now, o.Parent = o.Now.Add(modelTick), append(heldBy(nil), ParentServer{})
 	s, wait = advanceState(t, s, o, m.timing)
 	if wait.For != WaitCaches || wait.Until != until || s.ConfirmedAt != confirmed || s.ParentAt != confirmed || s.Keys[0].AbsentAt != confirmed {
 		t.Fatal("partial answer changed the cache wait", wait)

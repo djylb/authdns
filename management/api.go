@@ -239,6 +239,13 @@ func failure(w http.ResponseWriter, status int) {
 	w.WriteHeader(status)
 	respond(w, map[string]string{"error": http.StatusText(status)})
 }
+
+// explain answers with the text of an error that the client can act on.
+func explain(w http.ResponseWriter, status int, err error) {
+	w.WriteHeader(status)
+	respond(w, map[string]string{"error": err.Error()})
+}
+
 func respond(w http.ResponseWriter, v any) {
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		panic(http.ErrAbortHandler)

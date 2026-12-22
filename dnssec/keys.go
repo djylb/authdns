@@ -29,6 +29,8 @@ const (
 	ErrBusy Error = "dnssec: key change in progress"
 	// ErrOutdated indicates a State older than what a server publishes.
 	ErrOutdated Error = "dnssec: outdated key state"
+	// ErrFormat indicates a stored State of another format. See State.Adopt.
+	ErrFormat Error = "dnssec: stored key state of another format"
 	// ErrRRset indicates an invalid or mixed resource-record set.
 	ErrRRset Error = "dnssec: invalid RRset"
 	// ErrZone indicates invalid authoritative zone data.

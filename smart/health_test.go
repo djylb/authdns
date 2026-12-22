@@ -396,3 +396,28 @@ func TestUnusedQuorumBehindNewerConsumedReport(t *testing.T) {
 		t.Fatalf("first %+v, second %+v", first, second)
 	}
 }
+
+func TestStateWithoutConsumedDoesNotRecount(t *testing.T) {
+	a := Aggregation{
+		Reporters: []Reporter{{ID: 2, Generation: 1, Source: Peer}, {ID: 3, Generation: 1, Source: External}},
+		MaxAge:    30_000, Merge: DefaultMergePolicy(), Health: DefaultHealthPolicy(),
+	}
+	var frame HealthFrame
+	for i, want := range []uint16{0, 1, 1, 1, 2} {
+		at := int64(1000 + 5000*i)
+		next, err := frame.Advance(7, at, a, observation(uint64(2+i%2), uint64(1+i/2), at, Down))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := next.Targets[7]
+		if h.Failures != want {
+			t.Fatalf("at %d: want %d samples, got %+v", at, want, h)
+		}
+		if i == 1 {
+			// As a state that was stored before Consumed existed.
+			h.Consumed = nil
+			next.Targets[7] = h
+		}
+		frame = next
+	}
+}

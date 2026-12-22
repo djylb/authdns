@@ -2,6 +2,7 @@ package authdns
 
 import (
 	"crypto/sha512"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -70,7 +71,7 @@ func digestInput(origin string, records []dns.RR, algorithms []uint8) ([]dns.RR,
 				return nil, err
 			}
 			if name == origin {
-				return nil, ErrZone
+				return nil, fmt.Errorf("%w: %w", ErrZone, errGenerated)
 			}
 		}
 		input = append(input, rr)

@@ -2,6 +2,7 @@ package dnssec
 
 import (
 	"crypto"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"time"
@@ -73,6 +74,12 @@ type StateKey struct {
 	// Anchored reports that the parent or a cache might name this key.
 	// A request or a possible match on any known server creates this risk.
 	Anchored bool `json:"anchored"`
+	// Delegated reports that the parent may have held a DS record for this
+	// key at any time. Its signature can outlive the record in caches.
+	Delegated bool `json:"delegated"`
+	// Known reports that every cached DNSKEY RRset has this key in its
+	// present role.
+	Known bool `json:"known"`
 	// Cached describes the data that caches may hold.
 	Cached CacheState `json:"cached"`
 }
@@ -94,7 +101,9 @@ type StateKey struct {
 //
 // A State restored from a backup can be older than what the servers publish. It
 // must go through Adopt before anything else: a step number alone does not show
-// that two histories have parted.
+// that two histories have parted. A State is stored as JSON with its format
+// number. One of another format cannot be read, and its zone is taken over
+// with Adopt on the zero State.
 //
 // Invariants for a single history, with complete server lists, synchronized
 // observations and TTL bounds covering all answers still in circulation:
@@ -103,15 +112,17 @@ type StateKey struct {
 //     validates, except during a failure window reported by Drop. An outside
 //     change at the parent must itself preserve a validation path.
 //   - I2. Only Drop can remove a key while a DS may still depend on it.
-//   - I3. Event times never exceed the observation time. A clock reset
-//     restarts outstanding waits, without requiring time to run backwards.
+//   - I3. Event times never exceed the latest observation time, which never
+//     moves back. An older observation can end a confirmation and cannot
+//     start one. A new clock epoch restarts all waits.
 //   - I4. Equal steps have identical SignerKeys, ParentDS and Signals.
 //   - I5. Once the servers and parent follow the publication, every change
 //     finishes if complete parent observations recur within one DS TTL,
 //     even with missing answers between them.
 type State struct {
-	// ObservedAt is the last observation. ParentAt is the last complete
-	// observation of all parent servers.
+	// ObservedAt is the latest Observation.Now of the clock epoch. It is the
+	// present for all waits. ParentAt is the last complete observation of
+	// all parent servers.
 	ObservedAt time.Time `json:"observedAt"`
 	ParentAt   time.Time `json:"parentAt"`
 	// CleanAt starts the wait for the last unverifiable DS to expire.
@@ -130,6 +141,8 @@ type State struct {
 	AdoptedUntil time.Time `json:"adoptedUntil"`
 	// Step increases whenever the published keys or signals change.
 	Step uint64 `json:"step"`
+	// Epoch is the highest Observation.Epoch.
+	Epoch uint64 `json:"epoch"`
 	// DSTTL is the largest DS TTL that applied since the zone was signed.
 	DSTTL uint32 `json:"dsTtl"`
 	Phase Phase  `json:"phase"`
@@ -148,21 +161,28 @@ type ParentServer struct {
 	Known bool
 }
 
-// Observation is what the coordinator currently knows.
+// Observation is what an observer found at one moment. Observations can be
+// reported late, repeatedly and in any order.
 type Observation struct {
-	// Now must come from a synchronized clock. Use fresh observations.
-	// When correcting a slow clock, set ClockReset. Otherwise a forward
-	// adjustment can count as elapsed time and allow key withdrawal
-	// while resolvers still cache records that depend on the key.
+	// Now is when the answers were collected, by a synchronized clock, not
+	// when they are reported. The latest Now is the present of the State. An
+	// observation with an earlier Now is late: it can end a confirmation
+	// that it contradicts, and starts none.
 	Now time.Time
-	// ClockReset reports a discontinuity in Now. Backward jumps and gaps
-	// longer than all cache lifetimes are also detected automatically.
-	// A smaller forward adjustment is indistinguishable from elapsed time.
-	ClockReset bool
+	// Epoch counts the corrections of the clock that gives Now. Increase it
+	// with every correction, in either direction. A higher epoch restarts all
+	// waits, and observations of a lower one are late. Without it a clock
+	// that was set forward counts as elapsed time and can allow the
+	// withdrawal of a key that caches still depend on, and one that was set
+	// back makes all observations late until it has caught up. A gap longer
+	// than all cache lifetimes restarts the waits by itself.
+	Epoch uint64
 	// Parent lists every server of the parent zone, also those that did not
-	// answer. Only a complete set of known answers can start or refresh a
-	// confirmation. A single known answer can refute one. Missing answers
-	// and an empty list leave unexpired confirmations unchanged.
+	// answer. Only a complete set of known answers, taken while every
+	// answering server publishes the current step, can start or refresh a
+	// confirmation: before, the parent can still follow an older request. A
+	// single known answer can refute one. Missing answers and an empty list
+	// leave unexpired confirmations unchanged.
 	Parent []ParentServer
 	// Applied is the lowest State.Step that any answering server publishes,
 	// including secondaries. Omit a server only when it can no longer answer. One
@@ -359,8 +379,38 @@ func (s State) Advance(o Observation, t Timing) (State, Wait, error) {
 	if o.latest() > s.Step {
 		return next, Wait{For: WaitAdopt}, nil
 	}
-	next, wait := next.advance(o.Now, t)
+	next, wait := next.advance(next.ObservedAt, t)
 	return s.publish(next), wait, nil
+}
+
+// stateFormat is the number of the stored form. It changes whenever a
+// State of the previous form would be read with another meaning.
+const stateFormat = 1
+
+type storedState State
+
+// MarshalJSON stores the State with its format number.
+func (s State) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Format int `json:"format"`
+		storedState
+	}{stateFormat, storedState(s)})
+}
+
+// UnmarshalJSON reads a stored State. It returns ErrFormat for another format.
+func (s *State) UnmarshalJSON(data []byte) error {
+	stored := struct {
+		Format *int `json:"format"`
+		*storedState
+	}{storedState: (*storedState)(s)}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	if stored.Format == nil || *stored.Format != stateFormat {
+		*s = State{}
+		return ErrFormat
+	}
+	return nil
 }
 
 func (s State) advance(now time.Time, t Timing) (State, Wait) {
@@ -450,6 +500,14 @@ func (s State) publish(next State) State {
 	}) {
 		next.Step++
 		next.AppliedAt = time.Time{}
+		// Cached key sets lack a new key and the signatures of a new role.
+		next.Keys = slices.Clone(next.Keys)
+		for i := range next.Keys {
+			k := &next.Keys[i]
+			if !slices.ContainsFunc(s.Keys, func(old StateKey) bool { return old.DNSKEY == k.DNSKEY && old.Active == k.Active }) {
+				k.Known = false
+			}
+		}
 	}
 	return next
 }
@@ -467,7 +525,7 @@ func (s State) enter(phase Phase) State {
 			k.Requested = k.Target && k.eligible()
 		}
 		if s.requests(*k) {
-			k.Anchored = true
+			k.Anchored, k.Delegated = true, true
 			k.AbsentAt = time.Time{}
 		} else {
 			k.PresentAt, k.HeldFrom = time.Time{}, time.Time{}

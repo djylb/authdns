@@ -305,7 +305,8 @@ type HealthState struct {
 	Successes         uint16
 	RemoteFailure     bool
 	// Consumed maps observer IDs to counted reports. Persist it with the
-	// collector's accepted reports and treat it as immutable.
+	// collector's accepted reports and treat it as immutable. A state that
+	// was stored without it does not count the reports of the next evidence.
 	Consumed map[uint64]ReportVersion
 }
 
@@ -340,6 +341,16 @@ func NextHealth(previous HealthState, sample Evidence, now int64, p HealthPolicy
 	// sample time. Strengthen the recovery requirement even between samples.
 	if next.State == Down && sample.State == Down && !sample.SelfOnly {
 		next.RemoteFailure = true
+	}
+	// A state that counted samples without recording their reports, as one
+	// stored without Consumed, cannot tell which of them it counted. It takes
+	// all present reports as counted and waits for new ones.
+	if previous.Consumed == nil && previous.LastSampleAt != 0 && sample.quorum != 0 {
+		next.Consumed = make(map[uint64]ReportVersion, len(sample.support))
+		for _, r := range sample.support {
+			next.Consumed[r.ReporterID] = ReportVersion{Generation: r.Generation, Sequence: r.Sequence}
+		}
+		return next, nil
 	}
 	votes := sample.selectQuorum(previous.Consumed)
 	if len(votes) != sample.quorum || sample.Until <= now {

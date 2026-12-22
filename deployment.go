@@ -13,7 +13,7 @@ import (
 // A closed channel ends the watch.
 func (s *Server) Watch(ctx context.Context, source CatalogSource, changes <-chan struct{}, onError func(error)) error {
 	if (s.db == nil) == (source == nil) || changes == nil {
-		return ErrZone
+		return ErrConfig
 	}
 	for ctx.Err() == nil {
 		var err error
@@ -53,9 +53,11 @@ type Anycast struct {
 
 // RunAnycast reconciles route state, starting withdrawn and withdrawing on
 // cancellation or failure. Margin must cover polling and callback delays.
+// Set, Probe, Origins and positive Interval and Timeout are required, and
+// Timeout can be at most half of Margin less Interval.
 func (s *Server) RunAnycast(ctx context.Context, a Anycast) (err error) {
 	if a.Set == nil || a.Probe == nil || len(a.Origins) == 0 || a.Interval <= 0 || a.Timeout <= 0 || a.Margin < a.Interval || a.Timeout > (a.Margin-a.Interval)/2 {
-		return ErrZone
+		return ErrConfig
 	}
 	set := func(parent context.Context, state bool) error {
 		bounded, cancel := context.WithTimeout(parent, a.Timeout)

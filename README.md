@@ -127,8 +127,8 @@ listener whose address hides the port, enforce the port rules at bind time.
 Use `errors.Is(err, authdns.ErrConfig)` to diagnose configuration errors.
 
 A zero option selects its default unless the option says that it must be set.
-A negative value removes a bound or turns a feature off where the option says
-so, and is a configuration error elsewhere.
+A negative value removes a bound or turns a feature off, as the option says,
+and is a configuration error elsewhere.
 
 ## Capabilities
 
@@ -252,16 +252,30 @@ servers are seen again within one DS TTL. A DS record with an unknown digest
 type, or one that names a key which is not a key-signing key, confirms nothing
 and holds back every withdrawal until the parent has dropped it. `Wait` tells
 what is missing. Pass its `Until` as `Config.NextChange` to have `RefreshAt`
-include it. Set `Observation.ClockReset` after the coordinator's clock was
-stepped. `Advance` and `Exposure` return `ErrConfig` for a negative `Timing`.
+include it. `Advance` and `Exposure` return `ErrConfig` for a negative `Timing`.
+
+Set `Observation.Now` to the time at which the answers were collected.
+Observations may arrive late, twice and in any order: one that is older than
+the newest can end a confirmation and starts none. Parent answers start a
+confirmation only when every answering server publishes the current step.
+Whenever the observer's clock is corrected, in either direction, increase
+`Observation.Epoch`, which restarts all waits.
 
 If secondaries transfer the zone, publish each step with a new SOA serial. A
 secondary publishes the step once it serves that serial.
 
 Use `State.Adopt` with the published keys and the DS records at the parent to
 take over a zone that is already signed, or after restoring a state from a
-backup. `Advance` answers `WaitAdopt` and `Drop` returns `ErrOutdated` when a
-server publishes a later step than the state.
+backup, also when no server signs any more. `Advance` answers `WaitAdopt` and
+`Drop` returns `ErrOutdated` when a server publishes a later step than the
+state. `Adopt` always takes a new step. It cannot see the past of the keys, so
+it assumes that each of them may have signed data, may be missing from cached
+key sets and may have had a DS record. `Takeover.Behind` counts the steps that
+the servers published after the adopted state. Keys that `Drop` removed during
+those steps are no longer on record: keep them out of use yourself until the
+`MisuseUntil` that `Drop` returned. A stored state carries a format number. One
+of another format is refused with `dnssec.ErrFormat`: adopt the zone from the
+zero `State`.
 
 If somebody else may hold a key, call `State.Drop` in any phase. The key stops
 signing and leaves the key set in the next step, and its successor takes over
@@ -280,10 +294,12 @@ POST `/v1/signing/{origin}`. A POST contains one of these, with public keys only
 - `drop` with the `dnskey` of each compromised key and its `successor`, best
   together with an `observation`
 - `adopt` with all published keys and their present roles, including `standby`,
-  together with an `observation`
+  or an empty list for a zone that is no longer signed, together with an
+  `observation`. The answer has `behind`
 - `observation` alone to advance the change: the lowest step as `applied`, the
-  highest as `latest`, and for each `parent` server its `ds` records and whether
-  they are `known`
+  highest as `latest`, for each `parent` server its `ds` records and whether
+  they are `known`, the time `at` which this was collected, and the `epoch`
+  of the observer's clock
 
 The answer shows the step, the keys, the DS records for the parent and, where
 they apply, the wait and the exposure. `SigningOptions.Changed` tells your
@@ -325,6 +341,11 @@ An expired zone stops answering and transferring while other zones remain
 available. Start `RunSigner` or call `Resign` on the writer, then `Sync` on
 replicas. Keep the trust anchors needed to verify stored publications.
 
+A signer is the only source of apex CDS and CDNSKEY: pass them as
+`dnssec.Config.Signals` or let `dnssec.State` publish them. A signed zone
+refuses them in its input, and a dynamic update that names them or the
+generated ZONEMD is answered REFUSED.
+
 Choose one owner for apex ZONEMD. Set `SigningPolicy.ZoneMD` for automatic
 digests and omit ZONEMD from the input. This also covers re-signing and
 dynamic updates. For unsigned zones or complete pre-signed imports, you can
@@ -337,7 +358,8 @@ changes. Publication checks all supported digests. The standalone
 `Config.Limits` bounds UDP queries and response bytes for the server and for
 each source prefix. `Config.RRL` additionally bounds equal responses and is off
 until you set `Responses`. Replace them on a running server with `SetLimits` and
-`SetRRL`. A negative value removes a limit. If your transport already limits
+`SetRRL`. A negative value removes a limit; for `Slip` and the reserved
+service slots it turns the feature off. If your transport already limits
 queries, set `QueriesPerSecond`, `PerPrefix` and `BytesPerSecond` to -1, which
 also skips the accounting.
 

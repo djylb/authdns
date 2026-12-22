@@ -91,10 +91,10 @@ func TestSigning(t *testing.T) {
 	}
 	present := &SigningObservation{Latest: 40, Parent: []SigningParent{{Known: true, DS: document.Parent}}}
 	post(SigningRequest{Drop: []SigningDrop{{DNSKEY: second.DNSKEY}}, Observation: present}, http.StatusConflict)
-	post(SigningRequest{Adopt: []SigningKey{second}}, http.StatusBadRequest)
+	post(SigningRequest{Adopt: &[]SigningKey{second}}, http.StatusBadRequest)
 	old := key("example.")
 	old.Role = "standby"
-	post(SigningRequest{Adopt: []SigningKey{second, old}, Observation: present}, http.StatusOK)
+	post(SigningRequest{Adopt: &[]SigningKey{second, old}, Observation: present}, http.StatusOK)
 	if document.Step != 41 || document.Phase != "stable" || len(document.Keys) != 2 || !document.Keys[1].Leaving || len(document.Parent) != 1 {
 		t.Fatalf("%+v", document)
 	}
@@ -157,7 +157,7 @@ func TestSigningPublication(t *testing.T) {
 		return document
 	}
 	o := &SigningObservation{Parent: []SigningParent{{Known: true, DS: []string{a, z}}}}
-	adopt := SigningRequest{Adopt: []SigningKey{ksk, spare, zsk}, Observation: o}
+	adopt := SigningRequest{Adopt: &[]SigningKey{ksk, spare, zsk}, Observation: o}
 	first := post(adopt, http.StatusOK)
 	if len(first.Parent) != 1 || len(first.Signals) != 2 || len(published) != 1 {
 		t.Fatal(first, published)
@@ -178,5 +178,43 @@ func TestSigningPublication(t *testing.T) {
 	after, _ := call(http.MethodGet, "", "", http.StatusOK)
 	if before != after || len(published) != 2 {
 		t.Fatal("unencodable response committed", before, after, published)
+	}
+}
+
+// A stored state of another format is neither shown nor continued. An
+// adoption replaces it, also for a zone that is no longer signed.
+func TestSigningOtherFormat(t *testing.T) {
+	id := signing + "/example."
+	registry := &memory{data: map[string][]byte{id: []byte(`{"step":7,"keys":[]}`)}, versions: map[string]uint64{id: 1}}
+	handler, err := New(t.Context(), Options{Server: authdns.New(authdns.Config{}), Registry: registry, Authorize: func(*http.Request) string { return "writer" }, Signing: &SigningOptions{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = SigningState(t.Context(), registry, "example."); !errors.Is(err, dnssec.ErrFormat) {
+		t.Fatal(err)
+	}
+	call := caller(t, handler, "/v1/signing/example.")
+	tag, _ := call(http.MethodGet, "", "", http.StatusConflict)
+	o := &SigningObservation{Latest: 9, Parent: []SigningParent{{Known: true}}, At: time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC)}
+	post := func(request SigningRequest, status int) string {
+		t.Helper()
+		raw, marshalErr := json.Marshal(request)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		_, answer := call(http.MethodPost, tag, string(raw), status)
+		return answer
+	}
+	post(SigningRequest{Observation: o}, http.StatusConflict)
+	var document Signing
+	if err = json.Unmarshal([]byte(post(SigningRequest{Adopt: &[]SigningKey{}, Observation: o}, http.StatusOK)), &document); err != nil {
+		t.Fatal(err)
+	}
+	if document.Step != 10 || document.Behind != 9 || len(document.Keys) != 0 {
+		t.Fatalf("%+v", document)
+	}
+	state, _, err := SigningState(t.Context(), registry, "example.")
+	if err != nil || state.Step != 10 || !state.ObservedAt.Equal(o.At) {
+		t.Fatal(state, err)
 	}
 }

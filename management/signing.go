@@ -41,6 +41,8 @@ type Signing struct {
 	// Signals lists the CDS and CDNSKEY records of this step.
 	Signals []string `json:"signals"`
 	Step    uint64   `json:"step"`
+	// Behind is dnssec.Takeover.Behind in the answer to an adoption.
+	Behind uint64 `json:"behind,omitempty"`
 }
 
 // SigningKey is one published key.
@@ -77,9 +79,10 @@ type SigningRequest struct {
 	Drop    []SigningDrop `json:"drop,omitempty"`
 	Disable bool          `json:"disable,omitempty"`
 	// Adopt takes over a zone that is already signed, or replaces an outdated
-	// state. It lists all published keys with their present roles, including
-	// "standby", and needs an observation. See dnssec.State.Adopt.
-	Adopt []SigningKey `json:"adopt,omitempty"`
+	// or unreadable state. It lists all published keys with their present
+	// roles, including "standby", and is empty if no server signs any more. It
+	// needs an observation. See dnssec.State.Adopt.
+	Adopt *[]SigningKey `json:"adopt,omitempty"`
 }
 
 // SigningDrop is the JSON form of dnssec.Compromise.
@@ -91,8 +94,12 @@ type SigningDrop struct {
 
 // SigningObservation is the JSON form of dnssec.Observation.
 type SigningObservation struct {
-	// ClockReset reports a discontinuity in the coordinator clock.
-	ClockReset bool `json:"clockReset,omitempty"`
+	// At is when the observer collected the answers. Reports can arrive in
+	// any order. Without it the time of the request counts, which is right
+	// only for an observer that reports at once and one report at a time.
+	At time.Time `json:"at,omitzero"`
+	// Epoch counts the corrections of the clock that gives At.
+	Epoch uint64 `json:"epoch,omitempty"`
 	// Parent has one entry for each server of the parent zone.
 	Parent []SigningParent `json:"parent,omitempty"`
 	// Applied is the lowest step that any answering server publishes.
@@ -125,7 +132,9 @@ func SigningState(ctx context.Context, registry Registry, origin string) (dnssec
 
 func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 	state, revision, err := SigningState(r.Context(), a.Registry, name)
-	if err != nil {
+	// A state of another format can only be replaced by an adoption.
+	unreadable := errors.Is(err, dnssec.ErrFormat)
+	if err != nil && !unreadable {
 		failure(w, http.StatusInternalServerError)
 		return
 	}
@@ -133,12 +142,16 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	now := a.Clock.Now()
+	if unreadable && r.Method == http.MethodGet {
+		explain(w, http.StatusConflict, err)
+		return
+	}
 	if r.Method == http.MethodGet {
 		if revision == 0 {
 			failure(w, http.StatusNotFound)
 			return
 		}
-		body, buildErr := signingDocument(state, now, a.Signing.Timing, nil)
+		body, buildErr := signingDocument(state, now, a.Signing.Timing, nil, 0)
 		if buildErr != nil {
 			failure(w, http.StatusInternalServerError)
 			return
@@ -151,17 +164,23 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 		failure(w, http.StatusBadRequest)
 		return
 	}
-	next, wait, err := request.apply(state, name, now, a.Signing.Timing)
+	var next dnssec.State
+	var wait *SigningWait
+	var takeover dnssec.Takeover
+	if unreadable && request.Adopt == nil {
+		err = dnssec.ErrFormat
+	} else {
+		next, wait, takeover, err = request.apply(state, name, now, a.Signing.Timing)
+	}
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, dnssec.ErrBusy) || errors.Is(err, dnssec.ErrOutdated) {
+		if errors.Is(err, dnssec.ErrBusy) || errors.Is(err, dnssec.ErrOutdated) || errors.Is(err, dnssec.ErrFormat) {
 			status = http.StatusConflict
 		}
-		w.WriteHeader(status)
-		respond(w, map[string]string{"error": err.Error()})
+		explain(w, status, err)
 		return
 	}
-	body, err := signingDocument(next, now, a.Signing.Timing, wait)
+	body, err := signingDocument(next, now, a.Signing.Timing, wait, takeover.Behind)
 	if err != nil {
 		failure(w, http.StatusInternalServerError)
 		return
@@ -181,12 +200,12 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 	respond(w, body)
 }
 
-func signingDocument(state dnssec.State, now time.Time, timing dnssec.Timing, wait *SigningWait) (json.RawMessage, error) {
+func signingDocument(state dnssec.State, now time.Time, timing dnssec.Timing, wait *SigningWait, behind uint64) (json.RawMessage, error) {
 	body, err := describe(state, now, timing)
 	if err != nil {
 		return nil, err
 	}
-	body.Wait = wait
+	body.Wait, body.Behind = wait, behind
 	return json.Marshal(body)
 }
 
@@ -220,17 +239,21 @@ func describe(state dnssec.State, now time.Time, timing dnssec.Timing) (Signing,
 	return body, nil
 }
 
-func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, timing dnssec.Timing) (dnssec.State, *SigningWait, error) {
+func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, timing dnssec.Timing) (dnssec.State, *SigningWait, dnssec.Takeover, error) {
+	var none dnssec.Takeover
 	observation := dnssec.Observation{Now: now}
 	if q.Observation != nil {
-		observation.ClockReset = q.Observation.ClockReset
+		if !q.Observation.At.IsZero() {
+			observation.Now = q.Observation.At
+		}
+		observation.Epoch = q.Observation.Epoch
 		observation.Applied, observation.Latest = q.Observation.Applied, q.Observation.Latest
 		for _, server := range q.Observation.Parent {
 			records := make([]dns.DS, len(server.DS))
 			for i, text := range server.DS {
 				record, err := parseRecord[*dns.DS](text, origin)
 				if err != nil {
-					return state, nil, err
+					return state, nil, none, err
 				}
 				records[i] = *record
 			}
@@ -238,54 +261,54 @@ func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, 
 		}
 	}
 	asked := 0
-	for _, present := range []bool{len(q.Change) != 0, len(q.Drop) != 0, len(q.Adopt) != 0, q.Disable} {
+	for _, present := range []bool{len(q.Change) != 0, len(q.Drop) != 0, q.Adopt != nil, q.Disable} {
 		if present {
 			asked++
 		}
 	}
 	switch {
-	case asked > 1 || asked == 0 && q.Observation == nil || q.Observation != nil && asked == 1 && len(q.Drop)+len(q.Adopt) == 0 || q.Observation == nil && len(q.Adopt) != 0:
-		return state, nil, fmt.Errorf("%w: expected one of change, disable, drop with an optional observation, adopt with an observation, or an observation", authdns.ErrConfig)
+	case asked > 1 || asked == 0 && q.Observation == nil || q.Observation != nil && asked == 1 && len(q.Drop) == 0 && q.Adopt == nil || q.Observation == nil && q.Adopt != nil:
+		return state, nil, none, fmt.Errorf("%w: expected one of change, disable, drop with an optional observation, adopt with an observation, or an observation", authdns.ErrConfig)
 	case len(q.Change) != 0:
 		keys, err := parseKeys(q.Change, origin)
 		if err != nil {
-			return state, nil, err
+			return state, nil, none, err
 		}
 		next, err := state.Change(keys)
-		return next, nil, err
-	case len(q.Adopt) != 0:
-		keys, err := parseKeys(q.Adopt, origin)
+		return next, nil, none, err
+	case q.Adopt != nil:
+		keys, err := parseKeys(*q.Adopt, origin)
 		if err != nil {
-			return state, nil, err
+			return state, nil, none, err
 		}
-		next, err := state.Adopt(keys, observation, timing)
-		return next, nil, err
+		next, takeover, err := state.Adopt(keys, observation, timing)
+		return next, nil, takeover, err
 	case q.Disable:
-		return state.Disable(), nil, nil
+		return state.Disable(), nil, none, nil
 	case len(q.Drop) != 0:
 		compromised := make([]dnssec.Compromise, len(q.Drop))
 		for i, item := range q.Drop {
 			record, err := parseRecord[*dns.DNSKEY](item.DNSKEY, origin)
 			if err != nil {
-				return state, nil, err
+				return state, nil, none, err
 			}
 			compromised[i] = dnssec.Compromise{Key: *record, KeySetsUntil: item.KeySetsUntil}
 			if item.Successor != nil {
 				successor, err := item.Successor.parse(origin)
 				if err != nil {
-					return state, nil, err
+					return state, nil, none, err
 				}
 				compromised[i].Successor = &successor
 			}
 		}
 		next, _, err := state.Drop(compromised, observation, timing)
-		return next, nil, err
+		return next, nil, none, err
 	default:
 		next, wait, err := state.Advance(observation, timing)
 		if err != nil {
-			return state, nil, err
+			return state, nil, none, err
 		}
-		return next, &SigningWait{For: wait.For.String(), Until: wait.Until}, nil
+		return next, &SigningWait{For: wait.For.String(), Until: wait.Until}, none, nil
 	}
 }
 

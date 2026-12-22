@@ -1,0 +1,418 @@
+package dnssec
+
+import (
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// stamp marks an observation with the clock that took it.
+func (w *world) stamp(s worldSample) Observation {
+	o := s.o
+	o.Epoch = s.epoch
+	if s.epoch > w.reported || s.epoch == w.reported && o.Now.After(w.newest) {
+		w.reported, w.newest = s.epoch, o.Now
+	}
+	return o
+}
+
+func adoptState(s State, keys []Key, o Observation, t Timing) (State, uint64, error) {
+	next, takeover, err := s.Adopt(keys, o, t)
+	return next, takeover.Behind, err
+}
+
+func caseConfig(tick time.Duration, dsTTL uint32) worldConfig {
+	return worldConfig{tick: tick, keyTTL: 100, dataTTL: 300, dsTTL: dsTTL, keySets: 500 * time.Second, dsValid: 1400 * time.Second}
+}
+
+func delegation(keys ...Key) []dns.DS {
+	ds := make([]dns.DS, len(keys))
+	for i := range keys {
+		ds[i] = *keys[i].DNSKEY.ToDS(dns.SHA256)
+	}
+	return ds
+}
+
+// Observations that arrive late cannot make an older moment the present
+// one: the parent still had the DS records after the denials that arrive later.
+func TestWorldLateObservations(t *testing.T) {
+	w := newWorld(t, 1, caseConfig(time.Second, 10))
+	first, second := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+	w.mustChange(first, second, w.key(dns.ED25519, ZoneSigning))
+	w.settle()
+	held := delegation(first, second)
+	w.manual = true
+	w.disable()
+	w.follow()
+	start := w.now
+	for elapsed := 1; elapsed <= 33; elapsed++ {
+		// The parent removes the records, takes them back from an older
+		// request and removes them again.
+		switch elapsed {
+		case 21, 32:
+			w.hold(nil)
+		case 28:
+			w.hold(held)
+		}
+		w.tick()
+	}
+	for _, elapsed := range []int{30, 22, 23, 33} {
+		w.observe(w.at(start, time.Duration(elapsed)*time.Second))
+	}
+	w.follow()
+	w.run(15 * time.Second)
+	w.manual = false
+	w.settle()
+}
+
+// While one server still publishes the request for a DS record, the parent
+// can follow it after a denial was seen. A denial from that time does not
+// start the wait for the withdrawal.
+func TestWorldParentFollowsOlderRequest(t *testing.T) {
+	w := newWorld(t, 8, caseConfig(time.Second, 10))
+	w.manual = true
+	key := w.key(dns.ED25519, Combined)
+	w.mustChange(key)
+	for range 2000 {
+		if len(w.steps[w.head].ds) != 0 {
+			break
+		}
+		w.follow()
+		w.tick()
+		w.observe(w.sample())
+	}
+	if len(w.steps[w.head].ds) == 0 {
+		t.Fatal("no DS record requested")
+	}
+	// Only one server has the request when signing is turned off again.
+	w.servers[0].step = w.head
+	w.disable()
+	w.tick()
+	w.observe(w.sample())
+	w.hold(delegation(key))
+	w.run(2 * time.Second)
+	w.follow()
+	w.run(2 * time.Second)
+	w.hold(nil)
+	// One DS TTL after the first denial.
+	w.run(6 * time.Second)
+	w.observe(w.sample())
+	w.follow()
+	w.run(8 * time.Second)
+	w.manual = false
+	w.settle()
+}
+
+// An adopted zone has a history that its keys do not show. A second
+// key-signing key with a DS record is no replacement for a dropped one while
+// caches hold key sets without it, or data that the dropped key signed in
+// another role.
+func TestWorldAdoptedStandby(t *testing.T) {
+	for _, former := range []Role{KeySigning, Combined} {
+		t.Run(former.String(), func(t *testing.T) {
+			w := newWorld(t, 2, caseConfig(time.Second, 10))
+			w.manual = true
+			first, second := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+			data := w.key(dns.ED25519, ZoneSigning)
+			was, idle := first, data
+			was.Role, idle.Role = former, Standby
+			// The previous operator of the zone.
+			if former == Combined {
+				w.foreign(delegation(first), was)
+			} else {
+				w.foreign(delegation(first), first, data)
+			}
+			w.follow()
+			w.hold(delegation(first))
+			w.run(400 * time.Second)
+			if former == Combined {
+				w.foreign(delegation(first, second), was, second, idle)
+				w.follow()
+				w.hold(delegation(first, second))
+				w.run(150 * time.Second)
+			}
+			w.foreign(delegation(first, second), first, second, data)
+			w.follow()
+			w.hold(delegation(first, second))
+			w.run(2 * time.Second)
+			if _, err := w.adopt(nil); err != nil {
+				t.Fatal(err)
+			}
+			w.manual, w.lag = false, 0
+			w.run(12 * time.Second)
+			if err := w.drop(first.DNSKEY, nil); err != nil {
+				t.Fatal(err)
+			}
+			w.run(600 * time.Second)
+			w.settle()
+		})
+	}
+}
+
+// A DS record that left the caches can still be replayed while the
+// signature of the parent is valid.
+func TestWorldWithdrawnDelegationStaysReplayable(t *testing.T) {
+	w := newWorld(t, 3, caseConfig(10*time.Second, 200))
+	first, data := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning)
+	w.mustChange(first, data)
+	w.settle()
+	w.mustChange(w.key(dns.ED25519, KeySigning), data)
+	last := &w.servers[len(w.servers)-1]
+	for range 400 {
+		w.tick()
+		// One server does not get the step that asks for the new DS record,
+		// so that the old key stays published.
+		if !slices.ContainsFunc(w.steps[w.head].ds, func(ds dns.DS) bool { return names(&ds, &first.DNSKEY, true) }) {
+			last.frozen = last.step != w.head
+		}
+		if last.frozen && !w.delegates(&first.DNSKEY) {
+			break
+		}
+	}
+	if !last.frozen || w.delegates(&first.DNSKEY) {
+		t.Fatal("the parent keeps the old DS record")
+	}
+	w.run(250 * time.Second)
+	if err := w.drop(first.DNSKEY, nil); err != nil {
+		t.Fatal(err)
+	}
+	last.frozen = false
+	w.run(1600 * time.Second)
+	w.settle()
+}
+
+// A stored state of another format does not say what its servers publish.
+func TestWorldStateOfOtherFormat(t *testing.T) {
+	w := newWorld(t, 4, caseConfig(10*time.Second, 200))
+	w.mustChange(w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning))
+	w.settle()
+	old := string(w.stored)
+	for _, field := range []string{`"requested":true,`, `"format":1,`} {
+		old = strings.ReplaceAll(old, field, "")
+	}
+	w.manual = true
+	w.hold(nil)
+	w.run(30 * time.Second)
+	if _, err := w.adopt([]byte(old)); err != nil {
+		t.Fatal(err)
+	}
+	w.manual = false
+	w.mustChange(w.wanted...)
+	w.run(300 * time.Second)
+	w.settle()
+}
+
+// A backup that is older than a Drop has no record of it, and Adopt must say so.
+func TestWorldBackupBeforeDrop(t *testing.T) {
+	w := newWorld(t, 5, caseConfig(10*time.Second, 200))
+	data := w.key(dns.ED25519, ZoneSigning)
+	w.mustChange(w.key(dns.ED25519, KeySigning), data)
+	w.settle()
+	backup := slices.Clone(w.stored)
+	successor := w.key(dns.ED25519, ZoneSigning)
+	if err := w.drop(data.DNSKEY, &successor); err != nil {
+		t.Fatal(err)
+	}
+	w.settle()
+	behind, err := w.adopt(backup)
+	if err != nil || behind == 0 {
+		t.Fatal("adoption does not report the steps it has no record of", behind, err)
+	}
+	w.forgotten = append(w.forgotten, data.DNSKEY)
+	w.settle()
+}
+
+// No reported step may bring the counter back to a step that was published.
+func TestWorldStepRange(t *testing.T) {
+	w := newWorld(t, 6, caseConfig(10*time.Second, 200))
+	w.mustChange(w.key(dns.ED25519, Combined))
+	w.settle()
+	o := w.stamp(w.sample())
+	o.Latest = math.MaxUint64
+	next, _, err := adoptState(w.state(), w.published(), o, w.timing())
+	if err == nil {
+		w.save(next)
+		t.Fatal("accepted a step that none can follow", next.Step)
+	}
+}
+
+// A backup of a signed zone can be older than the end of signing.
+func TestWorldBackupOfUnsignedZone(t *testing.T) {
+	w := newWorld(t, 7, caseConfig(10*time.Second, 200))
+	w.mustChange(w.key(dns.ED25519, Combined))
+	w.settle()
+	backup := slices.Clone(w.stored)
+	w.disable()
+	w.settle()
+	if len(w.published()) != 0 {
+		t.Fatal("zone is still signed")
+	}
+	if _, err := w.adopt(backup); err != nil {
+		t.Fatal(err)
+	}
+	w.settle()
+	if len(w.published()) != 0 {
+		t.Fatal("adoption signed an unsigned zone")
+	}
+}
+
+// The judge must see what the waits and the announced limits prevent: with
+// understated bounds a change leaves a validation gap, and a dropped key is
+// accepted after the announced time.
+func TestWorldDetectsUnderstatedBounds(t *testing.T) {
+	gaps, misuse := 0, 0
+	for seed := range uint64(4) {
+		w := newWorld(t, seed, caseConfig(10*time.Second, 200))
+		w.claimed = &Timing{MaxTTL: 1, DSTTL: 1, KeySetValidity: time.Second, DSValidity: time.Second}
+		data := w.key(dns.ED25519, ZoneSigning)
+		w.mustChange(w.key(dns.ED25519, KeySigning), data)
+		w.settle()
+		w.mustChange(w.key(dns.ECDSAP256SHA256, Combined))
+		w.settle()
+		gaps += len(w.findings)
+		w.findings = nil
+		if err := w.drop(w.wanted[0].DNSKEY, nil); err == nil {
+			t.Fatal("dropped the only key")
+		}
+		successor := w.key(dns.ECDSAP256SHA256, Combined)
+		if err := w.drop(w.wanted[0].DNSKEY, &successor); err != nil {
+			t.Fatal(err)
+		}
+		w.run(1500 * time.Second)
+		for _, finding := range w.findings {
+			if strings.Contains(finding, "dropped key") {
+				misuse++
+			}
+		}
+	}
+	if gaps == 0 || misuse == 0 {
+		t.Fatal("understated bounds went unnoticed", gaps, misuse)
+	}
+}
+
+// TestWorldHistories lets requests, emergencies, restores, clock corrections
+// and unreliable observations follow each other at random.
+func TestWorldHistories(t *testing.T) {
+	var drops, adoptions, lost, corrections, late atomic.Uint64
+	defer func() {
+		if modelSeeds(200) >= 200 && (drops.Load() == 0 || adoptions.Load() == 0 || lost.Load() == 0 || corrections.Load() == 0 || late.Load() == 0) {
+			t.Error("untested operation", drops.Load(), adoptions.Load(), lost.Load(), corrections.Load(), late.Load())
+		}
+		t.Log("drops", drops.Load(), "adoptions", adoptions.Load(), "of them without a drop record", lost.Load(), "clock corrections", corrections.Load(), "late observations", late.Load())
+	}()
+	modelRuns(t, 200, func(t *testing.T, seed uint64) {
+		t.Helper()
+		w := newWorld(t, seed, randomConfig(rand.New(rand.NewPCG(seed, 3))))
+		algorithms := []uint8{dns.ED25519, dns.ECDSAP256SHA256}
+		pick := func() []Key {
+			algorithm := algorithms[w.rng.IntN(2)]
+			keep := func(role Role) Key {
+				i := slices.IndexFunc(w.wanted, func(k Key) bool { return k.Role == role && k.DNSKEY.Algorithm == algorithm })
+				if i < 0 || w.rng.IntN(2) == 0 {
+					return w.key(algorithm, role)
+				}
+				return w.wanted[i]
+			}
+			if w.rng.IntN(4) == 0 {
+				return []Key{w.key(algorithm, Combined)}
+			}
+			keys := []Key{keep(KeySigning), keep(ZoneSigning)}
+			if w.rng.IntN(4) == 0 {
+				keys = append(keys, w.key(algorithm, KeySigning))
+			}
+			return keys
+		}
+		type backup struct {
+			raw   []byte
+			drops int
+		}
+		backups := []backup{{}}
+		w.mustChange(pick()...)
+		for range 5 + w.rng.IntN(6) {
+			w.chaos = w.rng.IntN(2) == 0
+			w.lag = w.rng.IntN(9)
+			operation := w.rng.IntN(10)
+			t.Logf("%v operation %d at step %d, %d keys", w.clock().Format(time.DateTime), operation, w.head, len(w.steps[w.head].keys))
+			switch operation {
+			case 0, 1:
+				if err := w.change(pick()...); err != nil && !tolerated(err) {
+					t.Fatal(err)
+				}
+			case 2:
+				w.disable()
+			case 3:
+				keys := w.steps[w.head].keys
+				if len(keys) == 0 {
+					break
+				}
+				key := keys[w.rng.IntN(len(keys))]
+				var successor *Key
+				// The operator knows the role it asked for, which can differ
+				// from the role in the present step.
+				if i := slices.IndexFunc(w.wanted, func(k Key) bool { return k.DNSKEY.PublicKey == key.DNSKEY.PublicKey }); i >= 0 && w.rng.IntN(2) == 0 {
+					next := w.key(key.DNSKEY.Algorithm, w.wanted[i].Role)
+					successor = &next
+				}
+				err := w.drop(key.DNSKEY, successor)
+				if err != nil && !tolerated(err) {
+					t.Fatal(err)
+				}
+				if err == nil {
+					drops.Add(1)
+				}
+			case 4:
+				backups = append(backups, backup{raw: slices.Clone(w.stored), drops: len(w.stolen)})
+			case 5:
+				from := backups[w.rng.IntN(len(backups))]
+				if from.drops < len(w.stolen) {
+					// The record of a drop is lost with the backup. Take one
+					// only when that drop has no effect on validation left.
+					clock := w.now.Add(w.skews[w.reported])
+					e, err := w.state().Exposure(clock, w.timing())
+					if err != nil || !e.Settled || clock.Before(e.FailUntil) {
+						break
+					}
+				}
+				behind, err := w.adopt(from.raw)
+				if err != nil {
+					if !tolerated(err) {
+						t.Fatal(err)
+					}
+					break
+				}
+				adoptions.Add(1)
+				if from.drops < len(w.stolen) {
+					if behind == 0 {
+						t.Fatal("adoption does not report the steps it has no record of")
+					}
+					w.forgotten = append(w.forgotten, w.stolen[from.drops:]...)
+					lost.Add(1)
+				}
+			case 6:
+				d := time.Duration(w.rng.IntN(600)-300) * time.Second
+				if w.rng.IntN(3) == 0 {
+					d *= 100
+				}
+				w.correct(d)
+				corrections.Add(1)
+			case 7:
+				n := &w.servers[w.rng.IntN(len(w.servers))]
+				n.frozen = !n.frozen
+			default:
+				w.settle()
+			}
+			w.run(time.Duration(w.rng.IntN(80)) * w.cfg.tick)
+		}
+		w.settle()
+		late.Add(w.late)
+		if signed := len(w.steps[w.head].keys) != 0; signed != (len(w.wanted) != 0) {
+			t.Fatalf("zone signed: %v, wanted keys: %d", signed, len(w.wanted))
+		}
+	})
+}

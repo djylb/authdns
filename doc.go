@@ -10,8 +10,10 @@
 //
 // In all packages a zero option selects its default, unless the option says
 // that it must be set. A negative value removes a bound or turns a feature off
-// where the option says so, and is otherwise a configuration error that matches
-// ErrConfig of the package.
+// where the option says so. Each option documents which of the two it does.
+// Elsewhere a negative value, like a missing required option, is a
+// configuration error that matches ErrConfig of the package. Invalid zone
+// content matches ErrZone instead.
 //
 // Dynamic resolvers must return immediately from an already published local view.
 // They must not perform network requests. The flatten package provides an explicit

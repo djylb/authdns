@@ -28,10 +28,11 @@ const (
 	modelParent  = 700 * time.Second
 )
 
-// zoneModel simulates several answering servers and parent servers that adopt
-// changes after independent delays, and every resolver cache that any past
-// response can still fill. A cache may combine DS, DNSKEY and data responses
-// from different servers and different times.
+// zoneModel is a harness for scenarios that inspect a State. It simulates
+// several answering servers and parent servers that adopt changes after
+// independent delays, and every resolver cache that any past response can
+// still fill. It follows the State it tests, so it is no reference for it:
+// world is.
 type zoneModel struct {
 	t       *testing.T
 	random  *rand.Rand
@@ -61,6 +62,8 @@ type zoneModel struct {
 	lagging int
 	// silent lets one in this many parent servers give no answer.
 	silent int
+	// epoch counts the corrections of the coordinator's clock.
+	epoch uint64
 }
 
 type modelNode struct {
@@ -165,7 +168,7 @@ func (m *zoneModel) tick() Wait {
 	m.t.Helper()
 	m.clock.Advance(modelTick)
 	now := m.clock.Now()
-	observation := Observation{Now: now, Applied: m.state.Step}
+	observation := Observation{Now: now, Epoch: m.epoch, Applied: m.state.Step}
 	for i := range m.servers {
 		n := &m.servers[i]
 		if !n.expires.IsZero() && !now.Before(n.expires) {
@@ -306,9 +309,9 @@ func (m *zoneModel) checkTimes(next State, now time.Time) {
 	}
 }
 
-func (m *zoneModel) checkObservation(next State, o Observation) {
+func (m *zoneModel) checkObservation(next State, _ Observation) {
 	m.t.Helper()
-	m.checkTimes(next, o.Now)
+	m.checkTimes(next, next.ObservedAt)
 	for _, k := range m.state.Keys {
 		if slices.ContainsFunc(next.Keys, func(other StateKey) bool { return other.DNSKEY == k.DNSKEY }) || next.dropped(&k.DNSKEY) {
 			continue

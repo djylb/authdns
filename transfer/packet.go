@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"time"
 
@@ -166,6 +167,11 @@ func (x *exchange) frames(ctx context.Context, plan transferPlan, deadline time.
 		now := config.Clock.Now()
 		if !now.Before(deadline) {
 			return false, exceeded("duration")
+		}
+		// A transfer that ended after its signatures would hand the peer a
+		// complete image that no validator accepts (RFC 4035 section 5.3.1).
+		if send && plan.snapshot.Expired(now) {
+			return false, fmt.Errorf("%w: signature validity ended during the transfer", ErrSnapshot)
 		}
 		if x.pad {
 			x.addPadding(response, body)

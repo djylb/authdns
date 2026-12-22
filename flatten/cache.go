@@ -32,7 +32,8 @@ func (e Error) Is(target error) bool {
 const (
 	// ErrConfig indicates an invalid origin, target, resolver or resource bound.
 	ErrConfig Error = "flatten: invalid configuration"
-	// ErrBusy indicates an overlapping lookup or a second Run.
+	// ErrBusy indicates an overlapping lookup, a second Run, or a manual
+	// refresh while Run has two results of a family left to publish.
 	ErrBusy Error = "flatten: refresh already in progress"
 	// ErrResponse indicates an incomplete, truncated or inconsistent DNS response.
 	ErrResponse Error = "flatten: unusable target response"
@@ -288,12 +289,14 @@ func (c *Cache) Key() Key { return c.key }
 // start of each family's lookup. A negative answer replaces old addresses.
 // A failed lookup sets Family.Err and leaves the old result and deadlines intact.
 //
-// Refresh can be called between scheduled lookups during Run. It returns
-// ErrBusy if either family already has a lookup in progress. Run publishes
-// successful manual results in the same order as scheduled results.
+// Refresh can be called between scheduled lookups during Run, also from its
+// callbacks. It returns ErrBusy if either family has a lookup in progress, or
+// two results that Run has not finished publishing. Run publishes successful
+// manual results in the same order as scheduled results. When Run stops before
+// a lookup has started, Refresh returns context.Canceled.
 func (c *Cache) Refresh(ctx context.Context) (Update, error) {
 	c.mu.Lock()
-	if c.busy[0] || c.busy[1] {
+	if c.busy[0] || c.busy[1] || c.runner != nil && c.runner.full() {
 		c.mu.Unlock()
 		return Update{Snapshot: c.Snapshot()}, ErrBusy
 	}
@@ -308,28 +311,28 @@ func (c *Cache) Refresh(ctx context.Context) (Update, error) {
 		}
 		workers.Wait()
 	} else {
-		done := make(chan struct{}, len(familyTypes))
-		request := func(worker context.Context, i int) publication {
-			lookup, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(worker, cancel)
-			defer stop()
-			defer cancel()
-			results[i] = c.refreshFamily(lookup, i)
-			done <- struct{}{}
-			return results[i]
-		}
+		var done [len(familyTypes)]chan struct{}
 		for i := range familyTypes {
-			r.requests[i] <- request
+			done[i] = make(chan struct{})
+			r.requests[i] <- func(worker context.Context) publication {
+				lookup, cancel := context.WithCancel(ctx)
+				stop := context.AfterFunc(worker, cancel)
+				defer stop()
+				defer cancel()
+				results[i] = c.refreshFamily(lookup, i)
+				close(done[i])
+				return results[i]
+			}
 		}
 		c.mu.Unlock()
-		for range familyTypes {
+		for i := range familyTypes {
 			select {
-			case <-done:
-			case <-r.stopped:
-				// Both workers have exited. Prefer a completed lookup
-				// when publication and shutdown happened together.
+			case <-done[i]:
+			case <-r.exited[i]:
+				// The worker has returned, which depends on no callback.
+				// Prefer a lookup that it completed before.
 				select {
-				case <-done:
+				case <-done[i]:
 				default:
 					return Update{Snapshot: c.Snapshot()}, context.Canceled
 				}
@@ -343,24 +346,35 @@ func (c *Cache) Refresh(ctx context.Context) (Update, error) {
 	return update, nil
 }
 
-type refreshRequest func(context.Context, int) publication
+type refreshRequest func(context.Context) publication
 
 type publication struct {
 	view    *generation
 	at      time.Time
 	err     error
 	done    chan struct{}
+	family  int
 	changed bool
 }
 
-// Each worker may install one more result while its previous publication
-// is pending. The queue holds both pairs, so enqueuing under mu never blocks.
+// maxUnpublished is how many results of one family may wait for publish. A
+// scheduled lookup starts after the family's last result was published, and a
+// manual one is refused at this bound, so that enqueuing under mu never blocks
+// and no lookup waits for a callback.
+const maxUnpublished = 2
+
 type refresher struct {
 	*Cache
-	updates   chan publication
-	requests  [len(familyTypes)]chan refreshRequest
-	stopped   chan struct{}
-	callbacks sync.WaitGroup
+	updates     chan publication
+	requests    [len(familyTypes)]chan refreshRequest
+	exited      [len(familyTypes)]chan struct{}
+	unpublished [len(familyTypes)]int // guarded by Cache.mu
+	callbacks   sync.WaitGroup
+}
+
+// full reports whether a family cannot queue another result. The caller holds mu.
+func (r *refresher) full() bool {
+	return slices.Contains(r.unpublished[:], maxUnpublished)
 }
 
 func (c *Cache) refreshFamily(ctx context.Context, i int) publication {
@@ -390,6 +404,8 @@ func (c *Cache) refreshFamily(ctx context.Context, i int) publication {
 	c.busy[i] = false
 	if err == nil && c.runner != nil {
 		p.done = make(chan struct{})
+		p.family = i
+		c.runner.unpublished[i]++
 		c.runner.updates <- p
 	}
 	return p
@@ -558,9 +574,10 @@ func (c *Cache) Run(ctx context.Context, retry time.Duration, publish func(conte
 		c.mu.Unlock()
 		return ErrBusy
 	}
-	r := &refresher{Cache: c, updates: make(chan publication, 2*len(familyTypes)), stopped: make(chan struct{})}
+	r := &refresher{Cache: c, updates: make(chan publication, maxUnpublished*len(familyTypes))}
 	for i := range familyTypes {
 		r.requests[i] = make(chan refreshRequest, 1)
+		r.exited[i] = make(chan struct{})
 		c.busy[i] = true
 	}
 	c.runner = r
@@ -571,7 +588,6 @@ func (c *Cache) Run(ctx context.Context, retry time.Duration, publish func(conte
 	defer func() {
 		cancel()
 		workers.Wait()
-		close(r.stopped)
 		r.callbacks.Wait()
 		c.mu.Lock()
 		c.runner = nil
@@ -589,6 +605,9 @@ func (c *Cache) Run(ctx context.Context, retry time.Duration, publish func(conte
 			if err := publish(ctx, Update{Snapshot: c.view(p.view, p.at), Changed: p.changed}); err != nil {
 				return err
 			}
+			c.mu.Lock()
+			r.unpublished[p.family]--
+			c.mu.Unlock()
 			close(p.done)
 		}
 	}
@@ -596,14 +615,14 @@ func (c *Cache) Run(ctx context.Context, retry time.Duration, publish func(conte
 }
 
 func (r *refresher) runFamily(ctx context.Context, i int, retry time.Duration, onError func(error)) {
+	defer close(r.exited[i])
 	var request refreshRequest
-	var previous chan struct{}
 	for ctx.Err() == nil {
 		var p publication
 		if request == nil {
 			p = r.refreshFamily(ctx, i)
 		} else {
-			p = request(ctx, i)
+			p = request(ctx)
 		}
 		due := p.at.Add(retry)
 		if p.err != nil {
@@ -618,14 +637,6 @@ func (r *refresher) runFamily(ctx context.Context, i int, retry time.Duration, o
 		} else if span := p.view.families[i].validUntil.Sub(p.at); span > 0 {
 			due = p.at.Add(span / 2)
 		}
-		if previous != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-previous:
-			}
-		}
-		previous = p.done
 		request = r.wait(ctx, i, due, p.done)
 	}
 }

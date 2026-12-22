@@ -171,6 +171,23 @@ func TestUpdateWKS(t *testing.T) {
 	if !changed || len(records) != 1 || !dns.IsDuplicate(records[0], b) {
 		t.Error(records)
 	}
+	// A zone may hold several records with one address and protocol. An
+	// addition replaces all of them, and a deletion finds each by its value.
+	c := &dns.RFC3597{Hdr: h, Rdata: "c00002010620"}
+	records, changed = applyEdits([]dns.RR{a, b}, "example.test.", []dns.RR{c})
+	if !changed || len(records) != 1 || !dns.IsDuplicate(records[0], c) {
+		t.Error(records)
+	}
+	gone := dns.Copy(a)
+	gone.Header().Class = dns.ClassNONE
+	records, changed = applyEdits([]dns.RR{a, b}, "example.test.", []dns.RR{gone})
+	if !changed || len(records) != 1 || !dns.IsDuplicate(records[0], b) {
+		t.Error(records)
+	}
+	records, changed = applyEdits([]dns.RR{a, b}, "example.test.", []dns.RR{c, a, b})
+	if !changed || len(records) != 1 || !dns.IsDuplicate(records[0], b) {
+		t.Error(records)
+	}
 }
 
 func TestUpdateWithoutNetEffect(t *testing.T) {
