@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 )
 
 // CatalogSource loads committed zone publications for a single catalog.
@@ -60,42 +61,48 @@ func (s *Server) Reload(ctx context.Context, source CatalogSource) error {
 	if update.Revision <= old.revision || update.Base != 0 && update.Base != old.revision {
 		return ErrRevision
 	}
-	index, err := update.build(old)
+	index, changed, err := update.build(old)
 	if err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	next := &catalog{zones: index, generation: old.generation + 1, revision: update.Revision}
+	next, err := old.advance(index, update.Revision, changed...)
+	if err != nil {
+		return err
+	}
 	if !s.view.CompareAndSwap(old, next) {
 		return ErrRevision
 	}
 	return nil
 }
 
-func (u CatalogUpdate) build(old *catalog) (map[string]*Zone, error) {
+// build returns the next zone index and the origins that may differ.
+func (u CatalogUpdate) build(old *catalog) (map[string]*Zone, []string, error) {
 	changed, err := indexZones(u.Zones)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if u.Base == 0 {
 		if u.Zones == nil || len(u.Remove) != 0 {
-			return nil, fmt.Errorf("%w: invalid full catalog", ErrZone)
+			return nil, nil, fmt.Errorf("%w: invalid full catalog", ErrZone)
 		}
-		return changed, nil
+		return changed, origins(old.zones, changed), nil
 	}
 	index := maps.Clone(old.zones)
+	names := slices.Collect(maps.Keys(changed))
 	for _, origin := range u.Remove {
 		name, nameErr := Name(origin)
 		if nameErr != nil {
-			return nil, nameErr
+			return nil, nil, nameErr
 		}
 		if index[name] == nil || changed[name] != nil {
-			return nil, fmt.Errorf("%w: missing or conflicting removal of %s", ErrZone, name)
+			return nil, nil, fmt.Errorf("%w: missing or conflicting removal of %s", ErrZone, name)
 		}
 		delete(index, name)
+		names = append(names, name)
 	}
 	maps.Copy(index, changed)
-	return index, nil
+	return index, names, nil
 }

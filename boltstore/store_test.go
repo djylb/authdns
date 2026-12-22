@@ -2,6 +2,7 @@ package boltstore
 
 import (
 	"context"
+	"crypto"
 	"encoding/base64"
 	"errors"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"github.com/djylb/authdns"
 	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/authdns/transfer"
+	"github.com/djylb/authdns/tsig"
 	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 	"go.etcd.io/bbolt"
@@ -69,7 +71,11 @@ func TestSignedReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := dnssec.New(dnssec.Config{Keys: []dnssec.Key{key}})
+	signals, err := dnssec.ChildSignals([]dnssec.Key{key}, dns.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := dnssec.New(dnssec.Config{Keys: []dnssec.Key{key}, Signals: signals})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,11 +83,7 @@ func TestSignedReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signals, err := dnssec.ChildSignals([]dnssec.Key{key}, dns.SHA256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy := authdns.SigningPolicy{Signer: signer, Trust: anchors, Denial: dnssec.NSEC3, Signals: signals, ZoneMD: []uint8{dns.ZoneMDHashAlgSHA384, dns.ZoneMDHashAlgSHA512}}
+	policy := authdns.SigningPolicy{Signer: signer, Trust: anchors, Denial: dnssec.NSEC3, ZoneMD: []uint8{dns.ZoneMDHashAlgSHA384, dns.ZoneMDHashAlgSHA512}}
 	writer := connect(t, db, "catalog", policy)
 	seed(t, writer)
 	if writer.RefreshAt(origin).IsZero() {
@@ -131,11 +133,10 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	secret := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	secrets := map[string]string{keyName: secret}
 	prefix := netip.MustParsePrefix("127.0.0.1/32")
-	updates, err := primary.NewUpdateHandler(authdns.UpdateOptions{Secrets: secrets, Rules: []authdns.UpdateRule{{Prefix: prefix, KeyName: keyName, Origin: origin, Owner: "app.example.", Types: []uint16{dns.TypeA}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler, err := transfer.New(transfer.Config{Enabled: true, Current: primary.TransferView, Peers: []transfer.Peer{{Prefix: prefix, KeyName: keyName, Zones: []string{origin}}}, Secrets: secrets})
+	keys := []tsig.Key{{Name: keyName, Secret: secret}}
+	updates := updateHandler(t, primary, authdns.UpdatePolicy{Keys: keys}, authdns.UpdateRule{Prefix: prefix, KeyName: keyName, Origin: origin, Owner: "app.example.", Types: []uint16{dns.TypeA}})
+	transfers := transfer.Policy{Keys: keys, Peers: []transfer.Peer{{Prefix: prefix, KeyName: keyName, Zones: []string{origin}}}}
+	handler, err := transfer.New(transfer.Config{Current: primary.TransferView, Policy: transfers})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +160,7 @@ func TestPrimaryAndSecondary(t *testing.T) {
 		}
 	})
 	addr := netip.MustParseAddrPort(tcp.Addr().String())
-	fetcher, err := transfer.NewFetcher(transfer.FetchOptions{Enabled: true, Secrets: secrets})
+	fetcher, err := transfer.NewFetcher(transfer.FetchOptions{Keys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,11 +202,11 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	if err = stale.Sync(ctx); err != nil || stale.Revision() != 2 {
 		t.Fatal(err)
 	}
-	listener, err := transfer.New(transfer.Config{Enabled: true, Current: secondary.TransferView, Peers: []transfer.Peer{{Prefix: prefix, KeyName: keyName, Zones: []string{origin}}}, Secrets: secrets, OnNotify: replica.Notify})
+	listener, err := transfer.New(transfer.Config{Current: secondary.TransferView, Policy: transfers, OnNotify: replica.Notify})
 	if err != nil {
 		t.Fatal(err)
 	}
-	notifier, err := transfer.NewNotifier(transfer.NotifyOptions{Enabled: true, Secrets: secrets})
+	notifier, err := transfer.NewNotifier(transfer.NotifyOptions{Keys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,17 +267,23 @@ func TestSigningSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := dnssec.PlanRotation(clock.Now(), 300, 86400, 24*time.Hour)
+	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Anchored: true}}}
+	state, err := stable.Change([]dnssec.Key{next})
 	if err != nil {
 		t.Fatal(err)
 	}
+	handles := map[string]crypto.Signer{old.DNSKEY.PublicKey: old.Private, next.DNSKEY.PublicKey: next.Private}
 	policy := func(context.Context, string) (authdns.SigningPolicy, error) {
-		signer, e := dnssec.NewRotating(dnssec.Config{Clock: clock}, dnssec.Rollover{Old: old, Next: next, Plan: plan})
+		var wait dnssec.Wait
+		state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: state.Step}, dnssec.Timing{})
+		keys := state.SignerKeys(func(public dns.DNSKEY) crypto.Signer { return handles[public.PublicKey] })
+		signer, e := dnssec.New(dnssec.Config{Clock: clock, Keys: keys, NextChange: wait.Until})
 		if e != nil {
 			return authdns.SigningPolicy{}, e
 		}
 		return authdns.SigningPolicy{Signer: signer, Trust: []*dns.DS{old.DNSKEY.ToDS(dns.SHA256)}}, nil
 	}
+	activate := clock.Now().Add(300 * time.Second)
 	s, err := authdns.Open(t.Context(), authdns.Config{Clock: clock}, authdns.DatabaseOptions{Store: store, Policy: policy})
 	if err != nil {
 		t.Fatal(err)
@@ -291,16 +298,16 @@ func TestSigningSchedule(t *testing.T) {
 			t.Error(e)
 		}
 	}()
-	if err = clock.WaitDeadline(ctx, plan.ActivateNewAfter); err != nil {
+	if err = clock.WaitDeadline(ctx, activate); err != nil {
 		t.Fatal(err)
 	}
-	clock.AdvanceTo(plan.ActivateNewAfter)
+	clock.AdvanceTo(activate)
 	if err = clock.WaitDeadline(ctx, clock.Now().Add(23*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	query := new(dns.Msg).SetQuestion(origin, dns.TypeSOA).SetEdns0(1232, true)
 	reply := s.Answer(ctx, query, authdns.Client{})
-	if s.Revision() != 2 || len(reply.Answer) != 3 || reply.Answer[0].(*dns.SOA).Serial != 2 {
+	if s.Revision() != 2 || len(reply.Answer) != 2 || reply.Answer[0].(*dns.SOA).Serial != 2 || reply.Answer[1].(*dns.RRSIG).KeyTag != next.DNSKEY.KeyTag() {
 		t.Fatal(s.Revision(), reply)
 	}
 }

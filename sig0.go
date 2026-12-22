@@ -1,68 +1,45 @@
 package authdns
 
 import (
-	"context"
 	"crypto"
 	"crypto/rand"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"math/big"
-	"net"
-	"net/netip"
-	"slices"
 	"time"
 
-	"github.com/djylb/authdns/internal/rrcheck"
-	"github.com/djylb/authdns/internal/tsig"
 	"github.com/miekg/dns"
 )
 
-// miekg/dns dispatches TCP frames serially per connection. Keep the actual
-// signed wire image on that connection so compression offsets remain intact.
-type updateAddr struct {
-	net.Addr
-	packet []byte
-}
-
-type updateReader struct{ dns.Reader }
-
-func (r updateReader) ReadTCP(c net.Conn, timeout time.Duration) ([]byte, error) {
-	raw, err := r.Reader.ReadTCP(c, timeout)
-	if dc, ok := c.(*deadlineConn); ok {
-		var addr *updateAddr
-		if err == nil && len(raw) >= 12 {
-			addr = &updateAddr{dc.Conn.RemoteAddr(), slices.Clone(raw)}
-		}
-		dc.update.Store(addr)
+func validSIG0(key dns.KEY) bool {
+	if key.Hdr.Rrtype != dns.TypeKEY || key.Hdr.Class != dns.ClassINET || key.Protocol != 3 {
+		return false
 	}
-	return raw, err
-}
-
-func (c *deadlineConn) RemoteAddr() net.Addr {
-	if addr := c.update.Load(); addr != nil {
-		return addr
+	switch key.Algorithm {
+	case dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED25519:
+		return true
+	default:
+		return false
 	}
-	return c.Conn.RemoteAddr()
 }
 
-func (h *UpdateHandler) sigReply(ctx context.Context, m *dns.Msg, raw []byte, peer netip.Addr) *dns.Msg {
-	if m.Response || m.Opcode != dns.OpcodeUpdate || len(m.Extra) == 0 || len(m.Extra) > 2 {
-		return nil
+// verifySIG0 returns the canonical name of the key that signed the packet, or
+// an empty string.
+func (p *updatePolicy) verifySIG0(m *dns.Msg, raw []byte) string {
+	if len(m.Extra) == 0 || len(m.Extra) > 2 {
+		return ""
 	}
 	sig, ok := m.Extra[len(m.Extra)-1].(*dns.SIG)
 	if !ok || sig.Hdr.Name != "." || sig.Hdr.Class != dns.ClassANY || sig.Hdr.Ttl != 0 || sig.Labels != 0 || sig.TypeCovered != 0 || sig.OrigTtl != 0 || sig.Expiration-sig.Inception > 600 {
-		return nil
+		return ""
 	}
 	name, err := Name(sig.SignerName)
-	key := h.public[name]
+	key := p.public[name]
 	if err != nil || key == nil || key.KeyTag() != sig.KeyTag || key.Algorithm != sig.Algorithm || sig.Verify(key, raw) != nil {
-		return nil
+		return ""
 	}
-	if !rrcheck.ValidSubnetWire(raw) {
-		return tsig.Reply(m, dns.RcodeFormatError)
-	}
-	return tsig.Reply(m, h.process(ctx, m, peer.Unmap(), name))
+	return name
 }
 
 // SIG0Key pairs the host's KEY with a concurrent signing handle.
@@ -72,12 +49,7 @@ type SIG0Key struct {
 }
 
 func (k SIG0Key) valid() bool {
-	if k.Private == nil || k.Key.Hdr.Rrtype != dns.TypeKEY || k.Key.Hdr.Class != dns.ClassINET || k.Key.Protocol != 3 {
-		return false
-	}
-	switch k.Key.Algorithm {
-	case dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED25519:
-	default:
+	if k.Private == nil || !validSIG0(k.Key) {
 		return false
 	}
 	if _, err := Name(k.Key.Hdr.Name); err != nil {

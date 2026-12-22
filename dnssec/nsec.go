@@ -434,8 +434,13 @@ type RRSigner interface {
 // ZoneSigner supplies the key material and TTL policy for an online zone.
 type ZoneSigner interface {
 	RRSigner
-	DNSKEYs() []dns.RR
+	// KeyRecords returns the complete DNSKEY RRset and any CDS and CDNSKEY
+	// RRsets that belong to it.
+	KeyRecords() []dns.RR
 	MaximumTTL() uint32
+	// KeyLifetime reports when KeyRecords should be replaced and when their
+	// signatures expire if they were signed elsewhere. Zero means never.
+	KeyLifetime() (refreshAt, validUntil time.Time)
 }
 
 // Publisher schedules refresh of complete signed snapshots.
@@ -444,7 +449,8 @@ type Publisher interface {
 	RefreshAt(records []dns.RR) (time.Time, error)
 }
 
-// RefreshAt returns the earliest required re-signing or key transition.
+// RefreshAt returns the earliest required re-signing or key change, including
+// the renewal of externally signed key records.
 func (s *Signer) RefreshAt(records []dns.RR) (time.Time, error) {
 	now := s.cfg.Clock.Now()
 	deadline := now.Add(s.cfg.Validity).Truncate(time.Second).Add(-s.cfg.RefreshBefore)
@@ -460,15 +466,8 @@ func (s *Signer) RefreshAt(records []dns.RR) (time.Time, error) {
 			}
 		}
 	}
-	for _, key := range s.cfg.Keys {
-		for _, change := range []time.Time{key.ActivateAt, key.RetireAt, key.RemoveAt} {
-			if change.After(now) && change.Before(deadline) {
-				deadline = change
-			}
-		}
-	}
-	if !s.transition.IsZero() && s.transition.Before(deadline) {
-		deadline = s.transition
+	if change, _ := s.KeyLifetime(); !change.IsZero() && change.Before(deadline) {
+		deadline = change
 	}
 	if deadline.Before(now) {
 		deadline = now
@@ -478,26 +477,32 @@ func (s *Signer) RefreshAt(records []dns.RR) (time.Time, error) {
 
 // Export produces a signed default snapshot. It includes unchanged unsigned
 // delegation NS/glue, signs DS and all authoritative RRsets, and adds the real
-// denial chain. The published DNSKEYs in records must match signer's current keys.
+// denial chain. The key records in the zone must match signer.KeyRecords.
 // Dynamic selection does not change this default transfer view.
 func (z *Zone) Export(signer ZoneSigner) ([]dns.RR, error) {
-	if signer == nil || len(signer.DNSKEYs()) == 0 {
+	if signer == nil {
 		return nil, ErrKey
 	}
-	expected := make([]string, 0)
-	actual := make([]string, 0)
-	for _, rr := range signer.DNSKEYs() {
+	published := signer.KeyRecords()
+	if len(published) == 0 {
+		return nil, ErrKey
+	}
+	expected := make([]string, 0, len(published))
+	actual := make([]string, 0, len(published))
+	kinds := make(map[uint16]bool)
+	for _, rr := range published {
 		expected = append(expected, rr.String())
+		kinds[rr.Header().Rrtype] = true
 	}
 	for _, rr := range z.records {
-		if rr.Header().Rrtype == dns.TypeDNSKEY && rr.Header().Name == z.origin {
+		if kinds[rr.Header().Rrtype] && rr.Header().Name == z.origin {
 			actual = append(actual, rr.String())
 		}
 	}
 	slices.Sort(expected)
 	slices.Sort(actual)
 	if !slices.Equal(expected, actual) {
-		return nil, fmt.Errorf("%w: published DNSKEY set differs from snapshot", ErrKey)
+		return nil, fmt.Errorf("%w: published key records differ from snapshot", ErrKey)
 	}
 	sets := make(map[rrsetID][]dns.RR)
 	order := make([]rrsetID, 0)

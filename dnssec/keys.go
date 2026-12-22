@@ -3,8 +3,6 @@ package dnssec
 import (
 	"crypto"
 	"fmt"
-	"strings"
-	"time"
 
 	"github.com/djylb/authdns/internal/configerr"
 	"github.com/djylb/authdns/internal/dnsname"
@@ -26,6 +24,8 @@ const (
 	ErrKey Error = "dnssec: invalid key"
 	// ErrInactive indicates that no suitable signing key is currently active.
 	ErrInactive Error = "dnssec: no active signing key"
+	// ErrBusy indicates that another key change is still in progress.
+	ErrBusy Error = "dnssec: key change in progress"
 	// ErrRRset indicates an invalid or mixed resource-record set.
 	ErrRRset Error = "dnssec: invalid RRset"
 	// ErrZone indicates invalid authoritative zone data.
@@ -36,27 +36,38 @@ const (
 type Role uint8
 
 const (
-	// Combined signs both DNSKEY and ordinary RRsets.
+	// Combined signs both the key records and ordinary RRsets.
 	Combined Role = iota
-	// KeySigning signs only the apex DNSKEY RRset.
+	// KeySigning signs only the apex DNSKEY, CDS and CDNSKEY RRsets.
 	KeySigning
-	// ZoneSigning signs all authoritative RRsets except DNSKEY.
+	// ZoneSigning signs all authoritative RRsets except the key records.
 	ZoneSigning
+	// Standby signs nothing. The key is only published.
+	Standby
 )
 
-// Key combines a public DNSKEY and an immutable private signing handle.
-// Zero timing fields mean immediately published/active and no retirement.
-// A scheduled retiring Combined or KeySigning key requires the caller's
-// explicit assertion that the parent DS change has been confirmed.
+func (r Role) signsKeys() bool { return r == Combined || r == KeySigning }
+func (r Role) signsData() bool { return r == Combined || r == ZoneSigning }
+
+func roleOf(keys, data bool) Role {
+	switch {
+	case keys && data:
+		return Combined
+	case keys:
+		return KeySigning
+	case data:
+		return ZoneSigning
+	default:
+		return Standby
+	}
+}
+
+// Key combines a public DNSKEY and an immutable private signing handle. A
+// Standby key needs no handle, which publishes a key held elsewhere.
 type Key struct {
-	DNSKEY            dns.DNSKEY
-	Private           crypto.Signer
-	PublishAt         time.Time
-	ActivateAt        time.Time
-	RetireAt          time.Time
-	RemoveAt          time.Time
-	Role              Role
-	ParentDSConfirmed bool
+	DNSKEY  dns.DNSKEY
+	Private crypto.Signer
+	Role    Role
 }
 
 // Generate creates a combined signing key for a supported DNSSEC algorithm.
@@ -90,34 +101,6 @@ func Generate(origin string, algorithm uint8, ttl uint32) (Key, error) {
 	return Key{DNSKEY: public, Private: handle, Role: Combined}, nil
 }
 
-// Rotation gives a conservative sequence for a double-signature rollover.
-// The caller must confirm parent DS propagation before retiring a key that
-// signs DNSKEY. Dates are recommendations, never an automatic registrar action.
-type Rotation struct {
-	PublishNewAt       time.Time
-	ActivateNewAfter   time.Time
-	RetireOldAfter     time.Time
-	RemoveOldAfter     time.Time
-	ParentConfirmation bool
-}
-
-// PlanRotation calculates a rollover schedule from cache and validity bounds.
-// maxTTL must include the largest TTL and any configured stale-serving window
-// used by the deployment; unknown parent DS propagation must delay retirement.
-func PlanRotation(now time.Time, dnskeyTTL, maxTTL uint32, validity time.Duration) (Rotation, error) {
-	if validity <= 0 || validity >= 1<<31*time.Second || maxTTL < dnskeyTTL {
-		return Rotation{}, fmt.Errorf("%w: signature validity", ErrConfig)
-	}
-	activate := now.Add(time.Duration(dnskeyTTL) * time.Second)
-	retire := activate.Add(time.Duration(maxTTL) * time.Second)
-	remove := retire.Add(validity).Add(time.Duration(maxTTL) * time.Second)
-	return Rotation{
-		PublishNewAt: now, ActivateNewAfter: activate,
-		RetireOldAfter: retire, RemoveOldAfter: remove,
-		ParentConfirmation: true,
-	}, nil
-}
-
 func canonicalName(name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("%w: empty name", ErrZone)
@@ -129,56 +112,98 @@ func canonicalName(name string) (string, error) {
 	return canonical, nil
 }
 
-func (k Key) published(now time.Time) bool {
-	return (k.PublishAt.IsZero() || !now.Before(k.PublishAt)) &&
-		(k.RemoveAt.IsZero() || now.Before(k.RemoveAt))
+func isKeyRecord(kind uint16) bool {
+	return kind == dns.TypeDNSKEY || kind == dns.TypeCDS || kind == dns.TypeCDNSKEY
 }
 
-func (k Key) active(now time.Time, kind uint16) bool {
-	if !k.published(now) || (!k.ActivateAt.IsZero() && now.Before(k.ActivateAt)) ||
-		(!k.RetireAt.IsZero() && !now.Before(k.RetireAt)) {
-		return false
+func (k Key) signs(kind uint16) bool {
+	if isKeyRecord(kind) {
+		return k.Role.signsKeys()
 	}
-	if kind == dns.TypeDNSKEY || kind == dns.TypeCDS || kind == dns.TypeCDNSKEY {
-		return k.Role == Combined || k.Role == KeySigning
-	}
-	return k.Role == Combined || k.Role == ZoneSigning
+	return k.Role.signsData()
 }
 
-func validateKey(key Key, cfg Config) error {
-	if key.Private == nil || key.DNSKEY.Protocol != 3 || key.DNSKEY.Hdr.Class != dns.ClassINET ||
-		key.DNSKEY.Hdr.Rrtype != dns.TypeDNSKEY || key.DNSKEY.Flags&256 == 0 || key.Role > ZoneSigning {
+func samePublicKey(a, b *dns.DNSKEY) bool {
+	return a.Algorithm == b.Algorithm && a.Flags == b.Flags && a.PublicKey == b.PublicKey
+}
+
+func validatePublic(public *dns.DNSKEY) error {
+	if public.Protocol != 3 || public.Hdr.Class != dns.ClassINET || public.Hdr.Rrtype != dns.TypeDNSKEY || public.Flags&256 == 0 {
 		return ErrKey
 	}
-	if !SupportedAlgorithm(key.DNSKEY.Algorithm) {
+	if !SupportedAlgorithm(public.Algorithm) {
 		return fmt.Errorf("%w: unsupported algorithm", ErrKey)
 	}
-	if (key.Role == ZoneSigning && key.DNSKEY.Flags != 256) ||
-		(key.Role != ZoneSigning && key.DNSKEY.Flags != 257) {
-		return fmt.Errorf("%w: flags do not match role", ErrKey)
-	}
-	if _, err := canonicalName(key.DNSKEY.Hdr.Name); err != nil {
-		return err
-	}
-	if !key.PublishAt.IsZero() && !key.ActivateAt.IsZero() &&
-		key.ActivateAt.Sub(key.PublishAt) < time.Duration(key.DNSKEY.Hdr.Ttl)*time.Second {
-		return fmt.Errorf("%w: prepublication must cover DNSKEY TTL", ErrKey)
-	}
-	if !key.RetireAt.IsZero() {
-		if !key.ActivateAt.IsZero() && !key.RetireAt.After(key.ActivateAt) {
-			return fmt.Errorf("%w: retirement precedes activation", ErrKey)
+	return nil
+}
+
+// normalizeKeys returns detached keys of one zone with canonical names.
+func normalizeKeys(input []Key) ([]Key, string, error) {
+	keys := make([]Key, len(input))
+	origin := ""
+	for i, key := range input {
+		if err := validatePublic(&key.DNSKEY); err != nil {
+			return nil, "", err
 		}
-		if key.Role != ZoneSigning && !key.ParentDSConfirmed {
-			return fmt.Errorf("%w: parent DS confirmation required", ErrKey)
+		name, err := canonicalName(key.DNSKEY.Hdr.Name)
+		if err != nil {
+			return nil, "", err
 		}
-		retain := cfg.Validity + time.Duration(cfg.MaxTTL)*time.Second
-		if !key.RemoveAt.IsZero() && key.RemoveAt.Sub(key.RetireAt) < retain {
-			return fmt.Errorf("%w: removal precedes signature/cache retention", ErrKey)
+		key.DNSKEY.Hdr.Name = name
+		switch key.Role {
+		case Combined, KeySigning:
+			if key.DNSKEY.Flags != 257 {
+				return nil, "", fmt.Errorf("%w: flags do not match role", ErrKey)
+			}
+		case ZoneSigning:
+			if key.DNSKEY.Flags != 256 {
+				return nil, "", fmt.Errorf("%w: flags do not match role", ErrKey)
+			}
+		case Standby:
+		default:
+			return nil, "", ErrKey
 		}
-	} else if !key.RemoveAt.IsZero() {
-		return fmt.Errorf("%w: removal requires retirement", ErrKey)
+		if i == 0 {
+			origin = name
+		}
+		if name != origin || key.DNSKEY.Hdr.Ttl != keys[0].DNSKEY.Hdr.Ttl && i > 0 {
+			return nil, "", fmt.Errorf("%w: mixed zones or DNSKEY TTL", ErrKey)
+		}
+		for j := range i {
+			if keys[j].DNSKEY.PublicKey == key.DNSKEY.PublicKey {
+				return nil, "", fmt.Errorf("%w: duplicate key", ErrKey)
+			}
+		}
+		keys[i] = key
 	}
-	probe := &dns.TXT{Hdr: dns.RR_Header{Name: strings.ToLower(key.DNSKEY.Hdr.Name),
+	return keys, origin, nil
+}
+
+// validateCoverage requires a signer of ordinary data and of key records for
+// every published algorithm (RFC 4035 section 2.2).
+func validateCoverage(published []dns.RR, keys []Key, data, keyRecords bool) error {
+	for _, rr := range published {
+		public, ok := rr.(*dns.DNSKEY)
+		if !ok {
+			continue
+		}
+		hasData, hasKeys := !data, !keyRecords
+		for i := range keys {
+			if keys[i].DNSKEY.Algorithm == public.Algorithm {
+				hasData = hasData || keys[i].Role.signsData()
+				hasKeys = hasKeys || keys[i].Role.signsKeys()
+			}
+		}
+		if !hasData || !hasKeys {
+			return fmt.Errorf("%w for algorithm %d", ErrInactive, public.Algorithm)
+		}
+	}
+	return nil
+}
+
+// validatePair proves that the private handle belongs to the public key.
+func validatePair(key Key) error {
+	probe := &dns.TXT{Hdr: dns.RR_Header{Name: key.DNSKEY.Hdr.Name,
 		Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0}, Txt: []string{"key-consistency"}}
 	sig := &dns.RRSIG{Hdr: probe.Hdr, TypeCovered: dns.TypeTXT, Algorithm: key.DNSKEY.Algorithm,
 		KeyTag:     key.DNSKEY.KeyTag(),

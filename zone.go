@@ -10,6 +10,7 @@ import (
 	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/authdns/internal/digest"
 	"github.com/djylb/authdns/internal/rrcheck"
+	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
 )
 
@@ -23,7 +24,8 @@ type rrkey struct {
 type rrsets map[uint16][]dns.RR
 
 // ZoneConfig supplies all default records, including exactly one apex SOA and
-// at least one apex NS. Signer manages DNSKEY, RRSIG and the denial chain when non-nil.
+// at least one apex NS. Signer manages DNSKEY, RRSIG and the denial chain when
+// non-nil. Its CDS and CDNSKEY records, if any, replace those in Records.
 // ValidUntil is an optional hard lease deadline for the entire publication.
 type ZoneConfig struct {
 	ValidUntil time.Time
@@ -34,6 +36,11 @@ type ZoneConfig struct {
 	Records      []dns.RR
 	Dynamic      []DynamicRRSet
 	Denial       dnssec.DenialMode
+	// Transfer offers the default image to transfer.Handler and Server.Notify
+	// after Publish, Replace or Reload. The zone is then signed once completely
+	// during Compile, and a changed image must advance the SOA serial. A server
+	// created with Open always offers its zones.
+	Transfer bool
 }
 
 // Zone is immutable and safe for concurrent queries. Construct it with Compile.
@@ -54,13 +61,30 @@ type Zone struct {
 	fast        map[rrkey][]byte
 	records     []dns.RR
 	input       []dns.RR
+	// image is the exported default publication of a zone with Transfer set.
+	image *transfer.Snapshot
+	// refused marks a declaration made by RefusedZone.
+	refused bool
+}
+
+// RefusedZone declares that the server does not answer for origin and every
+// name below it. Publish the result like a compiled zone. It takes priority over
+// an enclosing zone, its wildcards and its delegations. A zone published for a
+// more specific origin still answers. Records of an enclosing zone below origin
+// stay part of that zone's transfers and denial chain.
+func RefusedZone(origin string) (*Zone, error) {
+	name, err := Name(origin)
+	if err != nil {
+		return nil, err
+	}
+	return &Zone{origin: name, refused: true}, nil
 }
 
 // Compile copies, validates and indexes one complete default publication.
 func Compile(config ZoneConfig) (*Zone, error) {
 	var keys []dns.RR
 	if config.Signer != nil {
-		keys = config.Signer.DNSKEYs()
+		keys = config.Signer.KeyRecords()
 		if len(keys) == 0 {
 			return nil, dnssec.ErrKey
 		}
@@ -72,7 +96,29 @@ func Compile(config ZoneConfig) (*Zone, error) {
 	if len(z.nodes[z.origin][dns.TypeZONEMD]) > 0 && (z.signer != nil || digest.Validate(z.origin, z.records, nil) != nil) {
 		return nil, ErrZone
 	}
+	if z.signer != nil {
+		z.refresh, _ = z.signer.KeyLifetime()
+	}
+	if config.Transfer {
+		if err = z.exportImage(); err != nil {
+			return nil, err
+		}
+	}
 	return z, nil
+}
+
+// exportImage signs and stores the transfer image, so that publication needs
+// no signing callback.
+func (z *Zone) exportImage() error {
+	export, err := z.ExportSnapshot()
+	if err != nil {
+		return err
+	}
+	z.image, err = transfer.NewSnapshot(z.origin, export.Records)
+	if z.signer != nil {
+		z.refresh = export.RefreshAt
+	}
+	return err
 }
 
 func compileZone(config ZoneConfig, keys, denial []dns.RR) (*Zone, error) {
@@ -95,14 +141,18 @@ func compileZone(config ZoneConfig, keys, denial []dns.RR) (*Zone, error) {
 		z.maxHops = maxAliasHops
 	}
 	seen := make(map[rrkey]map[string]struct{})
+	signals := slices.ContainsFunc(keys, isSignal)
 	for i, record := range config.Records {
+		if signals && !rrcheck.IsNil(record) && isSignal(record) && dns.CanonicalName(record.Header().Name) == origin {
+			continue
+		}
 		if err = z.add(record, false, seen); err != nil {
 			return nil, fmt.Errorf("record %d: %w", i, err)
 		}
 	}
 	if len(keys) > 0 {
 		for _, record := range keys {
-			if !rrcheck.TypeMatches(record) || record.Header().Rrtype != dns.TypeDNSKEY || dns.CanonicalName(record.Header().Name) != origin {
+			if !rrcheck.TypeMatches(record) || record.Header().Rrtype != dns.TypeDNSKEY && !isSignal(record) || dns.CanonicalName(record.Header().Name) != origin {
 				return nil, ErrZone
 			}
 			if err = z.add(record, true, seen); err != nil {
@@ -159,6 +209,11 @@ func compileZone(config ZoneConfig, keys, denial []dns.RR) (*Zone, error) {
 		return nil, err
 	}
 	return z, nil
+}
+
+func isSignal(record dns.RR) bool {
+	kind := record.Header().Rrtype
+	return kind == dns.TypeCDS || kind == dns.TypeCDNSKEY
 }
 
 func (z *Zone) add(record dns.RR, generated bool, seen map[rrkey]map[string]struct{}) error {
@@ -346,11 +401,20 @@ func (z *Zone) lookup(name string) (rrsets, string) {
 // Origin returns the canonical absolute origin.
 func (z *Zone) Origin() string { return z.origin }
 
-// Serial returns the publication's SOA serial.
-func (z *Zone) Serial() uint32 { return z.soa.Serial }
+// Serial returns the publication's SOA serial, or zero for a refused name.
+func (z *Zone) Serial() uint32 {
+	if z.refused {
+		return 0
+	}
+	return z.soa.Serial
+}
 
-// Records returns a mutable copy of the default records, including DNSKEY when
-// signed. It never evaluates geography, health, flattening or dynamic callbacks.
+func (z *Zone) expired(now time.Time) bool {
+	return !z.validUntil.IsZero() && !now.Before(z.validUntil)
+}
+
+// Records returns a mutable copy of the default records, including the signer's
+// DNSKEY, CDS and CDNSKEY records. It never evaluates geography, health, flattening or dynamic callbacks.
 func (z *Zone) Records() []dns.RR { return cloneRecords(z.records) }
 
 // ExportRecords returns a complete default snapshot suitable for a zone file or
@@ -372,6 +436,9 @@ func (z *Zone) ExportRecords() ([]dns.RR, error) {
 // it with its own publication lease and flatten-cache deadlines, advance the SOA
 // serial for changed exports, then publish and notify authorized secondaries.
 func (z *Zone) ExportSnapshot() (dnssec.SignedSnapshot, error) {
+	if z.refused {
+		return dnssec.SignedSnapshot{}, ErrZone
+	}
 	if z.signer != nil {
 		publisher, ok := z.signer.(dnssec.Publisher)
 		if !ok {

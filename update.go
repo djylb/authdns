@@ -6,86 +6,134 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 
 	"github.com/djylb/authdns/internal/canonical"
 	"github.com/djylb/authdns/internal/rrcheck"
-	"github.com/djylb/authdns/internal/tsig"
+	"github.com/djylb/authdns/internal/transaction"
 	"github.com/djylb/authdns/transfer"
+	"github.com/djylb/authdns/tsig"
+	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
-// UpdateRule permits an authenticated key from a source prefix to change one zone.
-// Empty Owner and Types mean all names and all editable types respectively.
-// Only a rule without type restrictions allows deletion of an entire name.
+// UpdateError is an error that selects the DNS response code of an update.
+// UpdateConfig callbacks return it, possibly wrapped, to report a specific
+// outcome.
+type UpdateError int
+
+// Error returns the mnemonic of the response code.
+func (c UpdateError) Error() string { return "authdns: update answered " + dns.RcodeToString[int(c)] }
+
+// UpdateRequest is one authenticated and well-formed RFC 2136 message. Names
+// are canonical and lie within Origin. Callbacks must not modify the records.
+type UpdateRequest struct {
+	// Key is the canonical name of the key that signed the message.
+	Key    string
+	Origin string
+	// Prerequisites and Changes are the message sections in wire form: the
+	// class of each record selects its operation.
+	Prerequisites []dns.RR
+	Changes       []dns.RR
+	Client        Client
+}
+
+// Check evaluates the prerequisites against the complete published records of
+// the zone. A failed prerequisite is reported as an UpdateError.
+func (r UpdateRequest) Check(records []dns.RR) error {
+	records, err := normalizedRecords(records)
+	if err != nil {
+		return err
+	}
+	return r.check(records)
+}
+
+func (r UpdateRequest) check(records []dns.RR) error {
+	if code := prerequisites(records, r.Prerequisites); code != dns.RcodeSuccess {
+		return UpdateError(code)
+	}
+	return nil
+}
+
+// Apply returns the records after all changes, without evaluating the
+// prerequisites, and whether anything changed. The input is not modified. The
+// last accepted addition sets the TTL of its entire RRset. If the records
+// include the SOA and the changes do not already advance it, Apply does.
+func (r UpdateRequest) Apply(records []dns.RR) ([]dns.RR, bool, error) {
+	records, err := normalizedRecords(records)
+	if err != nil {
+		return nil, false, err
+	}
+	result, changed := r.apply(records)
+	return result, changed, nil
+}
+
+// apply consumes records.
+func (r UpdateRequest) apply(records []dns.RR) ([]dns.RR, bool) {
+	soaIndex := func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeSOA }
+	var before uint32
+	if i := slices.IndexFunc(records, soaIndex); i >= 0 {
+		before = records[i].(*dns.SOA).Serial
+	}
+	records, changed := applyEdits(records, r.Origin, r.Changes)
+	if !changed {
+		return records, false
+	}
+	if i := slices.IndexFunc(records, soaIndex); i >= 0 {
+		if soa := records[i].(*dns.SOA); soa.Serial == before {
+			soa.Serial = transfer.NextSerial(before)
+		}
+	}
+	return records, true
+}
+
+func normalizedRecords(records []dns.RR) ([]dns.RR, error) {
+	result := make([]dns.RR, len(records))
+	for i, rr := range records {
+		if !rrcheck.TypeMatches(rr) {
+			return nil, ErrZone
+		}
+		result[i] = dns.Copy(rr)
+		if err := normalizeRecord(result[i]); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// UpdateRule permits a key from a source prefix to change one zone. Empty
+// Owner and Types mean all names and all editable types respectively. Only a
+// rule without type restrictions allows deletion of an entire name.
 type UpdateRule struct {
 	Prefix  netip.Prefix
 	KeyName string
 	Origin  string
 	Owner   string
-	Types   []uint16
+	// Below extends the rule from Owner to every name below it.
+	Below bool
+	Types []uint16
 }
 
-// UpdateHandler authenticates RFC 2136 requests for a transactional server.
-// The last accepted addition sets the TTL of the entire RRset. Concurrent
-// updates reevaluate their prerequisites if another local publication wins.
-type UpdateHandler struct {
-	server    *Server
-	response  *SIG0Key
-	algorithm string
-	public    map[string]*dns.KEY
-	secrets   map[string]string
-	rules     []UpdateRule
+func (r UpdateRule) covers(name string, kind uint16) bool {
+	owned := r.Owner == "" || name == r.Owner || r.Below && dns.IsSubDomain(r.Owner, name)
+	return owned && (len(r.Types) == 0 || slices.Contains(r.Types, kind))
 }
 
-// UpdateOptions pins TSIG and SIG(0) credentials. Key names must be disjoint.
-// Algorithm defaults to HMAC-SHA256. ResponseKey signs authenticated SIG(0) replies.
-type UpdateOptions struct {
-	Secrets     map[string]string
-	Algorithm   string
-	PublicKeys  []dns.KEY
-	ResponseKey *SIG0Key
-	Rules       []UpdateRule
-}
-
-// NewUpdateHandler validates an UPDATE policy for NetworkOptions.Updates.
-func (s *Server) NewUpdateHandler(auth UpdateOptions) (*UpdateHandler, error) {
-	rules := auth.Rules
-	algorithm, err := tsig.Algorithm(auth.Algorithm)
-	if err != nil {
-		return nil, fmt.Errorf("%w: algorithm: %w", ErrConfig, err)
-	}
-	keys, err := tsig.Secrets(auth.Secrets)
-	if err != nil || s.db == nil || len(rules) == 0 {
-		return nil, ErrConfig
-	}
-	h := &UpdateHandler{server: s, secrets: keys, algorithm: algorithm, public: make(map[string]*dns.KEY)}
-	if auth.ResponseKey != nil {
-		k := *auth.ResponseKey
-		if len(auth.PublicKeys) == 0 || !k.valid() {
-			return nil, fmt.Errorf("%w: response key", ErrConfig)
+// AuthorizeRules returns an UpdatePolicy.Authorize function that accepts a
+// request when the rules for its key, source and zone cover the owner and type
+// of every prerequisite and change.
+func AuthorizeRules(rules ...UpdateRule) (func(context.Context, UpdateRequest) error, error) {
+	rules = slices.Clone(rules)
+	for i := range rules {
+		r := &rules[i]
+		var err error
+		if r.KeyName, err = Name(r.KeyName); err != nil {
+			return nil, fmt.Errorf("%w: update key: %w", ErrConfig, err)
 		}
-		h.response = &k
-	}
-	for _, k := range auth.PublicKeys {
-		name, e := Name(k.Hdr.Name)
-		if e != nil || keys[name] != "" || h.public[name] != nil || k.Hdr.Rrtype != dns.TypeKEY || k.Hdr.Class != dns.ClassINET || k.Protocol != 3 || k.PublicKey == "" {
-			return nil, ErrConfig
+		if !r.Prefix.IsValid() || r.Prefix != r.Prefix.Masked() || r.Prefix.Addr().Is4In6() {
+			return nil, fmt.Errorf("%w: update source", ErrConfig)
 		}
-		switch k.Algorithm {
-		case dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED25519:
-		default:
-			return nil, ErrConfig
-		}
-		k.Hdr.Name = name
-		h.public[name] = &k
-	}
-	for _, r := range rules {
-		r.KeyName, err = Name(r.KeyName)
-		if err != nil || (keys[r.KeyName] == "" && h.public[r.KeyName] == nil) || !r.Prefix.IsValid() || r.Prefix != r.Prefix.Masked() || r.Prefix.Addr().Is4In6() {
-			return nil, ErrConfig
-		}
-		r.Origin, err = Name(r.Origin)
-		if err != nil {
+		if r.Origin, err = Name(r.Origin); err != nil {
 			return nil, fmt.Errorf("%w: update origin: %w", ErrConfig, err)
 		}
 		if r.Owner != "" {
@@ -96,181 +144,278 @@ func (s *Server) NewUpdateHandler(auth UpdateOptions) (*UpdateHandler, error) {
 		}
 		r.Types = slices.Clone(r.Types)
 		if slices.Contains(r.Types, dns.TypeANY) {
-			return nil, ErrConfig
+			return nil, fmt.Errorf("%w: update type ANY", ErrConfig)
 		}
-		h.rules = append(h.rules, r)
+	}
+	return func(_ context.Context, request UpdateRequest) error {
+		matching := make([]UpdateRule, 0, 1)
+		for _, r := range rules {
+			if r.KeyName == request.Key && r.Origin == request.Origin && r.Prefix.Contains(request.Client.Address) {
+				matching = append(matching, r)
+			}
+		}
+		if len(matching) == 0 {
+			return UpdateError(dns.RcodeRefused)
+		}
+		for _, section := range [][]dns.RR{request.Prerequisites, request.Changes} {
+			for _, rr := range section {
+				h := rr.Header()
+				if !slices.ContainsFunc(matching, func(r UpdateRule) bool { return r.covers(h.Name, h.Rrtype) }) {
+					return UpdateError(dns.RcodeRefused)
+				}
+			}
+		}
+		return nil
+	}, nil
+}
+
+// UpdatePolicy holds the credentials and permissions of an UpdateHandler. Key
+// names must be unique across TSIG and SIG(0). The zero value refuses every
+// request.
+type UpdatePolicy struct {
+	Keys       []tsig.Key
+	PublicKeys []dns.KEY
+	// ResponseKey signs replies to authenticated SIG(0) requests.
+	ResponseKey *SIG0Key
+	// Authorize decides whether an authenticated request may proceed. An error
+	// refuses it. Use AuthorizeRules for a static list. Nil refuses all.
+	Authorize func(context.Context, UpdateRequest) error
+}
+
+// UpdateConfig connects an UpdateHandler to the owner of the zone data.
+type UpdateConfig struct {
+	Policy UpdatePolicy
+	// Commit checks the prerequisites and stores the changes in one atomic
+	// operation. An error other than an UpdateError is answered with SERVFAIL.
+	// Use Server.CommitUpdate for a server created with Open.
+	Commit func(context.Context, UpdateRequest) error
+	Clock  timeshim.Clock
+}
+
+// UpdateService answers complete UPDATE packets for a listener. UpdateHandler
+// implements it. Another implementation can relay the packet to a primary and
+// return its signed reply unchanged. ServeUpdate runs on the listener's worker
+// and must honor the context. An error means that the packet gets no reply.
+type UpdateService interface {
+	ServeUpdate(ctx context.Context, packet []byte, client Client) ([]byte, error)
+}
+
+// UpdateHandler authenticates RFC 2136 requests, asks the policy for
+// permission and passes them to the commit callback. Requests may run
+// concurrently. It holds no lock while calling back.
+type UpdateHandler struct {
+	policy atomic.Pointer[updatePolicy]
+	commit func(context.Context, UpdateRequest) error
+	clock  timeshim.Clock
+}
+
+// updatePolicy is the validated immutable form that one request pins.
+type updatePolicy struct {
+	keys      transaction.Keyring
+	public    map[string]*dns.KEY
+	response  *SIG0Key
+	authorize func(context.Context, UpdateRequest) error
+}
+
+// NewUpdateHandler validates the configuration for NetworkOptions.Updates.
+func NewUpdateHandler(config UpdateConfig) (*UpdateHandler, error) {
+	if config.Commit == nil {
+		return nil, fmt.Errorf("%w: missing update commit", ErrConfig)
+	}
+	h := &UpdateHandler{commit: config.Commit, clock: timeshim.Or(config.Clock)}
+	if err := h.SetPolicy(config.Policy); err != nil {
+		return nil, err
 	}
 	return h, nil
 }
 
-func (h *UpdateHandler) bind(ctx context.Context, srv *dns.Server, onError func(error)) error {
-	if srv.TsigSecret == nil {
-		srv.TsigSecret = make(map[string]string)
+// SetPolicy atomically replaces all credentials and permissions. A request
+// keeps the policy it started with. An invalid policy leaves the current one
+// in place.
+func (h *UpdateHandler) SetPolicy(input UpdatePolicy) error {
+	keys, err := transaction.NewKeyring(input.Keys)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrConfig, err)
 	}
-	for k, v := range h.secrets {
-		if current := srv.TsigSecret[k]; current != "" && current != v {
-			return ErrConfig
+	p := &updatePolicy{keys: keys, public: make(map[string]*dns.KEY, len(input.PublicKeys)), authorize: input.Authorize}
+	if input.ResponseKey != nil {
+		k := *input.ResponseKey
+		if !k.valid() {
+			return fmt.Errorf("%w: response key", ErrConfig)
 		}
-		srv.TsigSecret[k] = v
+		p.response = &k
 	}
-	srv.MsgAcceptFunc = func(header dns.Header) dns.MsgAcceptAction {
-		if header.Bits&0x8000 == 0 && header.Bits>>11&15 == dns.OpcodeUpdate && header.Qdcount == 1 && header.Arcount <= 2 {
-			return dns.MsgAccept
+	for _, k := range input.PublicKeys {
+		name, nameErr := Name(k.Hdr.Name)
+		_, shared := keys[name]
+		if nameErr != nil || shared || p.public[name] != nil || k.PublicKey == "" || !validSIG0(k) {
+			return fmt.Errorf("%w: public key", ErrConfig)
 		}
-		return dns.DefaultMsgAcceptFunc(header)
+		k.Hdr.Name = name
+		p.public[name] = &k
 	}
-	next := srv.Handler
-	srv.Handler = dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
-		if m.Opcode != dns.OpcodeUpdate {
-			next.ServeDNS(w, m)
-			return
-		}
-		addr, ok := w.RemoteAddr().(*updateAddr)
-		if !ok {
-			return
-		}
-		b, err := h.packet(ctx, addr.packet, peerAddress(addr.Addr), true)
-		if err == nil {
-			_, err = w.Write(b)
-		}
-		if err != nil && onError != nil {
-			onError(err)
-		}
-	})
+	h.policy.Store(p)
 	return nil
 }
 
-// Packet verifies a complete UDP UPDATE and encodes the transaction response.
-func (h *UpdateHandler) Packet(ctx context.Context, raw []byte, peer netip.Addr) ([]byte, error) {
-	return h.packet(ctx, raw, peer, false)
-}
-
-func (h *UpdateHandler) packet(ctx context.Context, raw []byte, peer netip.Addr, stream bool) ([]byte, error) {
+// ServeUpdate verifies a complete UPDATE packet and encodes the transaction
+// response. Client.Transport selects the datagram or stream size budget.
+func (h *UpdateHandler) ServeUpdate(ctx context.Context, packet []byte, client Client) ([]byte, error) {
 	m := new(dns.Msg)
-	if len(raw) > dns.MaxMsgSize || m.Unpack(raw) != nil || m.Response || m.Opcode != dns.OpcodeUpdate {
+	if len(packet) > dns.MaxMsgSize || m.Unpack(packet) != nil || m.Response || m.Opcode != dns.OpcodeUpdate {
 		return nil, ErrPacket
 	}
-	limit := tsig.Limit(m)
-	if stream {
+	policy := h.policy.Load()
+	client.Address = client.Address.Unmap()
+	limit := transaction.Limit(m)
+	if client.Transport.IsStream() {
 		limit = dns.MaxMsgSize
 	}
 	sig := m.IsTsig()
 	if sig == nil {
-		reply := h.sigReply(ctx, m, raw, peer)
-		if reply == nil {
+		key := policy.verifySIG0(m, packet)
+		if key == "" {
 			return nil, ErrPacket
 		}
-		if h.response != nil {
-			return h.response.sign(raw, reply, limit, h.server.clock.Now())
+		code := dns.RcodeFormatError
+		if rrcheck.ValidSubnetWire(packet) {
+			code = h.process(ctx, policy, m, client, key)
+		}
+		reply := transaction.Reply(m, code)
+		if policy.response != nil {
+			return policy.response.sign(packet, reply, limit, h.clock.Now())
 		}
 		return reply.Pack()
 	}
-	now := h.server.clock.Now()
-	key, reply := tsig.Check(m, raw, nil, h.secrets, h.algorithm, now)
+	now := h.clock.Now()
+	key, credential, reply := transaction.Check(m, packet, policy.keys, now)
 	if reply == nil {
-		reply = tsig.Reply(m, h.process(ctx, m, peer.Unmap(), key))
-		reply.SetTsig(sig.Hdr.Name, h.algorithm, sig.Fudge, now.Unix())
+		reply = transaction.Reply(m, h.process(ctx, policy, m, client, key))
+		reply.SetTsig(sig.Hdr.Name, credential.Algorithm, sig.Fudge, now.Unix())
 	}
-	packet, _, err := tsig.Encode(reply, h.secrets[key], sig.MAC, false, limit)
-	return packet, err
+	encoded, _, err := transaction.Encode(reply, credential.Secret, sig.MAC, false, limit)
+	return encoded, err
 }
 
-func (h *UpdateHandler) process(ctx context.Context, m *dns.Msg, peer netip.Addr, key string) int {
-	if code := tsig.EDNS(m); code != 0 {
+func (h *UpdateHandler) process(ctx context.Context, policy *updatePolicy, m *dns.Msg, client Client, key string) int {
+	if code := transaction.EDNS(m); code != 0 {
 		return code
 	}
-	if len(m.Question) != 1 || m.Question[0].Qtype != dns.TypeSOA || m.Question[0].Qclass != dns.ClassINET || len(m.Extra) > 2 || len(m.Extra) == 2 && m.Extra[0].Header().Rrtype != dns.TypeOPT {
-		return dns.RcodeFormatError
+	request, code := parseUpdate(m)
+	if code != dns.RcodeSuccess {
+		return code
+	}
+	request.Key, request.Client = key, client
+	if policy.authorize == nil {
+		return dns.RcodeRefused
+	}
+	if err := policy.authorize(ctx, request); err != nil {
+		return updateCode(err, dns.RcodeRefused)
+	}
+	return updateCode(h.commit(ctx, request), dns.RcodeServerFailure)
+}
+
+func updateCode(err error, fallback int) int {
+	if err == nil {
+		return dns.RcodeSuccess
+	}
+	// A callback error can never turn into a success reply.
+	if code, ok := errors.AsType[UpdateError](err); ok && code != dns.RcodeSuccess {
+		return int(code)
+	}
+	return fallback
+}
+
+// parseUpdate validates the sections of an authenticated message and
+// canonicalizes its records in place.
+func parseUpdate(m *dns.Msg) (UpdateRequest, int) {
+	var request UpdateRequest
+	if len(m.Question) != 1 || m.Question[0].Qtype != dns.TypeSOA || m.Question[0].Qclass != dns.ClassINET {
+		return request, dns.RcodeFormatError
 	}
 	origin, err := Name(m.Question[0].Name)
 	if err != nil {
-		return dns.RcodeFormatError
-	}
-	allowed := func(name string, kind uint16) bool {
-		for _, r := range h.rules {
-			if r.KeyName == key && r.Origin == origin && r.Prefix.Contains(peer) && (name == "" || (r.Owner == "" || name == r.Owner) && (len(r.Types) == 0 || slices.Contains(r.Types, kind))) {
-				return true
-			}
-		}
-		return false
-	}
-	if !allowed("", 0) {
-		return dns.RcodeRefused
+		return request, dns.RcodeFormatError
 	}
 	for i, section := range [][]dns.RR{m.Answer, m.Ns} {
 		for _, rr := range section {
-			hdr := rr.Header()
-			hdr.Name, err = Name(hdr.Name)
-			if err != nil {
-				return dns.RcodeFormatError
-			}
-			if !dns.IsSubDomain(origin, hdr.Name) {
-				return dns.RcodeNotZone
-			}
-			if !allowed(hdr.Name, hdr.Rrtype) {
-				return dns.RcodeRefused
-			}
-			if hdr.Rrtype != dns.TypeANY && !rrcheck.Publishable(hdr.Rrtype) {
-				return dns.RcodeFormatError
-			}
-			switch hdr.Rrtype {
-			case dns.TypeDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeRRSIG:
-				return dns.RcodeRefused
-			default:
-			}
-			if (i == 0 || hdr.Class != dns.ClassINET) && hdr.Ttl != 0 {
-				return dns.RcodeFormatError
-			}
-			switch hdr.Class {
-			case dns.ClassANY, dns.ClassNONE:
-				if i == 0 || hdr.Class == dns.ClassANY {
-					if hdr.Rdlength != 0 {
-						return dns.RcodeFormatError
-					}
-					continue
-				}
-			case dns.ClassINET:
-			default:
-				return dns.RcodeFormatError
-			}
-			if hdr.Rrtype == dns.TypeANY || normalizeRecord(rr) != nil || !rrcheck.AddressValid(rr) || hdr.Rrtype == typeWKS && len(recordData(rr)) < 5 {
-				return dns.RcodeFormatError
+			if code := parseUpdateRecord(origin, rr, i == 0); code != dns.RcodeSuccess {
+				return request, code
 			}
 		}
 	}
-	s := h.server
-	for {
-		view := s.view.Load()
-		zone := view.zones[origin]
-		if zone == nil {
-			return dns.RcodeNotAuth
-		}
-		if !zone.validUntil.IsZero() && !s.clock.Now().Before(zone.validUntil) {
-			return dns.RcodeServerFailure
-		}
-		records := zone.editable()
-		if code := prerequisites(records, m.Answer); code != dns.RcodeSuccess {
-			return code
-		}
-		records, changed := applyEdits(records, origin, m.Ns)
-		if !changed {
+	request.Origin, request.Prerequisites, request.Changes = origin, m.Answer, m.Ns
+	return request, dns.RcodeSuccess
+}
+
+func parseUpdateRecord(origin string, rr dns.RR, prerequisite bool) int {
+	hdr := rr.Header()
+	var err error
+	hdr.Name, err = Name(hdr.Name)
+	if err != nil {
+		return dns.RcodeFormatError
+	}
+	if !dns.IsSubDomain(origin, hdr.Name) {
+		return dns.RcodeNotZone
+	}
+	if hdr.Rrtype != dns.TypeANY && !rrcheck.Publishable(hdr.Rrtype) {
+		return dns.RcodeFormatError
+	}
+	switch hdr.Rrtype {
+	case dns.TypeDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeRRSIG:
+		return dns.RcodeRefused
+	default:
+	}
+	if (prerequisite || hdr.Class != dns.ClassINET) && hdr.Ttl != 0 {
+		return dns.RcodeFormatError
+	}
+	switch hdr.Class {
+	case dns.ClassANY, dns.ClassNONE:
+		if prerequisite || hdr.Class == dns.ClassANY {
+			if hdr.Rdlength != 0 {
+				return dns.RcodeFormatError
+			}
 			return dns.RcodeSuccess
 		}
-		for _, record := range records {
-			if soa, ok := record.(*dns.SOA); ok {
-				if soa.Serial == zone.Serial() {
-					soa.Serial = transfer.NextSerial(soa.Serial)
-				}
-				break
-			}
+	case dns.ClassINET:
+	default:
+		return dns.RcodeFormatError
+	}
+	if hdr.Rrtype == dns.TypeANY || normalizeRecord(rr) != nil || !rrcheck.AddressValid(rr) || hdr.Rrtype == typeWKS && len(recordData(rr)) < 5 {
+		return dns.RcodeFormatError
+	}
+	return dns.RcodeSuccess
+}
+
+// CommitUpdate is the UpdateConfig.Commit callback of a server created with
+// Open. It evaluates the prerequisites again if another local publication
+// wins.
+func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error {
+	if s.db == nil {
+		return ErrZone
+	}
+	for {
+		view := s.view.Load()
+		zone := view.zones[request.Origin]
+		if zone == nil {
+			return UpdateError(dns.RcodeNotAuth)
 		}
-		if err = s.commit(ctx, view.revision, key, ZoneConfig{Origin: origin, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease}); err != nil {
-			if errors.Is(err, ErrRevision) && s.view.Load() != view && ctx.Err() == nil {
-				continue
-			}
-			return dns.RcodeServerFailure
+		if zone.expired(s.clock.Now()) {
+			return ErrUnavailable
 		}
-		return dns.RcodeSuccess
+		records := zone.editable()
+		if err := request.check(records); err != nil {
+			return err
+		}
+		records, changed := request.apply(records)
+		if !changed {
+			return nil
+		}
+		err := s.commit(ctx, view.revision, request.Key, ZoneConfig{Origin: request.Origin, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
+		if errors.Is(err, ErrRevision) && s.view.Load() != view && ctx.Err() == nil {
+			continue
+		}
+		return err
 	}
 }
 

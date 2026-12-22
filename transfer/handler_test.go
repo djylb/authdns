@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/authdns/tsig"
 	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
@@ -24,53 +24,24 @@ func testSecret() string {
 	return base64.StdEncoding.EncodeToString([]byte("deterministic-test-key-32-bytes!!"))
 }
 
-type recordingWriter struct {
-	remote     net.Addr
-	status     error
-	output     []*dns.Msg
-	wire       [][]byte
-	secret     string
-	mac        string
-	timersOnly bool
-	closed     bool
-	afterWrite func()
-}
+const testKey = "transfer.example."
 
-func newRecordingWriter() *recordingWriter {
-	return &recordingWriter{remote: net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.5:1234"))}
-}
+func testKeys() []tsig.Key { return []tsig.Key{{Name: testKey, Secret: testSecret()}} }
 
-func (w *recordingWriter) LocalAddr() net.Addr  { return &net.TCPAddr{} }
-func (w *recordingWriter) RemoteAddr() net.Addr { return w.remote }
-func (w *recordingWriter) TsigStatus() error    { return w.status }
-func (w *recordingWriter) Hijack()              {}
+func testPeer() netip.Addr { return netip.MustParseAddr("192.0.2.5") }
 
-func (w *recordingWriter) Close() error {
-	w.closed = true
-	return nil
-}
-
-func (w *recordingWriter) TsigTimersOnly(value bool) { w.timersOnly = value }
-
-func (w *recordingWriter) Write(raw []byte) (int, error) {
-	w.wire = append(w.wire, append([]byte(nil), raw...))
-	return len(raw), nil
-}
-
-func (w *recordingWriter) WriteMsg(message *dns.Msg) error {
-	w.output = append(w.output, message.Copy())
-	if w.secret != "" && message.IsTsig() != nil {
-		raw, mac, err := dns.TsigGenerate(message.Copy(), w.secret, w.mac, w.timersOnly)
-		if err != nil {
-			return err
-		}
-		w.mac = mac
-		w.wire = append(w.wire, raw)
+// collect runs one stream request and decodes its response messages.
+func collect(t *testing.T, h *Handler, raw []byte, peer netip.Addr) []*dns.Msg {
+	t.Helper()
+	var messages []*dns.Msg
+	if err := h.Stream(t.Context(), raw, peer, func(frame []byte) error {
+		m := new(dns.Msg)
+		messages = append(messages, m)
+		return m.Unpack(frame)
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if w.afterWrite != nil {
-		w.afterWrite()
-	}
-	return nil
+	return messages
 }
 
 func signedRequest(t *testing.T, qtype uint16, serial uint32, now time.Time) (*dns.Msg, []byte) {
@@ -95,157 +66,169 @@ func signedRequest(t *testing.T, qtype uint16, serial uint32, now time.Time) (*d
 	return request, raw
 }
 
-func testHandler(t *testing.T, count int, now time.Time) (*Handler, *dns.Server, *timeshim.Fake) {
+func testHandler(t *testing.T, count int, now time.Time) (*Handler, *timeshim.Fake) {
 	t.Helper()
 	clock := timeshim.NewFake(now)
-	store := testStore(t, StoreOptions{})
+	store := NewStore(StoreOptions{})
 	if err := store.Publish(testSnapshot(t, 10, count)); err != nil {
 		t.Fatal(err)
 	}
-	handler, err := New(Config{Enabled: true, Store: store, Clock: clock, Secrets: map[string]string{"transfer.example.": testSecret()}, Peers: []Peer{{Prefix: netip.MustParsePrefix("192.0.2.0/24"), KeyName: "transfer.example.", Zones: []string{"example.test."}}}, Limits: Limits{MessageBytes: 2048}})
+	handler, err := New(Config{Store: store, Clock: clock, Policy: testPolicy(), Limits: Limits{MessageBytes: 2048}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := new(dns.Server)
-	if err = handler.Bind(t.Context(), server, nil); err != nil {
-		t.Fatal(err)
-	}
-	return handler, server, clock
+	return handler, clock
 }
 
-func TestBindAndAuthorization(t *testing.T) {
-	handler, server, clock := testHandler(t, 2, time.Unix(1700000000, 0))
-	request, _ := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
-	writer := newRecordingWriter()
-	handler.ServeDNS(writer, request)
-	if writer.output[0].Rcode != dns.RcodeRefused {
-		t.Fatal("bare handler must refuse an unverified transport")
-	}
-	writer = newRecordingWriter()
-	server.Handler.ServeDNS(writer, request)
-	if len(writer.output) != 1 || writer.output[0].Rcode != dns.RcodeSuccess || len(writer.output[0].Answer) != 6 {
+func testPolicy() Policy {
+	return Policy{Keys: testKeys(), Peers: []Peer{{Prefix: netip.MustParsePrefix("192.0.2.0/24"), KeyName: testKey, Zones: []string{"example.test."}}}}
+}
+
+func TestAuthorization(t *testing.T) {
+	handler, clock := testHandler(t, 2, time.Unix(1700000000, 0))
+	request, raw := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
+	if got := collect(t, handler, raw, testPeer()); len(got) != 1 || got[0].Rcode != dns.RcodeSuccess || len(got[0].Answer) != 6 {
 		t.Fatal("authorized AXFR")
 	}
-	writer = newRecordingWriter()
-	writer.remote = net.TCPAddrFromAddrPort(netip.MustParseAddrPort("198.51.100.5:1234"))
-	server.Handler.ServeDNS(writer, request)
-	if writer.output[0].Rcode != dns.RcodeRefused {
+	if got := collect(t, handler, raw, netip.MustParseAddr("198.51.100.5")); got[0].Rcode != dns.RcodeRefused {
 		t.Fatal("unlisted peer accepted")
 	}
-	writer = newRecordingWriter()
-	writer.status = dns.ErrSig
-	server.Handler.ServeDNS(writer, request)
-	if sig := writer.output[0].IsTsig(); writer.output[0].Rcode != dns.RcodeNotAuth || sig == nil || sig.Error != dns.RcodeBadSig {
+	forged := slices.Clone(raw)
+	forged[13] ^= 0x20
+	if got := collect(t, handler, forged, testPeer())[0]; got.Rcode != dns.RcodeNotAuth || got.IsTsig() == nil || got.IsTsig().Error != dns.RcodeBadSig {
 		t.Fatal("failed authentication accepted")
 	}
-	if server.TsigSecret["transfer.example."] != testSecret() || server.TsigProvider == nil {
-		t.Fatal("Bind did not install verifier")
-	}
-	secrets := handler.Secrets()
-	delete(secrets, "transfer.example.")
-	if len(handler.Secrets()) != 1 {
-		t.Fatal("secret map escaped")
-	}
-}
-
-func TestDisabledAndOrdinaryDispatch(t *testing.T) {
-	handler, err := New(Config{})
+	request.Extra = nil
+	unsigned, err := request.Pack()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ordinary := 0
-	server := new(dns.Server)
-	if err = handler.Bind(t.Context(), server, dns.HandlerFunc(func(dns.ResponseWriter, *dns.Msg) { ordinary++ })); err != nil {
+	if got := collect(t, handler, unsigned, testPeer())[0]; got.Rcode != dns.RcodeRefused || got.IsTsig() != nil {
+		t.Fatal("unsigned request accepted")
+	}
+	if err = handler.SetPolicy(Policy{}); err != nil {
 		t.Fatal(err)
 	}
-	request, _ := signedRequest(t, dns.TypeAXFR, 0, time.Unix(1700000000, 0))
-	writer := newRecordingWriter()
-	server.Handler.ServeDNS(writer, request)
-	if writer.output[0].Rcode != dns.RcodeRefused || handler.Stats().Refused != 1 {
-		t.Fatal("zero config enabled a transfer")
-	}
-	request.SetQuestion("example.test.", dns.TypeA)
-	server.Handler.ServeDNS(writer, request)
-	if ordinary != 1 {
-		t.Fatal("normal handler was not called")
+	if got := collect(t, handler, raw, testPeer())[0]; got.Rcode != dns.RcodeNotAuth || got.IsTsig().Error != dns.RcodeBadKey {
+		t.Fatal("removed key accepted")
 	}
 }
 
-func TestUDPAndIXFR(t *testing.T) {
-	_, server, clock := testHandler(t, 2, time.Unix(1700000000, 0))
-	request, _ := signedRequest(t, dns.TypeIXFR, 9, clock.Now())
-	writer := newRecordingWriter()
-	writer.remote = net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.5:1234"))
-	server.Handler.ServeDNS(writer, request)
-	if len(writer.output) != 1 || len(writer.output[0].Answer) != 1 || writer.output[0].Answer[0].(*dns.SOA).Serial != 10 {
-		t.Fatal("UDP IXFR must return current SOA")
+func TestAccepts(t *testing.T) {
+	for kind, want := range map[uint16]bool{dns.TypeA: false, dns.TypeAXFR: true, dns.TypeIXFR: true} {
+		raw, err := new(dns.Msg).SetQuestion("example.test.", kind).Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if Accepts(raw) != want {
+			t.Error(kind)
+		}
+		raw[2] |= 0x80
+		if Accepts(raw) || Accepts(raw[:len(raw)-1]) {
+			t.Error("response or truncated packet accepted")
+		}
 	}
-	request, _ = signedRequest(t, dns.TypeAXFR, 0, clock.Now())
-	writer.output = nil
-	server.Handler.ServeDNS(writer, request)
-	if writer.output[0].Rcode != dns.RcodeRefused {
-		t.Fatal("UDP AXFR accepted")
+	raw, err := new(dns.Msg).SetNotify("example.test.").Pack()
+	if err != nil || !Accepts(raw) {
+		t.Error("NOTIFY", err)
 	}
 }
 
-func TestTSIGStreamingInteroperability(t *testing.T) {
+func TestSourceOnlyPeer(t *testing.T) {
+	handler, clock := testHandler(t, 150, time.Unix(1700000000, 0))
+	policy := testPolicy()
+	policy.Peers = []Peer{{Prefix: netip.MustParsePrefix("192.0.2.5/32"), SourceOnly: true, Zones: []string{"example.test."}}}
+	if err := handler.SetPolicy(policy); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := new(dns.Msg).SetAxfr("example.test.").Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := collect(t, handler, raw, testPeer())
+	records := 0
+	for _, m := range messages {
+		records += len(m.Answer)
+		if m.IsTsig() != nil {
+			t.Error("unsigned request got a signed reply")
+		}
+	}
+	if len(messages) < 2 || records != 154 {
+		t.Fatal(len(messages), records)
+	}
+	if got := collect(t, handler, raw, netip.MustParseAddr("192.0.2.6")); got[0].Rcode != dns.RcodeRefused {
+		t.Fatal("other source accepted")
+	}
+	_, signed := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
+	if got := collect(t, handler, signed, testPeer()); got[0].Rcode != dns.RcodeSuccess || got[0].IsTsig() == nil {
+		t.Fatal("signed request from a trusted source")
+	}
+	signed[13] ^= 0x20
+	if got := collect(t, handler, signed, testPeer()); got[0].Rcode != dns.RcodeNotAuth {
+		t.Fatal("a source-only peer bypassed TSIG verification")
+	}
+}
+
+// A transfer in progress must finish with the credential it started with.
+func TestPolicyChangeDuringTransfer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		handler, server, clock := testHandler(t, 150, time.Now())
-		request, _ := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
-		writer := newRecordingWriter()
-		writer.secret, writer.mac = testSecret(), request.IsTsig().MAC
-		server.Handler.ServeDNS(writer, request)
-		if len(writer.wire) < 2 || handler.Stats().Completed != 1 {
-			t.Fatal("expected a complete multi-message transfer")
-		}
+		handler, clock := testHandler(t, 150, time.Now())
+		request, raw := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
 		mac := request.IsTsig().MAC
-		count := 0
-		for i, raw := range writer.wire {
-			if len(raw) > 2048 {
-				t.Fatal("message bound exceeded")
+		messages, records := 0, 0
+		err := handler.Stream(t.Context(), raw, testPeer(), func(frame []byte) error {
+			if e := handler.SetPolicy(Policy{}); e != nil {
+				return e
 			}
-			if err := dns.TsigVerify(slices.Clone(raw), testSecret(), mac, i != 0); err != nil {
-				t.Fatalf("message %d TSIG chain: %v", i, err)
+			m := new(dns.Msg)
+			if e := m.Unpack(frame); e != nil {
+				return e
 			}
-			var message dns.Msg
-			if err := message.Unpack(raw); err != nil {
-				t.Fatal(err)
+			if len(frame) > 2048 || !m.Authoritative {
+				t.Error("message bound or header")
 			}
-			if message.Rcode != dns.RcodeSuccess || !message.Authoritative {
-				t.Fatal("transfer response header")
+			if e := dns.TsigVerify(frame, testSecret(), mac, messages != 0); e != nil {
+				return e
 			}
-			mac = message.IsTsig().MAC
-			count += len(message.Answer)
+			mac = m.IsTsig().MAC
+			messages++
+			records += len(m.Answer)
+			return nil
+		})
+		if err != nil || messages < 2 || records != 154 || handler.Stats().Completed != 1 {
+			t.Fatal(err, messages, records)
 		}
-		if count != 154 {
-			t.Fatalf("record count: %d", count)
+		if got := collect(t, handler, raw, testPeer()); got[0].Rcode != dns.RcodeNotAuth {
+			t.Fatal("new request used the old policy")
 		}
 	})
 }
 
 func TestTransferTimeAndConcurrencyBudgets(t *testing.T) {
-	handler, server, clock := testHandler(t, 150, time.Unix(1700000000, 0))
-	request, _ := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
-	writer := newRecordingWriter()
-	writer.afterWrite = func() { clock.Advance(30 * time.Second) }
-	server.Handler.ServeDNS(writer, request)
-	if len(writer.output) != 1 || !writer.closed || handler.Stats().Failed != 1 {
-		t.Fatal("elapsed transfer limit was not enforced between chunks")
+	handler, clock := testHandler(t, 150, time.Unix(1700000000, 0))
+	_, raw := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
+	frames := 0
+	err := handler.Stream(t.Context(), raw, testPeer(), func([]byte) error {
+		frames++
+		clock.Advance(30 * time.Second)
+		return nil
+	})
+	if frames != 1 || !errors.Is(err, ErrLimit) || handler.Stats().Failed != 1 {
+		t.Fatal("elapsed transfer limit was not enforced between chunks", err)
 	}
 	handler.slots <- struct{}{}
 	handler.slots <- struct{}{}
-	writer = newRecordingWriter()
-	server.Handler.ServeDNS(writer, request)
+	got := collect(t, handler, raw, testPeer())
 	<-handler.slots
 	<-handler.slots
-	if writer.output[0].Rcode != dns.RcodeServerFailure {
+	if got[0].Rcode != dns.RcodeServerFailure {
 		t.Fatal("concurrency budget waited instead of refusing")
 	}
 }
 
 func TestNotifyPacketInteroperability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		handler, _, clock := testHandler(t, 1, time.Now())
+		handler, clock := testHandler(t, 1, time.Now())
 		notices := 0
 		handler.config.OnNotify = func(ctx context.Context, notice Notice) error {
 			if ctx.Err() != nil || notice.Origin != "example.test." || notice.Peer.String() != "192.0.2.5" {
@@ -255,7 +238,7 @@ func TestNotifyPacketInteroperability(t *testing.T) {
 			return nil
 		}
 		request, raw := signedRequest(t, dns.TypeSOA, 0, clock.Now())
-		response, err := handler.NotifyPacket(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
+		response, err := handler.Packet(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +253,7 @@ func TestNotifyPacketInteroperability(t *testing.T) {
 			t.Fatal("notification result")
 		}
 		request, raw = signedRequest(t, dns.TypeIXFR, 9, clock.Now())
-		response, err = handler.IXFRPacket(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
+		response, err = handler.Packet(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -298,7 +281,7 @@ func TestTransferDurations(t *testing.T) {
 func TestNotifierExplicitExchange(t *testing.T) {
 	clock := timeshim.NewFake(time.Unix(1700000000, 0))
 	exchanges := 0
-	notifier, err := NewNotifier(NotifyOptions{Enabled: true, Clock: clock, Secrets: map[string]string{"transfer.example.": testSecret()}, Exchange: func(ctx context.Context, request *dns.Msg, endpoint string) (*dns.Msg, time.Duration, error) {
+	notifier, err := NewNotifier(NotifyOptions{Clock: clock, Keys: testKeys(), Exchange: func(ctx context.Context, request *dns.Msg, endpoint string) (*dns.Msg, time.Duration, error) {
 		exchanges++
 		if ctx.Err() != nil || endpoint != "192.0.2.5:53" || request.IsTsig().TimeSigned != 1700000000 {
 			return nil, 0, errors.New("incorrect notification")
@@ -320,21 +303,41 @@ func TestNotifierExplicitExchange(t *testing.T) {
 	}
 }
 
-func TestKeyConfig(t *testing.T) {
-	if _, err := New(Config{Secrets: map[string]string{"key.example.": base64.StdEncoding.EncodeToString([]byte("short"))}}); !errors.Is(err, ErrConfig) {
-		t.Fatal("short key accepted")
+func TestPolicyConfig(t *testing.T) {
+	short := base64.StdEncoding.EncodeToString([]byte("short"))
+	prefix := netip.MustParsePrefix("192.0.2.5/32")
+	zones := []string{"example.test."}
+	for name, policy := range map[string]Policy{
+		"short key":       {Keys: []tsig.Key{{Name: testKey, Secret: short}}},
+		"key encoding":    {Keys: []tsig.Key{{Name: testKey, Secret: strings.Repeat("!", 50)}}},
+		"algorithm":       {Keys: []tsig.Key{{Name: testKey, Secret: testSecret(), Algorithm: "unknown."}}},
+		"duplicate key":   {Keys: append(testKeys(), testKeys()...)},
+		"unknown key":     {Peers: []Peer{{Prefix: prefix, KeyName: testKey, Zones: zones}}},
+		"no key":          {Peers: []Peer{{Prefix: prefix, Zones: zones}}},
+		"key with source": {Keys: testKeys(), Peers: []Peer{{Prefix: prefix, KeyName: testKey, SourceOnly: true, Zones: zones}}},
+		"no zones":        {Peers: []Peer{{Prefix: prefix, SourceOnly: true}}},
+		"host bits":       {Peers: []Peer{{Prefix: netip.MustParsePrefix("192.0.2.5/24"), SourceOnly: true, Zones: zones}}},
+	} {
+		if _, err := New(Config{Policy: policy}); !errors.Is(err, ErrConfig) {
+			t.Error(name, err)
+		}
 	}
-	if _, err := New(Config{Enabled: true}); !errors.Is(err, ErrConfig) {
-		t.Fatal("enabled without authority")
+	h, err := New(Config{Policy: Policy{Keys: []tsig.Key{{Name: testKey, Secret: short, AllowShort: true}}}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := New(Config{Secrets: map[string]string{"key.example.": strings.Repeat("!", 50)}}); !errors.Is(err, ErrConfig) {
-		t.Fatal("invalid key encoding")
+	before := h.policy.Load()
+	if err = h.SetPolicy(Policy{Peers: []Peer{{}}}); err == nil || h.policy.Load() != before {
+		t.Fatal("invalid policy replaced the active one")
+	}
+	if _, err = New(Config{Store: NewStore(StoreOptions{}), Current: func(string) *View { return nil }}); !errors.Is(err, ErrConfig) {
+		t.Fatal("two image sources")
 	}
 }
 
 func TestTransferStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h, _, clock := testHandler(t, 150, time.Now())
+		h, clock := testHandler(t, 150, time.Now())
 		request, wire := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
 		peer := netip.MustParseAddr("192.0.2.8")
 		mac := request.IsTsig().MAC
@@ -368,38 +371,45 @@ func TestTransferStream(t *testing.T) {
 	})
 }
 
-func TestPinnedNotificationAlgorithms(t *testing.T) {
+func TestKeyAlgorithms(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		base, _, clock := testHandler(t, 1, time.Now())
-		for _, alg := range []string{dns.HmacSHA1, dns.HmacSHA224, dns.HmacSHA384, dns.HmacSHA512} {
-			cfg := base.config
-			cfg.Algorithm = alg
-			cfg.OnNotify = func(context.Context, Notice) error { return nil }
-			h, err := New(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m := new(dns.Msg).SetNotify("example.test.")
-			m.SetTsig("transfer.example.", alg, 300, clock.Now().Unix())
-			raw, mac, err := dns.TsigGenerate(m, testSecret(), "", false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			peer := netip.MustParseAddr("192.0.2.5")
-			bad, e := base.NotifyPacket(t.Context(), raw, peer)
-			var denied dns.Msg
-			if e != nil || denied.Unpack(bad) != nil {
-				t.Fatal("unexpected algorithm reply:", e)
-			}
-			if sig := denied.IsTsig(); sig == nil || sig.Error != dns.RcodeBadKey {
-				t.Fatal("unexpected algorithm accepted")
-			}
-			response, err := h.NotifyPacket(t.Context(), raw, peer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = dns.TsigVerify(response, testSecret(), mac, false); err != nil {
-				t.Fatal(err)
+		h, clock := testHandler(t, 1, time.Now())
+		h.config.OnNotify = func(context.Context, Notice) error { return nil }
+		policy := testPolicy()
+		algorithms := []string{dns.HmacSHA1, dns.HmacSHA224, dns.HmacSHA256, dns.HmacSHA384, dns.HmacSHA512}
+		for _, algorithm := range algorithms {
+			policy.Keys = append(policy.Keys, tsig.Key{Name: algorithm, Algorithm: algorithm, Secret: testSecret()})
+			policy.Peers = append(policy.Peers, Peer{Prefix: policy.Peers[0].Prefix, KeyName: algorithm, Zones: policy.Peers[0].Zones})
+		}
+		if err := h.SetPolicy(policy); err != nil {
+			t.Fatal(err)
+		}
+		// Each key accepts only its own algorithm.
+		for _, key := range algorithms {
+			for _, algorithm := range algorithms {
+				m := new(dns.Msg).SetNotify("example.test.")
+				m.SetTsig(key, algorithm, 300, clock.Now().Unix())
+				raw, mac, err := dns.TsigGenerate(m, testSecret(), "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, err := h.Packet(t.Context(), raw, testPeer())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if key == algorithm {
+					if err = dns.TsigVerify(response, testSecret(), mac, false); err != nil {
+						t.Fatal(key, err)
+					}
+					continue
+				}
+				var denied dns.Msg
+				if err = denied.Unpack(response); err != nil {
+					t.Fatal(err)
+				}
+				if sig := denied.IsTsig(); sig == nil || sig.Error != dns.RcodeBadKey {
+					t.Fatal("unexpected algorithm accepted")
+				}
 			}
 		}
 	})
@@ -407,7 +417,7 @@ func TestPinnedNotificationAlgorithms(t *testing.T) {
 
 func TestTransactionBoundaries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h, _, clock := testHandler(t, 10, time.Now())
+		h, clock := testHandler(t, 10, time.Now())
 		peer := netip.MustParseAddr("192.0.2.5")
 		for _, code := range []int{0, -1, dns.RcodeBadKey, dns.RcodeBadSig, dns.RcodeBadTime} {
 			m := new(dns.Msg).SetNotify("example.test.").SetEdns0(1232, false)
@@ -431,7 +441,7 @@ func TestTransactionBoundaries(t *testing.T) {
 				raw[len(raw)-9] ^= 1
 			}
 			h.config.OnNotify = func(context.Context, Notice) error { return nil }
-			b, err := h.NotifyPacket(t.Context(), raw, peer)
+			b, err := h.Packet(t.Context(), raw, peer)
 			var reply dns.Msg
 			if err != nil || reply.Unpack(b) != nil || reply.IsEdns0() == nil || reply.IsTsig() == nil {
 				t.Error(code, err)
@@ -452,7 +462,7 @@ func TestTransactionBoundaries(t *testing.T) {
 		q, _ := signedRequest(t, dns.TypeIXFR, 9, clock.Now())
 		q.Ns[0].(*dns.SOA).Serial = 9
 		q.Extra = append([]dns.RR{&dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 512}}}, q.IsTsig())
-		store := testStore(t, StoreOptions{})
+		store := NewStore(StoreOptions{})
 		records := testRecords(t, 10, 0)
 		soa := records[0].(*dns.SOA)
 		soa.Ns = strings.Repeat(strings.Repeat("x", 59)+".", 4)
@@ -469,7 +479,7 @@ func TestTransactionBoundaries(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		b, e := h.IXFRPacket(t.Context(), raw, peer)
+		b, e := h.Packet(t.Context(), raw, peer)
 		var m dns.Msg
 		if e != nil || len(b) > 512 || m.Unpack(b) != nil || !m.Truncated || len(m.Question) != 1 || len(m.Extra) != 1 || m.IsTsig() == nil {
 			t.Error("udp budget", len(b), e)
@@ -479,7 +489,7 @@ func TestTransactionBoundaries(t *testing.T) {
 
 func TestPaddedFrames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h, _, clock := testHandler(t, 150, time.Now())
+		h, clock := testHandler(t, 150, time.Now())
 		q, raw := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
 		mac := q.IsTsig().MAC
 		first := true
@@ -503,7 +513,7 @@ func TestPaddedFrames(t *testing.T) {
 
 func TestAuthenticatedShortMAC(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h, _, clock := testHandler(t, 2, time.Now())
+		h, clock := testHandler(t, 2, time.Now())
 		for _, n := range []int{15, 16, 31} {
 			q, _ := signedRequest(t, dns.TypeIXFR, 9, clock.Now())
 			sig := q.IsTsig()
@@ -512,7 +522,7 @@ func TestAuthenticatedShortMAC(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			answer, err := h.IXFRPacket(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
+			answer, err := h.Packet(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
 			var m dns.Msg
 			if err != nil || m.Unpack(answer) != nil {
 				t.Fatal(err)
@@ -571,9 +581,9 @@ func validErrorMAC(t *testing.T, raw []byte, sig *dns.TSIG, requestMAC string) b
 }
 
 func TestUDPAXFRRefusal(t *testing.T) {
-	h, _, clock := testHandler(t, 2, time.Unix(1700000000, 0))
+	h, clock := testHandler(t, 2, time.Unix(1700000000, 0))
 	_, raw := signedRequest(t, dns.TypeAXFR, 0, clock.Now())
-	reply, err := h.IXFRPacket(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
+	reply, err := h.Packet(t.Context(), raw, netip.MustParseAddr("192.0.2.5"))
 	var m dns.Msg
 	if err != nil || m.Unpack(reply) != nil {
 		t.Fatal(err)

@@ -21,6 +21,8 @@ type SignedZoneConfig struct {
 	Records      []dns.RR
 	Trust        []*dns.DS
 	MaxAliasHops int
+	// Transfer has the meaning of ZoneConfig.Transfer.
+	Transfer bool
 }
 
 // CompileSigned verifies a pre-signed image for a read-only secondary. It
@@ -121,6 +123,11 @@ func CompileSigned(config SignedZoneConfig) (*Zone, error) {
 	}
 	if len(signatures) != 0 || !config.Now.Before(z.validUntil) {
 		return nil, ErrZone
+	}
+	if config.Transfer {
+		if err = z.exportImage(); err != nil {
+			return nil, err
+		}
 	}
 	return z, nil
 }

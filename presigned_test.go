@@ -119,12 +119,8 @@ func TestRequireCompleteAlgorithmCoverage(t *testing.T) {
 	}
 }
 
-func TestAlgorithmMigrationImport(t *testing.T) {
+func TestAlgorithmImport(t *testing.T) {
 	_, source, clock := fixtureServer(t, false)
-	plan, err := dnssec.PlanRotation(clock.Now(), 3600, 86400, 24*time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var keys []dnssec.Key
 	for _, a := range []uint8{dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED25519, dns.ED448} {
 		k, e := dnssec.Generate(source.origin, a, 0)
@@ -138,16 +134,11 @@ func TestAlgorithmMigrationImport(t *testing.T) {
 			if old.DNSKEY.Algorithm == next.DNSKEY.Algorithm {
 				continue
 			}
-			r := dnssec.Rollover{Old: old, Next: next, Plan: plan}
-			active, _, e := r.Keys(clock.Now())
-			if e != nil || len(active) != 2 {
-				t.Fatal(e)
-			}
-			signer, e := dnssec.New(dnssec.Config{Clock: clock, Keys: active})
+			signer, e := dnssec.New(dnssec.Config{Clock: clock, Keys: []dnssec.Key{old, next}})
 			if e != nil {
 				t.Fatal(e)
 			}
-			set := signer.DNSKEYs()
+			set := signer.KeyRecords()
 			sigs, e := signer.Sign(set)
 			if e != nil || len(sigs) != 2 {
 				t.Fatal(e)
@@ -197,7 +188,7 @@ func TestImportedDenials(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []dnssec.DenialMode{dnssec.NSEC, dnssec.NSEC3} {
-		records := append(fixtureRecords(t), signer.DNSKEYs()...)
+		records := append(fixtureRecords(t), signer.KeyRecords()...)
 		records = append(records, recordsFor(t, "svc 30 IN HTTPS 1 TaRget alpn=h2\nsvc 30 IN SVCB 1 TaRget")...)
 		records[0].Header().Ttl = 10
 		chain, e := dnssec.Prepare(z.origin, records, mode)

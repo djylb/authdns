@@ -23,7 +23,7 @@ func TestFetchIXFR(t *testing.T) {
 	for _, mode := range []string{"incremental", "current", "full", "wrap"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				handler, server, clock := testHandler(t, 150, time.Now())
+				handler, clock := testHandler(t, 150, time.Now())
 				store := handler.config.Store
 				base, ok := store.Load("example.test.")
 				if !ok {
@@ -54,11 +54,11 @@ func TestFetchIXFR(t *testing.T) {
 				result := make(chan error, 1)
 				go func() {
 					defer closeConnection(peer)
-					result <- serveTestIXFR(peer, server, base)
+					result <- serveTestIXFR(t.Context(), peer, handler, base)
 				}()
 				target := Target{Address: netip.MustParseAddrPort("192.0.2.53:53"), KeyName: "transfer.example."}
 				fetcher, err := NewFetcher(FetchOptions{
-					Enabled: true, Clock: clock, Secrets: handler.Secrets(),
+					Clock: clock, Keys: testKeys(),
 					Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil },
 				})
 				if err != nil {
@@ -80,30 +80,24 @@ func TestFetchIXFR(t *testing.T) {
 	}
 }
 
-func serveTestIXFR(peer net.Conn, server *dns.Server, base *Snapshot) error {
+func serveTestIXFR(ctx context.Context, peer net.Conn, handler *Handler, base *Snapshot) error {
 	conn := &dns.Conn{Conn: peer}
-	transport := &dns.Transfer{Conn: conn, TsigSecret: server.TsigSecret}
-	request, err := transport.ReadMsg()
+	raw, err := conn.ReadMsgHeader(nil)
 	if err != nil {
+		return err
+	}
+	request := new(dns.Msg)
+	if err = request.Unpack(raw); err != nil {
 		return err
 	}
 	serial, ok := requestSerial(request, base.origin)
 	if !ok || serial != base.Serial() || request.Question[0].Qtype != dns.TypeIXFR {
 		return ErrResponse
 	}
-	sig := request.IsTsig()
-	if sig == nil {
-		return ErrResponse
-	}
-	writer := newRecordingWriter()
-	writer.secret, writer.mac = testSecret(), sig.MAC
-	server.Handler.ServeDNS(writer, request)
-	for _, wire := range writer.wire {
-		if _, err = conn.Write(wire); err != nil {
-			return err
-		}
-	}
-	return nil
+	return handler.Stream(ctx, raw, testPeer(), func(frame []byte) error {
+		_, writeErr := conn.Write(frame)
+		return writeErr
+	})
 }
 
 func TestIncomingIXFRBoundaries(t *testing.T) {
@@ -160,7 +154,7 @@ func TestFetchIXFRRejectsIncompleteOrUnauthenticatedStream(t *testing.T) {
 				client, peer := net.Pipe()
 				target := Target{Address: netip.MustParseAddrPort("192.0.2.53:53"), KeyName: "transfer.example."}
 				fetcher, err := NewFetcher(FetchOptions{
-					Enabled: true, Secrets: map[string]string{target.KeyName: testSecret()},
+					Keys: testKeys(),
 					Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil },
 				})
 				if err != nil {
@@ -230,7 +224,7 @@ func TestFetchSparseChain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer := net.Pipe()
 		target := Target{Address: netip.MustParseAddrPort("192.0.2.53:53"), KeyName: "transfer.example."}
-		f, err := NewFetcher(FetchOptions{Enabled: true, Secrets: map[string]string{target.KeyName: testSecret()}, Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+		f, err := NewFetcher(FetchOptions{Keys: testKeys(), Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
 		if err != nil {
 			t.Fatal(err)
 		}

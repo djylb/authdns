@@ -9,7 +9,8 @@ import (
 	"time"
 
 	"github.com/djylb/authdns/internal/dnsname"
-	"github.com/djylb/authdns/internal/tsig"
+	"github.com/djylb/authdns/internal/transaction"
+	"github.com/djylb/authdns/tsig"
 	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
@@ -18,33 +19,29 @@ import (
 // or to apply an application's outbound network policy.
 type DialFunc func(context.Context, string, string) (net.Conn, error)
 
-// FetchOptions configures authenticated AXFR and IXFR imports. Its zero value is
-// disabled. Limits bounds data and duration; no background refresh is scheduled.
+// FetchOptions configures AXFR and IXFR imports. Limits bounds data and
+// duration; no background refresh is scheduled.
 type FetchOptions struct {
-	// Algorithm defaults to HMAC-SHA256. Set HMAC-SHA1 only for legacy peers.
-	Algorithm string
-	Enabled   bool
-	Secrets   map[string]string
-	Clock     timeshim.Clock
-	Limits    Limits
-	Dial      DialFunc
+	Keys   []tsig.Key
+	Clock  timeshim.Clock
+	Limits Limits
+	Dial   DialFunc
 }
 
 // Fetcher retrieves a complete default snapshot from an explicitly authorized
-// primary. It never publishes the result automatically.
+// primary. It never publishes the result automatically. It is immutable;
+// create another one to change its keys.
 type Fetcher struct {
-	options FetchOptions
-	slots   chan struct{}
+	keys   transaction.Keyring
+	clock  timeshim.Clock
+	dial   DialFunc
+	limits Limits
+	slots  chan struct{}
 }
 
-// NewFetcher validates the import settings and copies all secrets.
+// NewFetcher validates the import settings and copies all keys.
 func NewFetcher(options FetchOptions) (*Fetcher, error) {
-	var err error
-	options.Algorithm, err = tsig.Algorithm(options.Algorithm)
-	if err != nil {
-		return nil, ErrConfig
-	}
-	secrets, err := copySecrets(options.Secrets)
+	keys, err := newKeyring(options.Keys)
 	if err != nil {
 		return nil, err
 	}
@@ -52,19 +49,15 @@ func NewFetcher(options FetchOptions) (*Fetcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	if options.Enabled && len(secrets) == 0 {
-		return nil, ErrConfig
-	}
-	options.Secrets, options.Limits = secrets, limits
-	options.Clock = timeshim.Or(options.Clock)
-	if options.Dial == nil {
+	f := &Fetcher{keys: keys, clock: timeshim.Or(options.Clock), dial: options.Dial, limits: limits, slots: make(chan struct{}, limits.Concurrent)}
+	if f.dial == nil {
 		dialer := &net.Dialer{Timeout: min(limits.Duration, 5*time.Second)}
-		options.Dial = dialer.DialContext
+		f.dial = dialer.DialContext
 	}
-	return &Fetcher{options: options, slots: make(chan struct{}, limits.Concurrent)}, nil
+	return f, nil
 }
 
-// FetchAXFR retrieves a TSIG-authenticated full image over TCP. The caller must
+// FetchAXFR retrieves a full image over TCP. The caller must
 // compare it, authorize migration, durably store it and publish it separately.
 func (f *Fetcher) FetchAXFR(ctx context.Context, origin string, target Target) (*Snapshot, error) {
 	origin, err := dnsname.Canonical(origin)
@@ -82,16 +75,16 @@ func (f *Fetcher) FetchIXFR(ctx context.Context, base *Snapshot, target Target) 
 	if base == nil || base.soa == nil {
 		return nil, ErrSnapshot
 	}
-	if len(base.body)+1 > f.options.Limits.Records || base.bytes > f.options.Limits.Bytes {
+	if len(base.body)+1 > f.limits.Records || base.bytes > f.limits.Bytes {
 		return nil, ErrLimit
 	}
 	return f.fetch(ctx, base.origin, base, target)
 }
 
 func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, target Target) (*Snapshot, error) {
-	key, err := dnsname.Canonical(target.KeyName)
-	if err != nil || !f.options.Enabled || !target.Address.IsValid() || target.Address.Port() == 0 || target.Address.Addr().IsUnspecified() || target.Address.Addr().IsMulticast() || target.Address.Addr().Zone() != "" || f.options.Secrets[key] == "" {
-		return nil, ErrConfig
+	key, credential, err := target.resolve(f.keys)
+	if err != nil {
+		return nil, err
 	}
 	select {
 	case f.slots <- struct{}{}:
@@ -99,9 +92,9 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 	default:
 		return nil, ErrLimit
 	}
-	bounded, cancel := timeshim.WithTimeout(ctx, f.options.Clock, f.options.Limits.Duration)
+	bounded, cancel := timeshim.WithTimeout(ctx, f.clock, f.limits.Duration)
 	defer cancel()
-	conn, err := f.options.Dial(bounded, "tcp", target.Address.String())
+	conn, err := f.dial(bounded, "tcp", target.Address.String())
 	if err != nil {
 		return nil, err
 	}
@@ -115,9 +108,10 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 		request.SetIxfr(origin, base.Serial(), base.soa.Ns, base.soa.Mbox)
 		request.Ns[0] = dns.Copy(base.soa)
 	}
-	request.SetTsig(key, f.options.Algorithm, 300, f.options.Clock.Now().Unix())
-	secret := f.options.Secrets[key]
-	raw, mac, err := dns.TsigGenerate(request, secret, "", false)
+	if !target.Unsigned {
+		request.SetTsig(key, credential.Algorithm, 300, f.clock.Now().Unix())
+	}
+	raw, mac, err := transaction.Encode(request, credential.Secret, "", false, dns.MaxMsgSize)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +119,7 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 	if _, err = transport.Write(raw); err != nil {
 		return nil, err
 	}
-	stream := incoming{origin: origin, base: base, limits: f.options.Limits}
+	stream := incoming{origin: origin, base: base, limits: f.limits}
 	var pending []byte
 	unsigned := 0
 	var signedAt uint64
@@ -155,18 +149,23 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 				return nil, ErrResponse
 			}
 		}
-		if sig == nil {
+		switch {
+		case target.Unsigned:
+			if sig != nil {
+				return nil, ErrResponse
+			}
+		case sig == nil:
 			unsigned++
 			// RFC 8945 section 5.3.1 permits up to 99 intervening frames.
 			if first || unsigned > 99 {
 				return nil, ErrResponse
 			}
 			pending = append(pending, raw...)
-		} else {
-			if sig.TimeSigned < signedAt || sig.Error != 0 || !sameName(sig.Hdr.Name, key) || dns.CanonicalName(sig.Algorithm) != f.options.Algorithm || sig.Fudge == 0 || sig.Fudge > 300 || int(sig.MACSize) != tsig.Size(sig.Algorithm) {
+		default:
+			if sig.TimeSigned < signedAt || sig.Error != 0 || !sameName(sig.Hdr.Name, key) || dns.CanonicalName(sig.Algorithm) != credential.Algorithm || sig.Fudge == 0 || sig.Fudge > 300 || int(sig.MACSize) != credential.MACSize() {
 				return nil, ErrResponse
 			}
-			if err = dns.TsigVerifyWithProvider(raw, tsig.Verifier{Secret: secret, Intervening: pending}, mac, !first); err != nil {
+			if err = dns.TsigVerifyWithProvider(raw, transaction.Verifier{Secret: credential.Secret, Intervening: pending}, mac, !first); err != nil {
 				return nil, err
 			}
 			signedAt = sig.TimeSigned
@@ -190,7 +189,7 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 			return nil, receiveErr
 		}
 		if snapshot != nil {
-			if sig == nil {
+			if sig == nil && !target.Unsigned {
 				return nil, ErrResponse
 			}
 			if err = bounded.Err(); err != nil {

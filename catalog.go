@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/djylb/authdns/transfer"
 	"github.com/djylb/timeshim"
@@ -30,9 +32,12 @@ type Config struct {
 	RRL      RRL
 	// Capture pins application state once before dynamic evaluation. Fast static
 	// replies do not invoke it. Returned state must remain immutable for the call.
-	Capture       func(ctx context.Context, query Query) (any, error)
-	Clock         timeshim.Clock
-	Limits        Limits
+	Capture func(ctx context.Context, query Query) (any, error)
+	Clock   timeshim.Clock
+	Limits  Limits
+	// Journal bounds the IXFR history and the number of zones that offer
+	// transfers.
+	Journal       transfer.StoreOptions
 	DisableLimits bool
 	DisableFast   bool
 	// MaxDynamicRecords bounds one resolver result. Zero selects the DNS message limit.
@@ -56,6 +61,7 @@ type Server struct {
 	rrl        *responseBudget
 	db         *database
 	view       atomic.Pointer[catalog]
+	journal    transfer.StoreOptions
 	clock      timeshim.Clock
 	capture    func(ctx context.Context, query Query) (any, error)
 	budget     *budget
@@ -66,41 +72,119 @@ type Server struct {
 
 // New creates an authoritative engine with an empty catalog.
 func New(config Config) *Server {
-	s := &Server{metrics: config.Metrics, observer: config.Observer, wire: config.Wire, cookies: config.Cookies, rrl: newResponseBudget(config.RRL), clock: timeshim.Or(config.Clock), fastOff: config.DisableFast || config.Observer != nil || config.Wire != nil, capture: config.Capture}
+	s := &Server{metrics: config.Metrics, observer: config.Observer, wire: config.Wire, cookies: config.Cookies, rrl: newResponseBudget(config.RRL), clock: timeshim.Or(config.Clock), journal: config.Journal, fastOff: config.DisableFast || config.Observer != nil || config.Wire != nil, capture: config.Capture}
 	s.maxDynamic = config.MaxDynamicRecords
 	if s.maxDynamic <= 0 {
 		s.maxDynamic = dns.MaxMsgSize
 	}
-	s.view.Store(&catalog{zones: make(map[string]*Zone)})
+	s.view.Store(&catalog{zones: make(map[string]*Zone), journal: transfer.NewStore(config.Journal)})
 	if !config.DisableLimits {
 		s.budget = newBudget(config.Limits)
 	}
 	return s
 }
 
+// advance builds the next generation and stages the transfer images of the
+// changed origins with it. It owns zones.
+func (c *catalog) advance(zones map[string]*Zone, revision uint64, changed ...string) (*catalog, error) {
+	next := &catalog{zones: zones, journal: c.journal, generation: c.generation + 1, revision: revision}
+	var batch *transfer.Batch
+	for _, origin := range changed {
+		before, after := c.zones[origin], zones[origin]
+		offered := before != nil && before.image != nil
+		offers := after != nil && after.image != nil
+		if before == after || !offered && !offers {
+			continue
+		}
+		if offered && offers && after.image.Serial() == before.image.Serial() && sameRecords(after.records, before.records) {
+			// Only serving behavior or signatures differ. Secondaries keep the
+			// image of this serial until the caller advances it.
+			kept := *after
+			kept.image = before.image
+			kept.refresh = earliest(after.refresh, before.refresh)
+			zones[origin] = &kept
+			continue
+		}
+		if batch == nil {
+			batch = c.journal.Batch()
+		}
+		if !offers {
+			batch.Remove(origin)
+			continue
+		}
+		if err := batch.Publish(after.image); err != nil {
+			return nil, fmt.Errorf("transfer image of %s: %w", origin, err)
+		}
+	}
+	if batch != nil {
+		next.journal = batch.Store()
+	}
+	return next, nil
+}
+
+func sameRecords(a, b []dns.RR) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	known := make(map[string]struct{}, len(a))
+	for _, rr := range a {
+		known[rr.String()] = struct{}{}
+	}
+	for _, rr := range b {
+		if _, ok := known[rr.String()]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // Replace atomically replaces the complete catalog. Duplicate origins are an
-// error and leave the current generation unchanged.
+// error and leave the current generation unchanged. A zone that offers
+// transfers needs a newer serial if its records changed, or transfer.ErrSerial
+// is returned.
 func (s *Server) Replace(zones ...*Zone) error {
 	if s.db != nil {
 		return ErrRevision
 	}
-	index, err := indexZones(zones)
-	if err != nil {
-		return err
-	}
 	for {
+		index, err := indexZones(zones)
+		if err != nil {
+			return err
+		}
 		old := s.view.Load()
-		next := &catalog{zones: index, generation: old.generation + 1}
+		next, err := old.advance(index, 0, origins(old.zones, index)...)
+		if err != nil {
+			return err
+		}
 		if s.view.CompareAndSwap(old, next) {
 			return nil
 		}
 	}
 }
 
+func origins(before, after map[string]*Zone) []string {
+	names := slices.Collect(maps.Keys(after))
+	for name := range before {
+		if after[name] == nil {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func (z *Zone) publishable() bool { return z != nil && (z.soa != nil || z.refused) }
+
 func indexZones(zones []*Zone) (map[string]*Zone, error) {
 	index := make(map[string]*Zone, len(zones))
 	for _, zone := range zones {
-		if zone == nil || zone.soa == nil || index[zone.origin] != nil {
+		if !zone.publishable() || index[zone.origin] != nil {
 			return nil, fmt.Errorf("%w: nil or duplicate zone", ErrZone)
 		}
 		index[zone.origin] = zone
@@ -109,19 +193,24 @@ func indexZones(zones []*Zone) (map[string]*Zone, error) {
 }
 
 // Publish replaces one zone, sharing all unaffected zone objects. Concurrent
-// publishers cannot overwrite each other's updates.
+// publishers cannot overwrite each other's updates. Serials of zones that offer
+// transfers follow the rule of Replace.
 func (s *Server) Publish(zone *Zone) error {
 	if s.db != nil {
 		return ErrRevision
 	}
-	if zone == nil || zone.soa == nil {
+	if !zone.publishable() {
 		return fmt.Errorf("%w: nil zone", ErrZone)
 	}
 	for {
 		old := s.view.Load()
 		index := maps.Clone(old.zones)
 		index[zone.origin] = zone
-		if s.view.CompareAndSwap(old, &catalog{zones: index, generation: old.generation + 1}) {
+		next, err := old.advance(index, 0, zone.origin)
+		if err != nil {
+			return err
+		}
+		if s.view.CompareAndSwap(old, next) {
 			return nil
 		}
 	}
@@ -143,7 +232,11 @@ func (s *Server) Remove(origin string) error {
 		}
 		index := maps.Clone(old.zones)
 		delete(index, name)
-		if s.view.CompareAndSwap(old, &catalog{zones: index, generation: old.generation + 1}) {
+		next, advanceErr := old.advance(index, 0, name)
+		if advanceErr != nil {
+			return advanceErr
+		}
+		if s.view.CompareAndSwap(old, next) {
 			return nil
 		}
 	}
@@ -152,20 +245,31 @@ func (s *Server) Remove(origin string) error {
 // Generation identifies the current catalog publication.
 func (s *Server) Generation() uint64 { return s.view.Load().generation }
 
+// find selects the zone with the longest matching origin, including refused
+// names. DS records belong to the parent side of a zone cut.
 func (c *catalog) find(name string, qtype uint16) *Zone {
-	for ancestor := name; ancestor != ""; ancestor = parent(ancestor) {
-		zone := c.zones[ancestor]
-		if zone == nil {
-			continue
-		}
-		if qtype == dns.TypeDS && ancestor == name && name != "." {
-			for above := parent(name); above != ""; above = parent(above) {
-				if parentZone := c.zones[above]; parentZone != nil && parentZone.cut(name) == name {
-					return parentZone
-				}
-			}
-		}
+	zone := c.enclosing(name)
+	if zone == nil || zone.refused || qtype != dns.TypeDS || zone.origin != name || name == "." {
 		return zone
 	}
+	for above := c.enclosing(parent(name)); above != nil; above = c.enclosing(parent(above.origin)) {
+		if above.refused || above.cut(name) == name {
+			return above
+		}
+	}
+	return zone
+}
+
+func (c *catalog) enclosing(name string) *Zone {
+	for ; name != ""; name = parent(name) {
+		if zone := c.zones[name]; zone != nil {
+			return zone
+		}
+	}
 	return nil
+}
+
+func (c *catalog) refuses(name string) bool {
+	zone := c.enclosing(name)
+	return zone != nil && zone.refused
 }

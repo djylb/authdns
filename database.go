@@ -65,20 +65,21 @@ type SigningPolicy struct {
 	// ZoneMD selects RFC 8976 SIMPLE hash algorithms. Writers regenerate the
 	// apex digests on each commit. Readers require a matching configured digest.
 	ZoneMD []uint8
-	// Signals replaces apex CDS/CDNSKEY on each commit when non-nil.
-	Signals []dns.RR
-	Signer  dnssec.Publisher
-	Trust   []*dns.DS
-	Denial  dnssec.DenialMode
+	Signer dnssec.Publisher
+	Trust  []*dns.DS
+	Denial dnssec.DenialMode
+	// AllowUnsigned lets a commit without a Signer replace a signed zone. Set it
+	// only after the parent's DS records have expired from caches, for example
+	// when a dnssec.State has completed Disable.
+	AllowUnsigned bool
 }
 
 // DatabaseOptions configures a transactional server. Policy runs off the query
 // path and may obtain signing handles from a deployment-specific key store.
 // Concurrent calls to Commit and Sync can invoke Policy concurrently.
 type DatabaseOptions struct {
-	Store   ZoneStore
-	Policy  func(context.Context, string) (SigningPolicy, error)
-	Journal transfer.StoreOptions
+	Store  ZoneStore
+	Policy func(context.Context, string) (SigningPolicy, error)
 }
 
 type database struct {
@@ -95,29 +96,25 @@ func Open(ctx context.Context, config Config, options DatabaseOptions) (*Server,
 	if options.Store == nil {
 		return nil, ErrConfig
 	}
-	journal, err := transfer.NewStore(options.Journal)
-	if err != nil {
-		return nil, err
-	}
 	s := New(config)
 	s.db = &database{options: options, wake: make(chan struct{}), flights: make(map[string]*refreshCall)}
-	s.view.Store(&catalog{zones: make(map[string]*Zone), journal: journal})
-	if err = s.Sync(ctx); err != nil {
+	if err := s.Sync(ctx); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
 // TransferView supplies transfer.Config.Current from the same atomic pointer
-// as query processing. Expired publications cannot start a transfer.
+// as query processing. Expired publications cannot start a transfer. With New,
+// only zones compiled with Transfer are offered.
 func (s *Server) TransferView(origin string) *transfer.View {
 	name, err := Name(origin)
 	if err != nil {
 		return nil
 	}
 	v := s.view.Load()
-	z := v.zones[name]
-	if z == nil || v.journal == nil || !z.validUntil.IsZero() && !s.clock.Now().Before(z.validUntil) {
+	image, offered := v.journal.Load(name)
+	if !offered || v.zones[name].expired(s.clock.Now()) || image.Expired(s.clock.Now()) {
 		return nil
 	}
 	return v.journal.View()
@@ -151,32 +148,13 @@ func (s *Server) commit(ctx context.Context, expected uint64, actor string, conf
 	if err != nil {
 		return err
 	}
-	if current := s.view.Load().zones[origin]; current != nil && current.signed != nil && policy.Signer == nil {
+	if current := s.view.Load().zones[origin]; current != nil && current.signed != nil && policy.Signer == nil && !policy.AllowUnsigned {
 		return dnssec.ErrKey
 	}
 	if (policy.Signer == nil) != (len(policy.Trust) == 0) {
 		return dnssec.ErrKey
 	}
 	source := config.Records
-	if policy.Signals != nil {
-		if policy.Signer == nil {
-			return dnssec.ErrKey
-		}
-		for _, rr := range policy.Signals {
-			switch rr.(type) {
-			case *dns.CDS, *dns.CDNSKEY:
-			default:
-				return dnssec.ErrKey
-			}
-			if !rrcheck.TypeMatches(rr) || dns.CanonicalName(rr.Header().Name) != origin {
-				return dnssec.ErrKey
-			}
-		}
-		config.Records = slices.DeleteFunc(slices.Clone(config.Records), func(rr dns.RR) bool {
-			return !rrcheck.IsNil(rr) && (rr.Header().Rrtype == dns.TypeCDS || rr.Header().Rrtype == dns.TypeCDNSKEY)
-		})
-		config.Records = append(config.Records, policy.Signals...)
-	}
 	if len(policy.ZoneMD) > 0 {
 		config.Records, err = digestInput(origin, config.Records, policy.ZoneMD)
 		if err != nil {
@@ -186,7 +164,7 @@ func (s *Server) commit(ctx context.Context, expected uint64, actor string, conf
 	config.Signer, config.Denial = policy.Signer, policy.Denial
 	var keys []dns.RR
 	if policy.Signer != nil {
-		keys = policy.Signer.DNSKEYs()
+		keys = policy.Signer.KeyRecords()
 		if len(keys) == 0 {
 			return dnssec.ErrKey
 		}
@@ -309,11 +287,7 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 		}
 		next.revision = head
 		next.zones = make(map[string]*Zone, len(entries))
-		var err error
-		next.journal, err = transfer.NewStore(s.db.options.Journal)
-		if err != nil {
-			return err
-		}
+		next.journal = transfer.NewStore(s.journal)
 	} else {
 		next.zones = maps.Clone(old.zones)
 		next.journal = old.journal
@@ -640,8 +614,10 @@ func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, err
 	return time.Second * time.Duration(soa.Refresh), nil
 }
 
-// RefreshAt returns the writer's next signing or rollover deadline. A zero
-// time means no local signing work is scheduled for this zone.
+// RefreshAt returns when a locally signed zone next needs a new publication, to
+// renew signatures or change keys. A zero time means that nothing is scheduled.
+// With New, compile the zone again with a newer SOA serial and a current Signer.
+// With Open, RunSigner does this.
 func (s *Server) RefreshAt(origin string) time.Time {
 	name, err := Name(origin)
 	if err != nil {
@@ -681,21 +657,17 @@ func (s *Server) Resign(ctx context.Context, expected uint64, actor, origin stri
 	return s.commit(ctx, expected, actor, ZoneConfig{Origin: name, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
 }
 
-// Notify sends the current durable SOA to one explicitly authorized target.
+// Notify sends the current SOA of a zone that offers transfers to one explicitly authorized target.
 // Retrying after a newer commit automatically advertises the latest serial.
 func (s *Server) Notify(ctx context.Context, origin string, notifier *transfer.Notifier, target transfer.Target) error {
 	name, err := Name(origin)
-	if err != nil || s.db == nil || notifier == nil {
+	if err != nil || notifier == nil {
 		return ErrZone
 	}
 	v := s.view.Load()
-	zone := v.zones[name]
-	if zone == nil || !zone.validUntil.IsZero() && !s.clock.Now().Before(zone.validUntil) {
-		return ErrUnavailable
-	}
 	snap, ok := v.journal.Load(name)
-	if !ok {
-		return ErrZone
+	if !ok || v.zones[name].expired(s.clock.Now()) || snap.Expired(s.clock.Now()) {
+		return ErrUnavailable
 	}
 	return notifier.Notify(ctx, snap, target)
 }

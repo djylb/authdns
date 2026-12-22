@@ -157,11 +157,7 @@ func (o QUICOptions) exchange(parent context.Context, s *authdns.Server, stream 
 		_, writeErr := stream.Write(frame)
 		return writeErr
 	}
-	var kind uint16
-	if len(msg.Question) > 0 {
-		kind = msg.Question[0].Qtype
-	}
-	if o.Transfers != nil && msg.Opcode == dns.OpcodeQuery && (kind == dns.TypeAXFR || kind == dns.TypeIXFR) {
+	if o.Transfers != nil && transfer.Accepts(packet) {
 		return o.Transfers.StreamDoQ(ctx, packet, peer, send)
 	}
 	reply, err := s.AppendReply(ctx, nil, packet, authdns.Client{Address: peer, Transport: authdns.DoQ})

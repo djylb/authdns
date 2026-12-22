@@ -117,12 +117,15 @@ func (s *Server) answerWire(ctx context.Context, view *catalog, request *dns.Msg
 		return response, "invalid-name"
 	}
 	zone := view.find(name, question.Qtype)
-	if zone == nil {
+	if zone == nil || zone.refused {
 		response.Rcode = dns.RcodeRefused
 		ext.errorCode = dns.ExtendedErrorCodeNotAuthoritative
+		if zone != nil {
+			return response, "refused"
+		}
 		return response, "outside-authority"
 	}
-	if !zone.validUntil.IsZero() && !now.Before(zone.validUntil) {
+	if zone.expired(now) {
 		response.Rcode = dns.RcodeServerFailure
 		ext.errorCode = dns.ExtendedErrorCodeNotReady
 		return response, "publication-expired"
@@ -205,7 +208,7 @@ func (e *evaluation) respond(ctx context.Context, z *Zone, response *dns.Msg, qu
 		}
 		if hop > 0 {
 			next := e.view.find(query.Name, query.Type)
-			if next == nil || next != z && query.Subnet.IsValid() {
+			if next == nil || next.refused || next != z && query.Subnet.IsValid() {
 				return firstMatch, nil
 			}
 			if !next.validUntil.IsZero() {
@@ -314,7 +317,7 @@ func (e *evaluation) respond(ctx context.Context, z *Zone, response *dns.Msg, qu
 			return "", err
 		}
 		if !query.Subnet.IsValid() {
-			z.additional(response, set, do, false)
+			z.additional(response, set, do, e.view)
 		}
 		return firstMatch, nil
 	}
@@ -491,7 +494,7 @@ func (z *Zone) appendSigned(section *[]dns.RR, records []dns.RR, originalOwner s
 func (z *Zone) referral(response *dns.Msg, cut string, do bool) error {
 	response.Authoritative = false
 	response.Ns = cloneRecords(z.nodes[cut][dns.TypeNS])
-	z.additional(response, response.Ns, do, true)
+	z.additional(response, response.Ns, do, nil)
 	if do && z.proofs != nil {
 		if ds := z.nodes[cut][dns.TypeDS]; len(ds) != 0 {
 			return z.appendSigned(&response.Ns, cloneRecords(ds), cut, true)
@@ -501,7 +504,10 @@ func (z *Zone) referral(response *dns.Msg, cut string, do bool) error {
 	return nil
 }
 
-func (z *Zone) additional(response *dns.Msg, records []dns.RR, do, referral bool) {
+// additional adds the addresses that z holds for the targets of records. An
+// answer passes its catalog to leave out delegated and refused names. A
+// referral passes nil and includes glue.
+func (z *Zone) additional(response *dns.Msg, records []dns.RR, do bool, view *catalog) {
 	var seen map[string]bool
 	for _, rr := range records {
 		var target string
@@ -536,7 +542,7 @@ func (z *Zone) additional(response *dns.Msg, records []dns.RR, do, referral bool
 			continue
 		}
 		cut := z.cut(name)
-		if cut != "" && !referral {
+		if view != nil && (cut != "" || view.refuses(name)) {
 			continue
 		}
 		if seen == nil {

@@ -41,15 +41,6 @@ func testSnapshot(t *testing.T, serial uint32, count int) *Snapshot {
 	return snapshot
 }
 
-func testStore(t *testing.T, options StoreOptions) *Store {
-	t.Helper()
-	store, err := NewStore(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return store
-}
-
 func TestSnapshotOwnsRecords(t *testing.T) {
 	records := testRecords(t, 7, 2)
 	snapshot, err := NewSnapshot("EXAMPLE.TEST", records)
@@ -130,7 +121,7 @@ func TestSnapshotCanonicalNames(t *testing.T) {
 	if err != nil || snapshot.Origin() != "example.test." || snapshot.Records()[1].(*dns.NS).Ns != "ns.example.test." {
 		t.Fatalf("canonical snapshot: %v", err)
 	}
-	store := testStore(t, StoreOptions{})
+	store := NewStore(StoreOptions{})
 	if err = store.Publish(snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +159,7 @@ func TestSerialAfter(t *testing.T) {
 }
 
 func TestIXFRWrapAndFallback(t *testing.T) {
-	store := testStore(t, StoreOptions{HistoryEntries: 2})
+	store := NewStore(StoreOptions{HistoryEntries: 2})
 	for _, serial := range []uint32{math.MaxUint32 - 1, math.MaxUint32, 0} {
 		if err := store.Publish(testSnapshot(t, serial, 1)); err != nil {
 			t.Fatal(err)
@@ -208,7 +199,7 @@ func TestIXFRWrapAndFallback(t *testing.T) {
 }
 
 func TestJournalByteBoundAndRemove(t *testing.T) {
-	store := testStore(t, StoreOptions{HistoryBytes: 1})
+	store := NewStore(StoreOptions{HistoryBytes: 1})
 	for serial := uint32(1); serial < 3; serial++ {
 		if err := store.Publish(testSnapshot(t, serial, 2)); err != nil {
 			t.Fatal(err)
@@ -226,7 +217,7 @@ func TestJournalByteBoundAndRemove(t *testing.T) {
 }
 
 func TestStoreConcurrentPublication(t *testing.T) {
-	store := testStore(t, StoreOptions{})
+	store := NewStore(StoreOptions{})
 	if err := store.Publish(testSnapshot(t, 1, 2)); err != nil {
 		t.Fatal(err)
 	}

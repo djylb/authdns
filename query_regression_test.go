@@ -17,6 +17,7 @@ import (
 
 	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/authdns/transfer"
+	"github.com/djylb/authdns/tsig"
 	"github.com/miekg/dns"
 )
 
@@ -191,7 +192,7 @@ func TestNotificationCoalescing(t *testing.T) {
 		var calls atomic.Int32
 		block := make(chan struct{})
 		peer := netip.MustParseAddrPort("192.0.2.53:53")
-		f, err := transfer.NewFetcher(transfer.FetchOptions{Enabled: true, Secrets: map[string]string{"key.": base64.StdEncoding.EncodeToString(make([]byte, 32))}, Dial: func(context.Context, string, string) (net.Conn, error) {
+		f, err := transfer.NewFetcher(transfer.FetchOptions{Keys: []tsig.Key{{Name: "key.", Secret: base64.StdEncoding.EncodeToString(make([]byte, 32))}}, Dial: func(context.Context, string, string) (net.Conn, error) {
 			calls.Add(1)
 			<-block
 			return nil, ErrUnavailable
@@ -222,7 +223,7 @@ func TestNotificationCoalescing(t *testing.T) {
 func TestFetchConcurrency(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		block := make(chan struct{})
-		f, err := transfer.NewFetcher(transfer.FetchOptions{Enabled: true, Limits: transfer.Limits{Concurrent: 1}, Secrets: map[string]string{"key.": base64.StdEncoding.EncodeToString(make([]byte, 32))}, Dial: func(context.Context, string, string) (net.Conn, error) { <-block; return nil, ErrUnavailable }})
+		f, err := transfer.NewFetcher(transfer.FetchOptions{Limits: transfer.Limits{Concurrent: 1}, Keys: []tsig.Key{{Name: "key.", Secret: base64.StdEncoding.EncodeToString(make([]byte, 32))}}, Dial: func(context.Context, string, string) (net.Conn, error) { <-block; return nil, ErrUnavailable }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +250,7 @@ func TestFetchConcurrency(t *testing.T) {
 
 func TestConfigCategories(t *testing.T) {
 	_, storeErr := Open(t.Context(), Config{}, DatabaseOptions{})
-	_, updateErr := New(Config{}).NewUpdateHandler(UpdateOptions{})
+	_, updateErr := NewUpdateHandler(UpdateConfig{})
 	for _, err := range []error{transfer.ErrConfig, dnssec.ErrConfig, storeErr, updateErr} {
 		if !errors.Is(err, ErrConfig) {
 			t.Error(err)
@@ -396,7 +397,7 @@ func TestSignedLeaseExpiry(t *testing.T) {
 		}
 		client, peer := net.Pipe()
 		secrets := map[string]string{z.origin: base64.StdEncoding.EncodeToString(make([]byte, 32))}
-		fetcher, err := transfer.NewFetcher(transfer.FetchOptions{Enabled: true, Secrets: secrets, Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+		fetcher, err := transfer.NewFetcher(transfer.FetchOptions{Keys: []tsig.Key{{Name: z.origin, Secret: secrets[z.origin]}}, Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
 		if err != nil {
 			t.Fatal(err)
 		}

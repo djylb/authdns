@@ -115,13 +115,13 @@ Use `errors.Is(err, authdns.ErrConfig)` to diagnose configuration errors.
 
 | Area | Library features |
 | --- | --- |
-| Zones | Master files, wildcards, delegations, CNAME and DNAME, apex flattening, ZONEMD |
+| Zones | Master files, wildcards, delegations, CNAME and DNAME, apex flattening, ZONEMD, refused names |
 | Transports | UDP, TCP, DNS over TLS, HTTPS and QUIC |
 | Traffic policy | EDNS Client Subnet, DNS Cookies, per-prefix budgets and response rate limiting |
 | Routing | Weighted answers, geographic rules, latency, health checks supplied by the application and failover |
-| DNSSEC | Online signing, verified signed imports, key rollover, CDS and CDNSKEY, NSEC and NSEC3 with opt-out |
-| Replication | TSIG-authenticated AXFR, IXFR and NOTIFY, catalog zones and revisioned snapshots |
-| Updates | RFC 2136 with TSIG or SIG(0), HTTP dynamic updates and transactional commits |
+| DNSSEC | Online signing, separate key-signing key holder, verified signed imports, guided key changes, CDS and CDNSKEY, NSEC and NSEC3 with opt-out |
+| Replication | AXFR, IXFR and NOTIFY with TSIG or trusted sources, catalog zones and revisioned snapshots |
+| Updates | RFC 2136 with TSIG or SIG(0), rules per name or subtree, HTTP dynamic updates and transactional commits |
 | Operations | Independent views, readiness checks, counters, metrics and bounded query logging |
 
 ### Publish across nodes
@@ -132,8 +132,12 @@ the edit. Call `Sync` on replicas after each change notification.
 [The transactional example](transactional_example_test.go) shows a writer
 and a replica that verifies the signed image using a public trust anchor.
 
-For DNS secondaries, serve `TransferView` through `transfer.Config.Current`
-and send NOTIFY after a commit. A dynamic RRset needs a static default of
+For DNS secondaries, serve `TransferView` through `transfer.Config.Current`,
+install the handler in `NetworkOptions.Transfers` and call `Server.Notify`
+after a change. A server created with `New` offers the zones compiled with
+`ZoneConfig.Transfer` and keeps a bounded IXFR history in memory. Advance the
+SOA serial whenever the records change. Otherwise the publication fails with
+`transfer.ErrSerial`. A dynamic RRset needs a static default of
 the same name and type. Secondaries receive that default. Capture a single
 immutable view with `Config.Capture` to keep dynamic answers consistent
 through a CNAME chain.
@@ -154,16 +158,51 @@ transfer sizes, record count and duration. For catalog consumers, persist
 `Consumer.Checkpoint()` with the corresponding catalog snapshots. Use
 `catalogzone.Restore` to resume pending ownership changes.
 
+### Refuse names inside a zone
+
+Publish the result of `RefusedZone` to answer REFUSED for a name and
+everything below it. It overrides wildcards, records and delegations of the
+enclosing zone. A zone with a more specific origin still answers. Refused
+names belong to servers created with `New`.
+
 ### Authenticate updates
 
-Call `server.NewUpdateHandler` with an `UpdateOptions` value and install the
-result in `NetworkOptions.Updates`. Bind each rule to a key, source prefix
-and zone. Use `Secrets` for TSIG or `PublicKeys` for SIG(0). Choose disjoint
-key names when using both. Set `ResponseKey` to a server KEY and signing
-handle for signed SIG(0) responses. Verify the transaction using the exact
-request bytes. Assemble any EDNS options before signing a request.
+Install the result of `NewUpdateHandler` in `NetworkOptions.Updates`. It
+verifies a request, asks `UpdatePolicy.Authorize` and then calls
+`UpdateConfig.Commit`. `AuthorizeRules` builds an authorizer from rules that
+bind a key, source prefix and zone to a name, with `Below` for its whole
+subtree. With `Open`, pass `Server.CommitUpdate` as the commit. With `New`,
+apply the request to your own records with `UpdateRequest.Check` and `Apply`.
+[The memory example](memory_example_test.go) shows both updates and transfers.
+
+Each `tsig.Key` fixes one algorithm. Secrets shorter than 32 octets need
+`AllowShort`. Use `PublicKeys` for SIG(0) and choose key names that differ
+from the TSIG keys. Set `ResponseKey` to a server KEY and signing handle for
+signed SIG(0) responses. Verify the transaction using the exact request
+bytes. Assemble any EDNS options before signing a request.
+
+Replace keys, rules and peers at any time with the `SetPolicy` method of the
+update and transfer handlers. Requests in progress finish under the policy
+they started with. For a secondary that cannot sign, set `Peer.SourceOnly`
+and a narrow prefix. For a primary that cannot, set `Target.Unsigned`.
+
 The last accepted addition sets the TTL for its entire RRset. Automatic SOA
 increments skip zero on wraparound.
+
+### Change keys
+
+`dnssec.State` leads a zone through signing, key replacement, a new algorithm
+or a return to unsigned answers without a validation gap. Start with `Change`
+or `Disable`. After each new `Step`, store the state, give every answering
+server the result of `SignerKeys` and `Signals`, and bring the parent to
+`ParentDS`. Call `Advance` with the lowest step that all servers publish and
+the DS records seen at the parent. `Wait` tells what is missing. Pass its
+`Until` as `Config.NextChange` to have `RefreshAt` include it.
+
+To keep the key-signing key off the answering servers, call `SignKeySet`
+where it is held and pass the records as `Config.SignedKeys`. The servers then
+hold only zone-signing keys. Deliver a renewed set before the `RefreshAt` of
+the old one. When a set expires, its key records are answered with SERVFAIL.
 
 ### Keep signatures fresh
 

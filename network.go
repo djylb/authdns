@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,11 +21,12 @@ import (
 // NetworkOptions bounds listeners independently of DNS query semantics. Zero
 // values select 4 UDP workers, 256 TCP connections (32 per source prefix),
 // 128 requests per TCP connection, 2-second reads/writes and a 2-minute lifetime.
-// Transfers are disabled unless an explicit transfer.Handler is supplied.
+// Transfers, incoming NOTIFY and updates need an explicit handler. Replace the
+// policies of installed handlers with their SetPolicy methods while serving.
 type NetworkOptions struct {
 	secure             Transport
 	Transfers          *transfer.Handler
-	Updates            *UpdateHandler
+	Updates            UpdateService
 	OnError            func(error)
 	ReadTimeout        time.Duration
 	WriteTimeout       time.Duration
@@ -81,17 +83,14 @@ func (s *Server) ListenAndServe(ctx context.Context, address string, options Net
 
 // Serve takes ownership of its non-nil sockets and closes them before returning.
 // UDP uses a fixed number of workers and the raw AppendReply path. TCP framing
-// and TSIG use the mature DNS library, with bounded connections and explicit
-// write deadlines added here. Network kernel deadlines and mature TSIG checking
-// use wall time; pure engine policies use the configured injectable Clock.
+// uses the mature DNS library, with bounded connections and explicit write
+// deadlines added here. Kernel deadlines use wall time. The engine and each
+// handler use their configured injectable Clock.
 func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener, options NetworkOptions) error {
 	if udp == nil && tcp == nil {
 		return fmt.Errorf("%w: at least one socket is required", ErrConfig)
 	}
 	var setup error
-	if options.Updates != nil && options.Updates.server != s {
-		setup = fmt.Errorf("%w: update server", ErrConfig)
-	}
 	if tcp != nil {
 		port := socketAddress(tcp.Addr()).Port()
 		if options.secure == DoT && port == 53 || options.secure != DoT && port == 853 {
@@ -130,36 +129,18 @@ func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener
 			IdleTimeout:   func() time.Duration { return options.ReadTimeout },
 			MaxTCPQueries: options.MaxTCPQueries,
 		}
-		normal := dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
-			s.serveMessage(runCtx, writer, request, options)
+		tcpServer.Handler = dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
+			s.serveStream(runCtx, writer, request, options)
 		})
-		tcpServer.Handler = normal
-		if options.Transfers != nil {
-			if err := options.Transfers.Bind(runCtx, tcpServer, normal); err != nil {
-				if udp != nil {
-					err = errors.Join(err, udp.Close())
-				}
-				return errors.Join(err, listener.Close())
-			}
-		}
-		if options.Updates != nil {
-			if err := options.Updates.bind(runCtx, tcpServer, options.OnError); err != nil {
-				if udp != nil {
-					err = errors.Join(err, udp.Close())
-				}
-				return errors.Join(err, listener.Close())
-			}
-		}
-		tcpServer.DecorateReader = func(r dns.Reader) dns.Reader { return updateReader{r} }
-		accept := tcpServer.MsgAcceptFunc
-		if accept == nil {
-			accept = dns.DefaultMsgAcceptFunc
-		}
+		tcpServer.DecorateReader = func(r dns.Reader) dns.Reader { return wireReader{r} }
 		tcpServer.MsgAcceptFunc = func(h dns.Header) dns.MsgAcceptAction {
 			if h.Bits&0xf800 == 0 && h.Qdcount == 0 && h.Ancount == 0 && h.Nscount == 0 && h.Arcount == 1 {
 				return dns.MsgAccept
 			}
-			return accept(h)
+			if options.Updates != nil && h.Bits&0x8000 == 0 && h.Bits>>11&15 == dns.OpcodeUpdate && h.Qdcount == 1 && h.Arcount <= 2 {
+				return dns.MsgAccept
+			}
+			return dns.DefaultMsgAcceptFunc(h)
 		}
 		started := make(chan struct{})
 		tcpServer.NotifyStartedFunc = func() { close(started) }
@@ -252,37 +233,79 @@ func (s *Server) servePackets(ctx context.Context, conn net.PacketConn, options 
 }
 
 func (s *Server) packetReply(ctx context.Context, buffer, packet []byte, client Client, options NetworkOptions) ([]byte, error) {
-	var special func(context.Context, []byte, netip.Addr) ([]byte, error)
-	transfers := options.Transfers
-	if len(packet) >= 12 && options.Updates != nil && (packet[2]>>3)&15 == dns.OpcodeUpdate {
-		special = options.Updates.Packet
-	} else if len(packet) >= 12 && transfers != nil {
-		if (packet[2]>>3)&15 == dns.OpcodeNotify {
-			special = transfers.NotifyPacket
-		} else if (packet[2]>>3)&15 == dns.OpcodeQuery && isTransferQuery(packet) {
-			special = transfers.IXFRPacket
-		}
+	service := options.service(packet)
+	if service == nil {
+		return s.AppendReply(ctx, buffer, packet, client)
 	}
-	if special != nil {
-		second := s.clock.Now().Unix()
-		if s.budget != nil && !s.budget.take(client.Address, second) {
-			return buffer, ErrLimited
-		}
-		reply, err := special(ctx, packet, client.Address)
-		if s.budget != nil {
-			s.budget.finish(second, len(reply))
-		}
-		if err != nil {
-			return buffer, err
-		}
-		return append(buffer, reply...), nil
+	second := s.clock.Now().Unix()
+	if s.budget != nil && !s.budget.take(client.Address, second) {
+		return buffer, ErrLimited
 	}
-	return s.AppendReply(ctx, buffer, packet, client)
+	var reply []byte
+	err := service(ctx, packet, client, func(message []byte) error {
+		reply = message
+		return nil
+	})
+	if s.budget != nil {
+		s.budget.finish(second, len(reply))
+	}
+	if err != nil {
+		return buffer, err
+	}
+	return append(buffer, reply...), nil
 }
 
-func isTransferQuery(packet []byte) bool {
-	_, offset, err := dns.UnpackDomainName(packet, 12)
-	return err == nil && offset+4 <= len(packet) && packet[offset] == 0 && (uint16(packet[offset+1]) == dns.TypeIXFR || uint16(packet[offset+1]) == dns.TypeAXFR)
+// service selects the handler of a request that is not an ordinary query, or
+// nil. Datagram and stream listeners share this dispatch.
+func (o NetworkOptions) service(packet []byte) func(context.Context, []byte, Client, func([]byte) error) error {
+	switch {
+	case len(packet) < 12:
+		return nil
+	case o.Updates != nil && int(packet[2]>>3)&15 == dns.OpcodeUpdate:
+		return func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error {
+			reply, err := o.Updates.ServeUpdate(ctx, packet, client)
+			if err != nil {
+				return err
+			}
+			return send(reply)
+		}
+	case o.Transfers != nil && transfer.Accepts(packet):
+		return func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error {
+			if client.Transport.IsStream() {
+				return o.Transfers.Stream(ctx, packet, client.Address, send)
+			}
+			reply, err := o.Transfers.Packet(ctx, packet, client.Address)
+			if err != nil {
+				return err
+			}
+			return send(reply)
+		}
+	}
+	return nil
+}
+
+// serveStream handles one framed message. Requests with a transaction
+// signature are processed from their original bytes.
+func (s *Server) serveStream(ctx context.Context, writer dns.ResponseWriter, request *dns.Msg, options NetworkOptions) {
+	addr, ok := writer.RemoteAddr().(*wireAddr)
+	if ok {
+		if service := options.service(addr.packet); service != nil {
+			client := Client{Address: peerAddress(addr.Addr), Transport: options.secure}
+			err := service(ctx, addr.packet, client, func(message []byte) error {
+				_, writeErr := writer.Write(message)
+				return writeErr
+			})
+			if err != nil {
+				// A partial transfer must not look complete.
+				err = joinClose(err, writer.Close())
+				if options.OnError != nil {
+					options.OnError(err)
+				}
+			}
+			return
+		}
+	}
+	s.serveMessage(ctx, writer, request, options)
 }
 
 func (s *Server) serveMessage(ctx context.Context, writer dns.ResponseWriter, request *dns.Msg, options NetworkOptions) {
@@ -290,7 +313,7 @@ func (s *Server) serveMessage(ctx context.Context, writer dns.ResponseWriter, re
 	s.stats.queries.Add(1)
 	client := Client{Address: peerAddress(writer.RemoteAddr()), Transport: options.secure}
 	now := s.clock.Now()
-	a, ok := writer.RemoteAddr().(*updateAddr)
+	a, ok := writer.RemoteAddr().(*wireAddr)
 	response, match := s.answerWire(ctx, s.view.Load(), request, client, now, !ok || rrcheck.ValidSubnetWire(a.packet))
 	if err := writer.WriteMsg(response); err != nil {
 		if onError != nil {
@@ -387,13 +410,44 @@ func (l *boundedListener) Close() error {
 	return err
 }
 
+// miekg/dns dispatches TCP frames serially per connection. Keep the original
+// bytes of the current frame on that connection so that transaction signatures
+// and compression offsets remain intact.
+type wireAddr struct {
+	net.Addr
+
+	packet []byte
+}
+
+type wireReader struct{ dns.Reader }
+
+func (r wireReader) ReadTCP(c net.Conn, timeout time.Duration) ([]byte, error) {
+	raw, err := r.Reader.ReadTCP(c, timeout)
+	if dc, ok := c.(*deadlineConn); ok {
+		var addr *wireAddr
+		if err == nil && len(raw) >= 12 {
+			addr = &wireAddr{dc.Conn.RemoteAddr(), slices.Clone(raw)}
+		}
+		dc.frame.Store(addr)
+	}
+	return raw, err
+}
+
 type deadlineConn struct {
-	update atomic.Pointer[updateAddr]
 	net.Conn
+
+	frame    atomic.Pointer[wireAddr]
 	owner    *boundedListener
 	expires  time.Time
 	once     sync.Once
 	closeErr error
+}
+
+func (c *deadlineConn) RemoteAddr() net.Addr {
+	if addr := c.frame.Load(); addr != nil {
+		return addr
+	}
+	return c.Conn.RemoteAddr()
 }
 
 func (c *deadlineConn) SetReadDeadline(deadline time.Time) error {

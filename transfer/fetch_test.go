@@ -34,7 +34,7 @@ func TestFetchAXFRInteroperability(t *testing.T) {
 			response.SetTsig("transfer.example.", dns.HmacSHA256, 300, clock.Now().Unix())
 			result <- transport.WriteMsg(response)
 		}()
-		fetcher, err := NewFetcher(FetchOptions{Enabled: true, Clock: clock, Secrets: map[string]string{"transfer.example.": testSecret()}, Dial: func(context.Context, string, string) (net.Conn, error) { return clientConn, nil }})
+		fetcher, err := NewFetcher(FetchOptions{Clock: clock, Keys: testKeys(), Dial: func(context.Context, string, string) (net.Conn, error) { return clientConn, nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +64,7 @@ func TestFetchCancellationClosesAndDrains(t *testing.T) {
 			readerDone <- err
 			close(read)
 		}()
-		fetcher, err := NewFetcher(FetchOptions{Enabled: true, Clock: clock, Secrets: map[string]string{"transfer.example.": testSecret()}, Dial: func(context.Context, string, string) (net.Conn, error) { return clientConn, nil }})
+		fetcher, err := NewFetcher(FetchOptions{Clock: clock, Keys: testKeys(), Dial: func(context.Context, string, string) (net.Conn, error) { return clientConn, nil }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -95,4 +95,35 @@ func TestImportedSnapshotRequiresCompleteSOA(t *testing.T) {
 	if _, err := importedSnapshot("example.test.", records); !errors.Is(err, ErrResponse) {
 		t.Fatal("different closing SOA accepted")
 	}
+}
+
+func TestUnsignedTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler, clock := testHandler(t, 150, time.Now())
+		if err := handler.SetPolicy(Policy{Peers: []Peer{{Prefix: netip.MustParsePrefix("192.0.2.5/32"), SourceOnly: true, Zones: []string{"example.test."}}}}); err != nil {
+			t.Fatal(err)
+		}
+		client, peer := net.Pipe()
+		result := make(chan error, 1)
+		base := testSnapshot(t, 9, 1)
+		go func() {
+			defer closeConnection(peer)
+			result <- serveTestIXFR(t.Context(), peer, handler, base)
+		}()
+		fetcher, err := NewFetcher(FetchOptions{Clock: clock, Dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := netip.MustParseAddrPort("192.0.2.53:53")
+		if _, err = fetcher.FetchIXFR(t.Context(), base, Target{Address: address}); !errors.Is(err, ErrConfig) {
+			t.Fatal("a missing key fell back to an unsigned request")
+		}
+		got, err := fetcher.FetchIXFR(t.Context(), base, Target{Address: address, Unsigned: true})
+		if err != nil || got.Serial() != 10 {
+			t.Fatal(err)
+		}
+		if err = <-result; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

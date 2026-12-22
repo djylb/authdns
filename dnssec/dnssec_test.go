@@ -184,9 +184,9 @@ func TestCacheRefreshAndOwnership(t *testing.T) {
 	if stats.Entries != 2 || stats.Hits != 1 || stats.Misses != 10 {
 		t.Fatalf("cache stats: %+v", stats)
 	}
-	keys := signer.DNSKEYs()
+	keys := signer.KeyRecords()
 	keys[0].(*dns.DNSKEY).PublicKey = "modified"
-	if signer.DNSKEYs()[0].(*dns.DNSKEY).PublicKey == "modified" {
+	if signer.KeyRecords()[0].(*dns.DNSKEY).PublicKey == "modified" {
 		t.Fatal("DNSKEY alias")
 	}
 }
@@ -212,53 +212,6 @@ func TestConcurrentSigning(t *testing.T) {
 	workers.Wait()
 }
 
-func TestKeyRotation(t *testing.T) {
-	_, old, clock := testSigner(t, dns.ED25519, 8)
-	next, err := Generate("example.", dns.ED25519, 3600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := PlanRotation(clock.Now(), 3600, 86400, 24*time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next.PublishAt, next.ActivateAt = plan.PublishNewAt, plan.ActivateNewAfter
-	old.RetireAt, old.RemoveAt = plan.RetireOldAfter, plan.RemoveOldAfter
-	if _, configErr := New(Config{Keys: []Key{old, next}, Clock: clock}); !errors.Is(configErr, ErrKey) {
-		t.Fatalf("missing parent confirmation: %v", configErr)
-	}
-	old.ParentDSConfirmed = true
-	signer, err := New(Config{Keys: []Key{old, next}, Clock: clock})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rrset := parseRecords(t, "www.example. 60 IN A 192.0.2.1")
-	assertCount := func(want int) {
-		t.Helper()
-		signatures, signErr := signer.Sign(rrset)
-		if signErr != nil || len(signatures) != want {
-			t.Fatalf("signatures count=%d want=%d err=%v", len(signatures), want, signErr)
-		}
-	}
-	if len(signer.DNSKEYs()) != 2 {
-		t.Fatal("replacement is not prepublished")
-	}
-	assertCount(1)
-	clock.AdvanceTo(plan.ActivateNewAfter)
-	assertCount(2)
-	clock.AdvanceTo(plan.RetireOldAfter)
-	assertCount(1)
-	clock.AdvanceTo(plan.RemoveOldAfter)
-	assertCount(1)
-	if len(signer.DNSKEYs()) != 2 {
-		t.Fatal("published key set changed without snapshot publication")
-	}
-	rebuilt, err := New(Config{Keys: []Key{old, next}, Clock: clock})
-	if err != nil || len(rebuilt.DNSKEYs()) != 1 {
-		t.Fatalf("safe removal: %v", err)
-	}
-}
-
 func TestKeyValidationAndRoles(t *testing.T) {
 	_, combined, clock := testSigner(t, dns.ED25519, 8)
 	keySigning := combined
@@ -272,7 +225,7 @@ func TestKeyValidationAndRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys, err := signer.Sign(signer.DNSKEYs())
+	keys, err := signer.Sign(signer.KeyRecords())
 	if err != nil || len(keys) != 1 || keys[0].(*dns.RRSIG).KeyTag != keySigning.DNSKEY.KeyTag() {
 		t.Fatalf("KSK selection: %v, %v", keys, err)
 	}
@@ -283,9 +236,9 @@ func TestKeyValidationAndRoles(t *testing.T) {
 	for _, mutate := range []func(*Key){
 		func(k *Key) { k.Private = nil },
 		func(k *Key) { k.DNSKEY.Flags = 0 },
-		func(k *Key) { k.PublishAt = clock.Now().Add(time.Hour) },
+		func(k *Key) { k.Role = Standby },
+		func(k *Key) { k.Role = ZoneSigning },
 		func(k *Key) { k.Private = zoneSigning.Private },
-		func(k *Key) { k.PublishAt = clock.Now(); k.ActivateAt = clock.Now().Add(time.Second) },
 	} {
 		key := combined
 		mutate(&key)
@@ -320,7 +273,7 @@ func TestSerialTimeRollover(t *testing.T) {
 
 func TestNSECChainAndDenials(t *testing.T) {
 	signer, key, _ := testSigner(t, dns.ED25519, 8)
-	records := append(baseRecords(t), signer.DNSKEYs()...)
+	records := append(baseRecords(t), signer.KeyRecords()...)
 	zone, err := Prepare(records[0].Header().Name, records, NSEC)
 	if err != nil {
 		t.Fatal(err)
@@ -406,7 +359,7 @@ func TestCanonicalOrdering(t *testing.T) {
 
 func TestSignedDefaultExport(t *testing.T) {
 	signer, key, _ := testSigner(t, dns.ED25519, 32)
-	zone, err := Prepare(key.DNSKEY.Hdr.Name, append(baseRecords(t), signer.DNSKEYs()...), NSEC)
+	zone, err := Prepare(key.DNSKEY.Hdr.Name, append(baseRecords(t), signer.KeyRecords()...), NSEC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +397,7 @@ func TestSignedDefaultExport(t *testing.T) {
 
 func TestExportRefreshDeadline(t *testing.T) {
 	signer, key, clock := testSigner(t, dns.ED25519, 64)
-	zone, err := Prepare(key.DNSKEY.Hdr.Name, append(baseRecords(t), signer.DNSKEYs()...), NSEC)
+	zone, err := Prepare(key.DNSKEY.Hdr.Name, append(baseRecords(t), signer.KeyRecords()...), NSEC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +500,7 @@ func TestWireTimePrecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sigs, err := s.Sign(s.DNSKEYs())
+	sigs, err := s.Sign(s.KeyRecords())
 	if err != nil {
 		t.Fatal(err)
 	}

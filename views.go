@@ -64,7 +64,7 @@ func (v *Views) Lookup(tenant string) (*Server, bool) {
 }
 
 // Ready checks a single pinned publication against a minimum revision and
-// the required origins' lease and signature deadlines. A routing controller
+// the required origins' lease, signature and key-set deadlines. A routing controller
 // can use margin to withdraw a node before expiry.
 func (s *Server) Ready(minRevision uint64, margin time.Duration, origins ...string) bool {
 	v := s.view.Load()
@@ -75,8 +75,13 @@ func (s *Server) Ready(minRevision uint64, margin time.Duration, origins ...stri
 	for _, input := range origins {
 		name, err := Name(input)
 		zone := v.zones[name]
-		if err != nil || zone == nil || !zone.validUntil.IsZero() && !at.Before(zone.validUntil) {
+		if err != nil || zone == nil || zone.refused || zone.expired(at) {
 			return false
+		}
+		if zone.signer != nil {
+			if _, until := zone.signer.KeyLifetime(); !until.IsZero() && !at.Before(until) {
+				return false
+			}
 		}
 	}
 	return true

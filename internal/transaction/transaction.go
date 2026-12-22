@@ -1,4 +1,4 @@
-package tsig
+package transaction
 
 import (
 	"crypto"
@@ -87,38 +87,20 @@ func (v Verifier) Verify(data []byte, sig *dns.TSIG) error {
 	return nil
 }
 
-// Provider verifies original-wire requests on a bound DNS server, including
-// truncated MACs. Check applies the service's full-length policy afterwards.
-type Provider map[string]string
-
-// Generate signs a response with the selected key.
-func (p Provider) Generate(data []byte, sig *dns.TSIG) ([]byte, error) {
-	secret := p[dns.CanonicalName(sig.Hdr.Name)]
-	if secret == "" {
-		return nil, dns.ErrSecret
-	}
-	return (Verifier{Secret: secret}).Generate(data, sig)
-}
-
-// Verify checks the request MAC.
-func (p Provider) Verify(data []byte, sig *dns.TSIG) error {
-	secret := p[dns.CanonicalName(sig.Hdr.Name)]
-	if secret == "" {
-		return dns.ErrSecret
-	}
-	return (Verifier{Secret: secret}).Verify(data, sig)
-}
-
-// EDNS validates the OPT preceding the transaction signature.
+// EDNS validates the additional section apart from a final transaction
+// signature. It may hold one OPT record.
 func EDNS(m *dns.Msg) int {
-	if len(m.Extra) == 1 {
+	extra := m.Extra
+	if n := len(extra); n > 0 {
+		if kind := extra[n-1].Header().Rrtype; kind == dns.TypeTSIG || kind == dns.TypeSIG {
+			extra = extra[:n-1]
+		}
+	}
+	if len(extra) == 0 {
 		return 0
 	}
-	if len(m.Extra) != 2 {
-		return dns.RcodeFormatError
-	}
-	opt, ok := m.Extra[0].(*dns.OPT)
-	if !ok || opt.Hdr.Name != "." {
+	opt, ok := extra[0].(*dns.OPT)
+	if len(extra) > 1 || !ok || opt.Hdr.Name != "." {
 		return dns.RcodeFormatError
 	}
 	if opt.Version() != 0 {
@@ -136,44 +118,40 @@ func Reply(m *dns.Msg, code int) *dns.Msg {
 	return r
 }
 
-// Check authenticates a request or returns a complete protocol error message.
-// On a bound DNS server status comes from the server's original-wire verifier.
-func Check(m *dns.Msg, raw []byte, status error, secrets map[string]string, algorithm string, now time.Time) (string, *dns.Msg) {
+// Check authenticates the original bytes of a signed request. It returns the
+// key that signed it, or a complete protocol error message. The caller handles
+// requests without a TSIG record.
+func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credential, *dns.Msg) {
 	sig := m.IsTsig()
 	if sig == nil {
-		return "", Reply(m, dns.RcodeNotAuth)
+		return "", Credential{}, Reply(m, dns.RcodeNotAuth)
 	}
 	if EDNS(m) == dns.RcodeFormatError || sig.Hdr.Class != dns.ClassANY || sig.Hdr.Ttl != 0 || sig.Error != 0 || sig.OtherLen != 0 || sig.Fudge == 0 || sig.Fudge > 300 {
-		return "", Reply(m, dns.RcodeFormatError)
+		return "", Credential{}, Reply(m, dns.RcodeFormatError)
 	}
 	name, err := dnsname.Canonical(sig.Hdr.Name)
-	secret := secrets[name]
+	key, known := keys[name]
 	var code uint16
-	size := Size(algorithm)
+	size := key.MACSize()
 	switch {
-	case err != nil || secret == "" || dns.CanonicalName(sig.Algorithm) != algorithm:
+	case err != nil || !known || dns.CanonicalName(sig.Algorithm) != key.Algorithm:
 		code = dns.RcodeBadKey
 	case int(sig.MACSize) > size || int(sig.MACSize) < max(10, size/2):
-		return "", Reply(m, dns.RcodeFormatError)
+		return "", Credential{}, Reply(m, dns.RcodeFormatError)
 	default:
-		if raw != nil {
-			status = dns.TsigVerifyWithProvider(slices.Clone(raw), Verifier{Secret: secret}, "", false)
-			if errors.Is(status, dns.ErrTime) {
-				status = nil
-			}
-		}
+		status := dns.TsigVerifyWithProvider(slices.Clone(raw), Verifier{Secret: key.Secret}, "", false)
 		delta := now.Unix() - int64(sig.TimeSigned)
 		switch {
 		case status != nil && !errors.Is(status, dns.ErrTime):
 			code = dns.RcodeBadSig
-		case status != nil || delta > int64(sig.Fudge) || delta < -int64(sig.Fudge):
+		case delta > int64(sig.Fudge) || delta < -int64(sig.Fudge):
 			code = dns.RcodeBadTime
 		case int(sig.MACSize) < size:
 			code = dns.RcodeBadTrunc
-		case raw != nil && !rrcheck.ValidSubnetWire(raw):
-			return name, Reply(m, dns.RcodeFormatError).SetTsig(sig.Hdr.Name, algorithm, sig.Fudge, now.Unix())
+		case !rrcheck.ValidSubnetWire(raw):
+			return name, key, Reply(m, dns.RcodeFormatError).SetTsig(sig.Hdr.Name, key.Algorithm, sig.Fudge, now.Unix())
 		default:
-			return name, nil
+			return name, key, nil
 		}
 	}
 	t := &dns.TSIG{
@@ -187,7 +165,7 @@ func Check(m *dns.Msg, raw []byte, status error, secrets map[string]string, algo
 	}
 	r := Reply(m, dns.RcodeNotAuth)
 	r.Extra = append(r.Extra, t)
-	return name, r
+	return name, key, r
 }
 
 // Limit returns the negotiated datagram budget.
@@ -198,40 +176,47 @@ func Limit(m *dns.Msg) int {
 	return 512
 }
 
-// Fit trims a datagram to its negotiated budget, reserving the final MAC.
+// Fit trims a message to its budget, reserving the final MAC.
 func Fit(m *dns.Msg, limit int) error {
 	sig := m.IsTsig()
-	if sig == nil {
+	extra := 0
+	if sig != nil && sig.Error != dns.RcodeBadKey && sig.Error != dns.RcodeBadSig {
+		extra = Size(sig.Algorithm)
+	}
+	if m.Len()+extra <= limit {
 		return nil
 	}
-	extra := Size(sig.Algorithm)
-	if sig.Error == dns.RcodeBadKey || sig.Error == dns.RcodeBadSig {
-		extra = 0
-	}
-	if m.Len()+extra > limit {
-		m.Truncated = true
-		m.Answer = nil
-		m.Ns = nil
+	m.Truncated = true
+	m.Answer = nil
+	m.Ns = nil
+	if sig == nil {
+		opt := m.IsEdns0()
+		m.Extra = nil
+		if opt != nil {
+			m.Extra = []dns.RR{opt}
+		}
+	} else {
 		// RFC 8945 section 5.3 retains only the question and TSIG.
 		m.Extra = []dns.RR{sig}
 		if sig.Error == 0 {
 			m.Rcode = dns.RcodeSuccess
 		}
-		if m.Len()+extra > limit {
-			return dns.ErrBuf
-		}
+	}
+	if m.Len()+extra > limit {
+		return dns.ErrBuf
 	}
 	return nil
 }
 
-// Encode accounts for the final MAC before truncating a UDP reply.
+// Encode truncates a reply to its budget and signs it when it carries a TSIG
+// record. It returns the MAC that chains the next message of a stream.
 func Encode(m *dns.Msg, secret, mac string, timers bool, limit int) ([]byte, string, error) {
+	if err := Fit(m, limit); err != nil {
+		return nil, "", err
+	}
 	if m.IsTsig() == nil {
 		b, err := m.Pack()
 		return b, "", err
-	}
-	if err := Fit(m, limit); err != nil {
-		return nil, "", err
 	}
 	return dns.TsigGenerate(m, secret, mac, timers)
 }

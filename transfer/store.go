@@ -1,6 +1,7 @@
-// Package transfer serves explicitly enabled, TSIG-authenticated AXFR, IXFR and
-// NOTIFY. Only a caller-supplied default snapshot is exported; geographic or
-// request-specific answers never enter the transfer store implicitly.
+// Package transfer serves and retrieves AXFR and IXFR images and exchanges
+// NOTIFY messages between explicitly authorized peers. Only a caller-supplied
+// default snapshot is exported; geographic or request-specific answers never
+// enter the transfer store implicitly.
 package transfer
 
 import (
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/djylb/authdns/internal/canonical"
 	"github.com/djylb/authdns/internal/configerr"
@@ -43,6 +45,9 @@ type Snapshot struct {
 	keys    []string
 	soaWire string
 	bytes   int64
+	// expires is the earliest signature expiration, valid when signed is set.
+	expires uint32
+	signed  bool
 }
 
 type rrsetKey struct {
@@ -90,6 +95,9 @@ func NewSnapshot(origin string, records []dns.RR) (*Snapshot, error) {
 		// Each RRSIG shares the TTL of the RRset it covers (RFC 4035 §2.2).
 		if sig, ok := rr.(*dns.RRSIG); ok {
 			key.typeCode = sig.TypeCovered
+			if !s.signed || SerialAfter(s.expires, sig.Expiration) {
+				s.expires, s.signed = sig.Expiration, true
+			}
 		}
 		if ttl, exists := sets[key]; exists && ttl != header.Ttl {
 			return nil, fmt.Errorf("%w: inconsistent RRset TTL", ErrSnapshot)
@@ -135,6 +143,12 @@ func (s *Snapshot) Origin() string { return s.origin }
 // Serial returns the snapshot's SOA serial.
 func (s *Snapshot) Serial() uint32 { return s.soa.Serial }
 
+// Expired reports whether any signature of a signed image has expired. An
+// unsigned image never expires.
+func (s *Snapshot) Expired(now time.Time) bool {
+	return s.signed && !SerialAfter(s.expires, uint32(now.Unix()))
+}
+
 // Records returns a fresh complete zone image with the SOA first, exactly once.
 func (s *Snapshot) Records() []dns.RR {
 	result := make([]dns.RR, 0, len(s.body)+1)
@@ -165,7 +179,8 @@ func SerialAfter(next, previous uint32) bool {
 	return next != previous && next-previous < 1<<31
 }
 
-// StoreOptions bounds the global journal, across every zone. Zero values select
+// StoreOptions bounds the global journal, across every zone. Values that are
+// not positive select the defaults:
 // 256 retained changes, 32 MiB of journal records and at most 10,000 zones.
 // Current snapshots are owned data; callers additionally bound their input size.
 type StoreOptions struct {
@@ -199,22 +214,19 @@ type Store struct {
 }
 
 // NewStore constructs an empty transfer store with bounded global history.
-func NewStore(options StoreOptions) (*Store, error) {
-	if options.HistoryEntries == 0 {
+func NewStore(options StoreOptions) *Store {
+	if options.HistoryEntries <= 0 {
 		options.HistoryEntries = 256
 	}
-	if options.HistoryBytes == 0 {
+	if options.HistoryBytes <= 0 {
 		options.HistoryBytes = 32 << 20
 	}
-	if options.MaxZones == 0 {
+	if options.MaxZones <= 0 {
 		options.MaxZones = 10000
-	}
-	if options.HistoryEntries < 1 || options.HistoryBytes < 1 || options.MaxZones < 1 {
-		return nil, ErrConfig
 	}
 	s := &Store{options: options}
 	s.view.Store(&View{zones: make(map[string]*Snapshot)})
-	return s, nil
+	return s
 }
 
 // Load returns the current immutable snapshot. Missing zones return false.

@@ -2,169 +2,211 @@ package transfer
 
 import (
 	"context"
-	"net"
 	"net/netip"
 
-	"github.com/djylb/authdns/internal/tsig"
+	"github.com/djylb/authdns/internal/dnsname"
+	"github.com/djylb/authdns/internal/rrcheck"
+	"github.com/djylb/authdns/internal/transaction"
 	"github.com/miekg/dns"
 )
 
-// NotifyPacket handles one bounded UDP NOTIFY in a caller-owned packet loop.
-// It verifies the original wire bytes with the mature TSIG implementation before
-// entering the same authorization and callback path as Bind. Authentication errors
-// produce protocol replies within the negotiated datagram budget. This method never handles queries, transfers or RFC 2136 UPDATE.
-func (h *Handler) NotifyPacket(ctx context.Context, raw []byte, peer netip.Addr) ([]byte, error) {
-	return h.packet(ctx, raw, peer, true, false, nil)
-}
+const paddingBlock = 468
 
-// IXFRPacket handles one authenticated UDP IXFR and returns the current SOA.
-// A secondary with an older serial can then request the full transfer over TCP.
-// It also authenticates UDP AXFR requests before refusing them.
-// It shares authorization, bounds and TSIG behavior with NotifyPacket.
-func (h *Handler) IXFRPacket(ctx context.Context, raw []byte, peer netip.Addr) ([]byte, error) {
-	return h.packet(ctx, raw, peer, false, false, nil)
-}
-
-// Stream verifies an AXFR or IXFR request and emits each response with a
-// chained TSIG. The caller provides framing, deadlines and stream cancellation.
-func (h *Handler) Stream(ctx context.Context, raw []byte, peer netip.Addr, send func([]byte) error) error {
-	if send == nil {
-		return ErrConfig
-	}
-	_, err := h.packet(ctx, raw, peer, false, false, send)
-	return err
-}
-
-func (h *Handler) packet(ctx context.Context, raw []byte, peer netip.Addr, notify bool, pad bool, send func([]byte) error) ([]byte, error) {
-	if !h.config.Enabled || ctx == nil || !peer.IsValid() || peer.Zone() != "" || len(raw) < 12 || len(raw) > dns.MaxMsgSize {
-		return nil, ErrConfig
-	}
-	request := new(dns.Msg)
-	if err := request.Unpack(raw); err != nil {
-		return nil, err
-	}
-	if request.Response || len(request.Question) != 1 {
-		return nil, ErrResponse
-	}
-	if notify && request.Opcode != dns.OpcodeNotify || !notify && (request.Opcode != dns.OpcodeQuery || request.Question[0].Qtype != dns.TypeIXFR && request.Question[0].Qtype != dns.TypeAXFR) {
-		return nil, ErrResponse
-	}
-	sig := request.IsTsig()
-	if sig == nil {
-		return nil, ErrResponse
-	}
-	key, failure := tsig.Check(request, raw, nil, h.config.Secrets, h.config.Algorithm, h.config.Clock.Now())
-	writer := &packetWriter{peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(peer.Unmap(), 0)), secret: h.config.Secrets[key], requestMAC: sig.MAC, limit: tsig.Limit(request), pad: pad}
-	if send != nil {
-		writer.send = send
-		writer.limit = h.config.Limits.MessageBytes
-		writer.peer = net.TCPAddrFromAddrPort(netip.AddrPortFrom(peer.Unmap(), 0))
-	}
-	if failure != nil {
-		if err := writer.WriteMsg(failure); err != nil {
-			return nil, err
-		}
-	} else {
-		h.serve(ctx, &boundWriter{ResponseWriter: writer, handler: h}, request)
-	}
-	if writer.err != nil {
-		return nil, writer.err
-	}
-	if !writer.sent {
-		return nil, ErrResponse
-	}
-	return writer.data, nil
-}
-
-type packetWriter struct {
-	limit      int
-	peer       net.Addr
+// exchange is the state of one request. The credential it pins outlives any
+// policy change until the last response message is signed.
+type exchange struct {
+	handler    *Handler
+	request    *dns.Msg
 	send       func([]byte) error
-	secret     string
-	requestMAC string
-	data       []byte
-	err        error
+	credential transaction.Credential
+	mac        string
+	peer       netip.Addr
+	limit      int
+	stream     bool
 	pad        bool
-	sent       bool
 	timersOnly bool
 }
 
-func (w *packetWriter) LocalAddr() net.Addr  { return &net.UDPAddr{} }
-func (w *packetWriter) RemoteAddr() net.Addr { return w.peer }
-func (w *packetWriter) TsigStatus() error    { return nil }
-func (w *packetWriter) Close() error {
-	if w.err == nil {
-		w.err = ErrResponse
+func (h *Handler) serve(ctx context.Context, raw []byte, peer netip.Addr, x exchange) error {
+	h.stats.requests.Add(1)
+	request := new(dns.Msg)
+	if !peer.IsValid() || len(raw) > dns.MaxMsgSize || !Accepts(raw) {
+		return ErrResponse
+	}
+	if err := request.Unpack(raw); err != nil {
+		return err
+	}
+	if len(request.Question) != 1 {
+		return ErrResponse
+	}
+	x.handler, x.request, x.peer = h, request, peer.Unmap()
+	x.limit = transaction.Limit(request)
+	if x.stream {
+		x.limit = h.config.Limits.MessageBytes
+	}
+	policy := h.policy.Load()
+	var key string
+	if sig := request.IsTsig(); sig != nil {
+		var failure *dns.Msg
+		x.mac = sig.MAC
+		key, x.credential, failure = transaction.Check(request, raw, policy.keys, h.config.Clock.Now())
+		if failure != nil {
+			return x.reject(failure)
+		}
+	} else if !rrcheck.ValidSubnetWire(raw) {
+		return x.refuse(dns.RcodeFormatError)
+	}
+	if code := transaction.EDNS(request); code != 0 {
+		return x.refuse(code)
+	}
+	question := request.Question[0]
+	origin, err := dnsname.Canonical(question.Name)
+	if err != nil || question.Qclass != dns.ClassINET || !policy.authorized(x.peer, key, origin) {
+		return x.refuse(dns.RcodeRefused)
+	}
+	if request.Opcode == dns.OpcodeNotify {
+		return h.notify(ctx, &x, origin)
+	}
+	return h.transfer(ctx, &x, origin)
+}
+
+// reply builds a response that write signs if the request was signed.
+func (x *exchange) reply(rcode int) *dns.Msg {
+	response := transaction.Reply(x.request, rcode)
+	if sig := x.request.IsTsig(); sig != nil {
+		response.SetTsig(sig.Hdr.Name, x.credential.Algorithm, 300, x.handler.config.Clock.Now().Unix())
+	}
+	return response
+}
+
+func (x *exchange) refuse(rcode int) error { return x.reject(x.reply(rcode)) }
+
+func (x *exchange) reject(response *dns.Msg) error {
+	x.handler.stats.refused.Add(1)
+	if x.pad {
+		x.addPadding(response)
+	}
+	if err := x.write(response); err != nil {
+		x.handler.stats.failed.Add(1)
+		return err
 	}
 	return nil
 }
-func (w *packetWriter) Hijack() {}
 
-func (w *packetWriter) TsigTimersOnly(value bool) { w.timersOnly = value }
-
-func (w *packetWriter) addPadding(message *dns.Msg) {
-	sig := message.IsTsig()
-	if !w.pad || sig == nil {
-		return
+func (x *exchange) write(message *dns.Msg) error {
+	if x.stream && message.Len()+x.credential.MACSize() > x.limit {
+		return ErrLimit
 	}
+	raw, mac, err := transaction.Encode(message, x.credential.Secret, x.mac, x.timersOnly, x.limit)
+	if err != nil {
+		return err
+	}
+	x.mac = mac
+	return x.send(raw)
+}
+
+// image sends a complete transfer. Every message carries its own TSIG.
+func (x *exchange) image(ctx context.Context, plan transferPlan) error {
+	config := &x.handler.config
+	deadline := config.Clock.Now().Add(config.Limits.Duration)
+	macSize := x.credential.MACSize()
+	var written int64
+	var signedAt uint64
+	frame := func() *dns.Msg {
+		m := x.reply(dns.RcodeSuccess)
+		m.Authoritative = true
+		if written != 0 {
+			sig := m.IsTsig()
+			m.Question, m.Extra = nil, nil
+			if sig != nil {
+				m.Extra = []dns.RR{sig}
+			}
+		}
+		return m
+	}
+	response := frame()
+	budget := func() int {
+		limit := x.limit
+		if x.pad {
+			limit = limit/paddingBlock*paddingBlock - 4
+			if response.IsEdns0() == nil {
+				limit -= 11
+			}
+		}
+		return limit - response.Len() - macSize
+	}
+	available := budget()
+	chunk := make([]dns.RR, 0, 64)
+	chunkBytes := 0
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now := config.Clock.Now()
+		if !now.Before(deadline) {
+			return ErrLimit
+		}
+		response.Answer = chunk
+		if sig := response.IsTsig(); sig != nil {
+			// RFC 8945 section 5.3.1 requires non-decreasing timestamps
+			// even when the system clock steps back during a transfer.
+			signedAt = max(signedAt, uint64(now.Unix()))
+			sig.TimeSigned = signedAt
+		}
+		if x.pad {
+			x.addPadding(response)
+		}
+		length := int64(response.Len() + macSize)
+		if written+length > config.Limits.Bytes {
+			return ErrLimit
+		}
+		if err := x.write(response); err != nil {
+			return err
+		}
+		written += length
+		x.handler.stats.records.Add(uint64(len(chunk)))
+		x.timersOnly = true
+		chunk = make([]dns.RR, 0, 64)
+		chunkBytes = 0
+		return nil
+	}
+	for rr := range plan.each {
+		length := dns.Len(rr)
+		if len(chunk) != 0 && chunkBytes+length > available {
+			if err := flush(); err != nil {
+				return err
+			}
+			response = frame()
+			available = budget()
+		}
+		// A datagram that is too small gets a truncated reply instead.
+		if x.stream && length > x.limit-response.Len()-macSize {
+			return ErrLimit
+		}
+		chunk = append(chunk, dns.Copy(rr))
+		chunkBytes += length
+	}
+	return flush()
+}
+
+func (x *exchange) addPadding(message *dns.Msg) {
+	macSize := x.credential.MACSize()
 	opt := message.IsEdns0()
 	if opt == nil {
-		if message.Len()+tsig.Size(sig.Algorithm)+11+4 > w.limit {
+		if message.Len()+macSize+11+4 > x.limit {
 			return
 		}
 		opt = &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
 		opt.SetUDPSize(1232)
-		message.Extra = append(message.Extra[:len(message.Extra)-1], opt, sig)
+		if sig := message.IsTsig(); sig != nil {
+			message.Extra = append(message.Extra[:len(message.Extra)-1], opt, sig)
+		} else {
+			message.Extra = append(message.Extra, opt)
+		}
 	}
-	n := message.Len() + tsig.Size(sig.Algorithm) + 4
-	padding := (468 - n%468) % 468
-	if n+padding <= w.limit {
+	n := message.Len() + macSize + 4
+	padding := (paddingBlock - n%paddingBlock) % paddingBlock
+	if n+padding <= x.limit {
 		opt.Option = append(opt.Option, &dns.EDNS0_PADDING{Padding: make([]byte, padding)})
 	}
-}
-
-func (w *packetWriter) WriteMsg(message *dns.Msg) error {
-	if sig := message.IsTsig(); w.send != nil && sig != nil {
-		if w.pad && message.Rcode != dns.RcodeSuccess {
-			w.addPadding(message)
-		}
-		if message.Len()+tsig.Size(sig.Algorithm) > w.limit {
-			w.err = ErrLimit
-			return w.err
-		}
-	}
-	raw, mac, err := tsig.Encode(message, w.secret, w.requestMAC, w.timersOnly, w.limit)
-	w.requestMAC = mac
-	if err != nil {
-		w.err = err
-		return err
-	}
-	_, err = w.Write(raw)
-	return err
-}
-
-func (w *packetWriter) Write(raw []byte) (int, error) {
-	w.sent = true
-	if w.send != nil {
-		w.err = w.send(raw)
-		if w.err != nil {
-			return 0, w.err
-		}
-		return len(raw), nil
-	}
-	if len(raw) > w.limit {
-		w.err = ErrLimit
-		return 0, w.err
-	}
-	w.data = append([]byte(nil), raw...)
-	return len(raw), nil
-}
-
-// StreamDoQ pads each transfer response before computing its chained TSIG.
-func (h *Handler) StreamDoQ(ctx context.Context, raw []byte, peer netip.Addr, send func([]byte) error) error {
-	if send == nil {
-		return ErrConfig
-	}
-	_, err := h.packet(ctx, raw, peer, false, true, send)
-	return err
 }

@@ -3,7 +3,6 @@ package dnssec
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,10 +25,21 @@ func (realClock) Now() time.Time { return time.Now() }
 // Config controls an immutable key configuration and a bounded signature cache.
 // Zero values select 24-hour signatures, 1-hour refresh margin, 5-minute clock
 // skew, maximum TTL 86400 and 4096 cached RRsets. Negative CacheEntries disables
-// caching. MaxTTL is a declared upper bound used for safe key retirement.
+// caching. MaxTTL is a declared upper bound for the TTL of every signed RRset.
 type Config struct {
-	Clock         Clock
-	Keys          []Key
+	Clock Clock
+	// NextChange is when this configuration should be replaced, for example
+	// Wait.Until of a key change. It bounds RefreshAt. Zero means unknown.
+	NextChange time.Time
+	Keys       []Key
+	// Signals holds the CDS and CDNSKEY RRsets to publish with the keys. See
+	// ChildSignals, DeleteSignals and State.Signals.
+	Signals []dns.RR
+	// SignedKeys is the output of SignKeySet, made where the key-signing key is
+	// held. It supplies the complete DNSKEY RRset, any CDS and CDNSKEY RRsets
+	// and their signatures. Keys then holds only zone-signing keys from that
+	// set, and Signals must be empty.
+	SignedKeys    []dns.RR
 	Validity      time.Duration
 	RefreshBefore time.Duration
 	Skew          time.Duration
@@ -54,18 +64,61 @@ type Stats struct {
 // the caller's RR slices. Key changes create a new Signer for atomic publication
 // together with the corresponding zone snapshot; there is no global key store.
 type Signer struct {
-	transition time.Time
-	cfg        Config
-	mu         sync.Mutex
-	cache      map[[32]byte]cached
-	order      [][32]byte
-	next       int
-	hits       uint64
-	miss       uint64
+	origin string
+	// published is the DNSKEY RRset followed by any CDS and CDNSKEY RRsets.
+	published []dns.RR
+	// anchors are the published keys that sign the DNSKEY RRset.
+	anchors []dns.DNSKEY
+	// external holds the key records that were signed elsewhere, by type.
+	external      map[uint16]externalSet
+	externalUntil time.Time
+	cfg           Config
+	mu            sync.Mutex
+	cache         map[[32]byte]cached
+	order         [][32]byte
+	next          int
+	hits          uint64
+	miss          uint64
 }
 
-// New validates keys, their private/public pairing and the lifecycle schedule.
-func New(config Config) (*Signer, error) {
+type externalSet struct {
+	signatures []dns.RR
+	id         [32]byte
+}
+
+// New validates keys, their private/public pairing and algorithm coverage.
+func New(config Config) (*Signer, error) { return newSigner(config, true) }
+
+// SignKeySet signs the DNSKEY RRset and Signals where the key-signing key is
+// held. Config.Keys lists every published key. Zone-signing keys need no
+// private handle here. Pass the records to Config.SignedKeys of each server
+// and renew them by RefreshAt. Validity limits how long a server can answer
+// without a renewal, and also how long a stolen zone-signing key stays usable
+// after its removal.
+func SignKeySet(config Config) (SignedSnapshot, error) {
+	if len(config.SignedKeys) != 0 {
+		return SignedSnapshot{}, ErrConfig
+	}
+	s, err := newSigner(config, false)
+	if err != nil {
+		return SignedSnapshot{}, err
+	}
+	records := s.KeyRecords()
+	for _, set := range splitKeyRecords(s.published) {
+		signatures, signErr := s.Sign(set)
+		if signErr != nil {
+			return SignedSnapshot{}, signErr
+		}
+		records = append(records, signatures...)
+	}
+	deadline, err := s.RefreshAt(records)
+	if err != nil {
+		return SignedSnapshot{}, err
+	}
+	return SignedSnapshot{Records: records, RefreshAt: deadline}, nil
+}
+
+func newSigner(config Config, data bool) (*Signer, error) {
 	cfg := defaults(config)
 	const maximumInterval = 1 << 31 * time.Second
 	if len(cfg.Keys) == 0 || cfg.Validity < time.Second || cfg.RefreshBefore < 0 || cfg.Skew < 0 ||
@@ -73,88 +126,185 @@ func New(config Config) (*Signer, error) {
 		cfg.Skew >= maximumInterval || cfg.Validity >= maximumInterval-cfg.Skew {
 		return nil, ErrConfig
 	}
-	cfg.Keys = slices.Clone(cfg.Keys)
-	origin, err := canonicalName(cfg.Keys[0].DNSKEY.Hdr.Name)
+	keys, origin, err := normalizeKeys(cfg.Keys)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{}, len(cfg.Keys))
-	now := cfg.Clock.Now()
-	retained := make([]Key, 0, len(cfg.Keys))
-	ttl := cfg.Keys[0].DNSKEY.Hdr.Ttl
-	for i := range cfg.Keys {
-		key := &cfg.Keys[i]
-		var nameErr error
-		key.DNSKEY.Hdr.Name, nameErr = canonicalName(key.DNSKEY.Hdr.Name)
-		if nameErr != nil {
-			return nil, nameErr
-		}
-		if key.DNSKEY.Hdr.Name != origin {
-			return nil, fmt.Errorf("%w: mixed zones", ErrKey)
-		}
-		if key.DNSKEY.Hdr.Ttl != ttl || ttl > cfg.MaxTTL {
-			return nil, fmt.Errorf("%w: inconsistent or excessive DNSKEY TTL", ErrKey)
-		}
-		if !key.PublishAt.IsZero() && now.Before(key.PublishAt) {
-			return nil, fmt.Errorf("%w: future publication requires a new snapshot", ErrKey)
-		}
-		if _, exists := seen[key.DNSKEY.PublicKey]; exists {
-			return nil, fmt.Errorf("%w: duplicate key", ErrKey)
-		}
-		seen[key.DNSKEY.PublicKey] = struct{}{}
-		if err := validateKey(*key, cfg); err != nil {
-			return nil, err
-		}
-		if key.RemoveAt.IsZero() || now.Before(key.RemoveAt) {
-			retained = append(retained, *key)
+	if keys[0].DNSKEY.Hdr.Ttl > cfg.MaxTTL {
+		return nil, fmt.Errorf("%w: excessive DNSKEY TTL", ErrKey)
+	}
+	for _, key := range keys {
+		if key.Private != nil {
+			if err = validatePair(key); err != nil {
+				return nil, err
+			}
+		} else if key.Role != Standby && (data || key.Role != ZoneSigning) {
+			return nil, fmt.Errorf("%w: missing private handle", ErrKey)
 		}
 	}
-	if len(retained) == 0 {
-		return nil, ErrInactive
+	cfg.Keys = keys
+	s := &Signer{cfg: cfg, origin: origin, cache: make(map[[32]byte]cached)}
+	if len(cfg.SignedKeys) != 0 {
+		err = s.importKeys()
+	} else {
+		err = s.publishKeys()
 	}
-	cfg.Keys = retained
-	hasDataKey, hasDNSKEY := false, false
-	for _, key := range retained {
-		hasDataKey = hasDataKey || key.active(now, dns.TypeA)
-		hasDNSKEY = hasDNSKEY || key.active(now, dns.TypeDNSKEY)
-	}
-	if !hasDataKey || !hasDNSKEY {
-		return nil, ErrInactive
-	}
-	if err := validateCoverage(retained, now); err != nil {
+	if err != nil {
 		return nil, err
 	}
-	return &Signer{cfg: cfg, cache: make(map[[32]byte]cached)}, nil
+	if err = validateCoverage(s.published, keys, data, s.external == nil); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
-func validateCoverage(keys []Key, now time.Time) error {
-	events := make([]time.Time, 0, 2*len(keys))
-	for _, key := range keys {
-		for _, event := range []time.Time{key.ActivateAt, key.RetireAt} {
-			if event.After(now) {
-				events = append(events, event)
-			}
+func (s *Signer) publishKeys() error {
+	for i := range s.cfg.Keys {
+		public := s.cfg.Keys[i].DNSKEY
+		s.published = append(s.published, &public)
+		if s.cfg.Keys[i].Role.signsKeys() {
+			s.anchors = append(s.anchors, public)
 		}
 	}
-	for _, event := range append(events, now) {
-		coverage := make(map[uint8]uint8)
-		for _, key := range keys {
-			alg := key.DNSKEY.Algorithm
-			mask := coverage[alg]
-			if key.active(event, dns.TypeA) {
-				mask |= 1
-			}
-			if key.active(event, dns.TypeDNSKEY) {
-				mask |= 2
-			}
-			coverage[alg] = mask
+	for _, input := range s.cfg.Signals {
+		rr, err := s.keyRecord(input)
+		if err != nil {
+			return err
 		}
-		for _, mask := range coverage {
-			if mask != 3 {
-				return fmt.Errorf("%w: algorithm signing gap", ErrConfig)
-			}
+		if kind := rr.Header().Rrtype; kind != dns.TypeCDS && kind != dns.TypeCDNSKEY {
+			return fmt.Errorf("%w: signal type", ErrKey)
+		}
+		s.published = append(s.published, rr)
+	}
+	for _, set := range splitKeyRecords(s.published) {
+		if _, err := s.validateRRset(set, s.origin); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func (s *Signer) keyRecord(input dns.RR) (dns.RR, error) {
+	if !rrcheck.TypeMatches(input) || input.Header().Class != dns.ClassINET {
+		return nil, ErrKey
+	}
+	name, err := canonicalName(input.Header().Name)
+	if err != nil || name != s.origin {
+		return nil, fmt.Errorf("%w: key record outside apex", ErrKey)
+	}
+	rr := dns.Copy(input)
+	rr.Header().Name = name
+	return rr, nil
+}
+
+// splitKeyRecords groups key records by type, DNSKEY first.
+func splitKeyRecords(records []dns.RR) [][]dns.RR {
+	var sets [][]dns.RR
+	for _, kind := range []uint16{dns.TypeDNSKEY, dns.TypeCDS, dns.TypeCDNSKEY} {
+		var set []dns.RR
+		for _, rr := range records {
+			if rr.Header().Rrtype == kind {
+				set = append(set, rr)
+			}
+		}
+		if len(set) != 0 {
+			sets = append(sets, set)
+		}
+	}
+	return sets
+}
+
+// importKeys verifies the externally signed key records against the DNSKEY
+// RRset they carry. The parent DS remains the anchor of that set.
+func (s *Signer) importKeys() error {
+	if len(s.cfg.Signals) != 0 {
+		return fmt.Errorf("%w: signals belong to the signed key set", ErrConfig)
+	}
+	signatures := make(map[uint16][]*dns.RRSIG)
+	for _, input := range s.cfg.SignedKeys {
+		rr, err := s.keyRecord(input)
+		if err != nil {
+			return err
+		}
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			signatures[sig.TypeCovered] = append(signatures[sig.TypeCovered], sig)
+			continue
+		}
+		if !isKeyRecord(rr.Header().Rrtype) {
+			return fmt.Errorf("%w: unexpected record in signed key set", ErrKey)
+		}
+		s.published = append(s.published, rr)
+	}
+	sets := splitKeyRecords(s.published)
+	if len(sets) == 0 || sets[0][0].Header().Rrtype != dns.TypeDNSKEY || len(signatures) != len(sets) {
+		return fmt.Errorf("%w: incomplete signed key set", ErrKey)
+	}
+	for _, rr := range sets[0] {
+		if err := validatePublic(rr.(*dns.DNSKEY)); err != nil {
+			return err
+		}
+	}
+	for i := range s.cfg.Keys {
+		key := &s.cfg.Keys[i]
+		if key.Role.signsKeys() {
+			return fmt.Errorf("%w: key-signing key beside a signed key set", ErrConfig)
+		}
+		if !slices.ContainsFunc(sets[0], func(rr dns.RR) bool {
+			return samePublicKey(rr.(*dns.DNSKEY), &key.DNSKEY) && rr.Header().Ttl == key.DNSKEY.Hdr.Ttl
+		}) {
+			return fmt.Errorf("%w: key missing from the signed key set", ErrKey)
+		}
+	}
+	s.external = make(map[uint16]externalSet, len(sets))
+	for _, set := range sets {
+		if err := s.importSet(set, sets[0], signatures[set[0].Header().Rrtype]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Signer) importSet(set, public []dns.RR, signatures []*dns.RRSIG) error {
+	now := s.cfg.Clock.Now()
+	kind := set[0].Header().Rrtype
+	records, err := s.validateRRset(set, s.origin)
+	if err != nil {
+		return err
+	}
+	id, err := cacheIdentity(records)
+	if err != nil {
+		return err
+	}
+	imported := externalSet{id: id}
+	signedBy := make(map[uint8]bool)
+	for _, sig := range signatures {
+		until := now.Truncate(time.Second).Add(time.Duration(sig.Expiration-dnsTime(now)) * time.Second)
+		if !sig.ValidityPeriod(now) || !now.Before(until) || sig.Hdr.Ttl != set[0].Header().Ttl || sig.OrigTtl != sig.Hdr.Ttl {
+			return fmt.Errorf("%w: key record signature validity", ErrRRset)
+		}
+		i := slices.IndexFunc(public, func(rr dns.RR) bool {
+			key := rr.(*dns.DNSKEY)
+			return key.KeyTag() == sig.KeyTag && Verify(sig, key, set) == nil
+		})
+		if i < 0 {
+			return fmt.Errorf("%w: key record signature", ErrRRset)
+		}
+		key := public[i].(*dns.DNSKEY)
+		signedBy[key.Algorithm] = true
+		if kind == dns.TypeDNSKEY {
+			s.anchors = append(s.anchors, *key)
+		}
+		imported.signatures = append(imported.signatures, sig)
+		if s.externalUntil.IsZero() || until.Before(s.externalUntil) {
+			s.externalUntil = until
+		}
+	}
+	for _, rr := range public {
+		if !signedBy[rr.(*dns.DNSKEY).Algorithm] {
+			return fmt.Errorf("%w: key records lack a signature algorithm", ErrRRset)
+		}
+	}
+	s.external[kind] = imported
 	return nil
 }
 
@@ -175,52 +325,59 @@ func defaults(cfg Config) Config {
 		cfg.CacheEntries = 4096
 	}
 	if cfg.MaxTTL == 0 {
-		cfg.MaxTTL = 86400
+		cfg.MaxTTL = defaultMaxTTL
 	}
 	return cfg
 }
 
-// DNSKEYs returns detached copies of the immutable published key set, including
-// keys which are prepublished or retained after retirement. Publication and
-// removal require constructing a new Signer and atomically publishing the new
-// DNSKEY RRset and zone together; a running snapshot never changes its key set.
-func (s *Signer) DNSKEYs() []dns.RR {
+// KeyRecords returns detached copies of the immutable DNSKEY RRset, including
+// standby keys, and any CDS and CDNSKEY RRsets. Changing them requires a new
+// Signer, published atomically with the zone.
+func (s *Signer) KeyRecords() []dns.RR {
 	if s == nil {
 		return nil
 	}
-	keys := make([]dns.RR, 0, len(s.cfg.Keys))
-	for _, key := range s.cfg.Keys {
-		public := key.DNSKEY
-		keys = append(keys, &public)
+	records := make([]dns.RR, len(s.published))
+	for i, rr := range s.published {
+		records[i] = dns.Copy(rr)
 	}
-	return keys
+	return records
 }
 
-// MaximumTTL returns the declared record-TTL bound used to validate RRsets and
-// retention intervals. A zone compiler can reject unsupported TTLs before it
-// publishes the zone, rather than discovering them during a query.
+// KeyLifetime reports when the key records need a replacement and when their
+// external signatures expire. Zero times mean that nothing is scheduled.
+func (s *Signer) KeyLifetime() (refreshAt, validUntil time.Time) {
+	refreshAt = s.cfg.NextChange
+	if s.external != nil {
+		if at := s.externalUntil.Add(-s.cfg.RefreshBefore); refreshAt.IsZero() || at.Before(refreshAt) {
+			refreshAt = at
+		}
+	}
+	return refreshAt, s.externalUntil
+}
+
+// MaximumTTL returns the declared record-TTL bound used to validate RRsets. A
+// zone compiler can reject unsupported TTLs before it publishes the zone,
+// rather than discovering them during a query.
 func (s *Signer) MaximumTTL() uint32 { return s.cfg.MaxTTL }
 
-// DS returns SHA-256 or SHA-384 DS records for currently published keys that
-// sign DNSKEY. A zero digest selects SHA-256. The caller chooses which DS to
-// publish at the parent and records the registrar's confirmed state separately.
-func (s *Signer) DS(digest uint8) ([]*dns.DS, error) {
+// DS returns SHA-256 or SHA-384 DS records for the published keys that sign
+// the DNSKEY RRset, here or elsewhere. A zero digest selects SHA-256. During a
+// key change State.ParentDS tells which of them the parent should hold.
+func (s *Signer) DS(digest uint8) ([]*dns.DS, error) { return delegationSigners(s.anchors, digest) }
+
+func delegationSigners(keys []dns.DNSKEY, digest uint8) ([]*dns.DS, error) {
 	if digest == 0 {
 		digest = dns.SHA256
 	}
 	if digest != dns.SHA256 && digest != dns.SHA384 {
 		return nil, fmt.Errorf("%w: unsupported DS digest", ErrConfig)
 	}
-	result := make([]*dns.DS, 0, len(s.cfg.Keys))
-	for _, key := range s.cfg.Keys {
-		if key.Role != ZoneSigning {
-			if record := key.DNSKEY.ToDS(digest); record != nil {
-				result = append(result, record)
-			}
+	result := make([]*dns.DS, len(keys))
+	for i := range keys {
+		if result[i] = keys[i].ToDS(digest); result[i] == nil {
+			return nil, ErrKey
 		}
-	}
-	if len(result) == 0 {
-		return nil, ErrInactive
 	}
 	return result, nil
 }
@@ -271,6 +428,14 @@ func (s *Signer) PrepareSet(set []dns.RR) (*PreparedSet, error) {
 	if err != nil {
 		return nil, err
 	}
+	kind := records[0].Header().Rrtype
+	if external, ok := s.external[kind]; ok {
+		if external.id != id {
+			return nil, fmt.Errorf("%w: differs from the signed key set", ErrRRset)
+		}
+	} else if !slices.ContainsFunc(s.cfg.Keys, func(key Key) bool { return key.signs(kind) }) {
+		return nil, ErrInactive
+	}
 	return &PreparedSet{signer: s, records: records, id: id}, nil
 }
 
@@ -292,20 +457,16 @@ func (p *PreparedSet) Sign(owner string) ([]dns.RR, error) {
 func (s *Signer) sign(records []dns.RR, id [32]byte, owner string) ([]dns.RR, error) {
 	now := s.cfg.Clock.Now()
 	kind := records[0].Header().Rrtype
-	// The cache is private to this immutable key configuration. Encode the
-	// active indices so lifecycle transitions never reuse the wrong signatures.
-	var scratch [64]byte
-	active := append(scratch[:0], id[:]...)
-	for i := range s.cfg.Keys {
-		if s.cfg.Keys[i].active(now, kind) {
-			active = binary.BigEndian.AppendUint64(active, uint64(i))
+	if external, ok := s.external[kind]; ok {
+		if external.id != id {
+			return nil, fmt.Errorf("%w: differs from the signed key set", ErrRRset)
 		}
+		if !now.Before(s.externalUntil) {
+			return nil, fmt.Errorf("%w: key record signatures expired", ErrInactive)
+		}
+		return cloneSignatures(external.signatures, owner), nil
 	}
-	if len(active) == len(id) {
-		return nil, ErrInactive
-	}
-	identity := sha256.Sum256(active)
-	if signatures := s.load(identity, now); signatures != nil {
+	if signatures := s.load(id, now); signatures != nil {
 		return cloneSignatures(signatures, owner), nil
 	}
 	records, err := normalizeEscapedRecords(records)
@@ -313,9 +474,8 @@ func (s *Signer) sign(records []dns.RR, id [32]byte, owner string) ([]dns.RR, er
 		return nil, err
 	}
 	result := make([]dns.RR, 0, len(s.cfg.Keys))
-	refreshAt := now.Add(s.cfg.Validity).Truncate(time.Second).Add(-s.cfg.RefreshBefore)
 	for _, key := range s.cfg.Keys {
-		if !key.active(now, kind) {
+		if !key.signs(kind) {
 			continue
 		}
 		sig := &dns.RRSIG{
@@ -329,11 +489,12 @@ func (s *Signer) sign(records []dns.RR, id [32]byte, owner string) ([]dns.RR, er
 			return nil, err
 		}
 		result = append(result, sig)
-		if !key.RetireAt.IsZero() && key.RetireAt.Before(refreshAt) {
-			refreshAt = key.RetireAt
-		}
 	}
-	s.save(identity, cached{signatures: result, notBefore: now.Add(-s.cfg.Skew).Truncate(time.Second), refreshAt: refreshAt})
+	if len(result) == 0 {
+		return nil, ErrInactive
+	}
+	refreshAt := now.Add(s.cfg.Validity).Truncate(time.Second).Add(-s.cfg.RefreshBefore)
+	s.save(id, cached{signatures: result, notBefore: now.Add(-s.cfg.Skew).Truncate(time.Second), refreshAt: refreshAt})
 	return cloneSignatures(result, owner), nil
 }
 
@@ -345,9 +506,8 @@ func (s *Signer) validateRRset(rrset []dns.RR, originalOwner string) ([]dns.RR, 
 	if err != nil {
 		return nil, err
 	}
-	zone := s.cfg.Keys[0].DNSKEY.Hdr.Name
 	first := rrset[0].Header()
-	if !dns.IsSubDomain(zone, origin) || first.Class != dns.ClassINET ||
+	if !dns.IsSubDomain(s.origin, origin) || first.Class != dns.ClassINET ||
 		first.Rrtype == dns.TypeRRSIG || first.Rrtype == dns.TypeOPT || first.Rrtype == dns.TypeTSIG ||
 		first.Ttl > s.cfg.MaxTTL {
 		return nil, ErrRRset
