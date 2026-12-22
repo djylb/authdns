@@ -55,6 +55,9 @@ authority records and a `members` array. Each member's `Groups` field has one
 array per TXT record. For example, `[["blue"], ["west", "edge"]]` encodes
 two groups. The second group contains two character strings.
 
+The command serves and manages zones. Embed the library to add transfers,
+notifications, dynamic updates, signing or routing.
+
 For encrypted listeners, set `certificate` and `privateKeyFile` in
 [the configuration](cmd/authdnsd/authdns.json), then choose one or more of
 `dot`, `doh` and `doq`. Relative paths start at the working directory.

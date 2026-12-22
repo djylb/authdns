@@ -39,6 +39,22 @@ func TestRemoteHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv := httptest.NewTLSServer(handler)
+	defer srv.Close()
+	source := RemoteHealth{Transport: srv.Client().Transport, NewRequest: func(ctx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/health", nil)
+	}}
+	// Before the first image a reader starts without evidence.
+	empty, err := source.Snapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := empty.Health(7); ok {
+		t.Fatal("evidence before the first image")
+	}
+	if _, err = source.Snapshot(t.Context(), 1); err == nil {
+		t.Fatal("future generation")
+	}
 	report := Report{Target: 7, Observation: smart.Observation{ReporterID: 1, Generation: 1, Sequence: 1, At: 6000, Until: 26000, State: smart.Up}}
 	send := func(status int) {
 		t.Helper()
@@ -62,11 +78,6 @@ func TestRemoteHealth(t *testing.T) {
 	report.AlgorithmVersion = smart.AlgorithmVersion
 	send(204)
 	send(412)
-	srv := httptest.NewTLSServer(handler)
-	defer srv.Close()
-	source := RemoteHealth{Transport: srv.Client().Transport, NewRequest: func(ctx context.Context) (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/health", nil)
-	}}
 	raw, err := json.Marshal(h.Store.(*shared).frame.Image(nil))
 	if err != nil {
 		t.Fatal(err)

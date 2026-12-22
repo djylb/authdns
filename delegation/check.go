@@ -4,9 +4,9 @@ import (
 	"context"
 	"net/netip"
 
+	"github.com/djylb/authdns/internal/deadline"
 	"github.com/djylb/authdns/internal/dnsname"
 	"github.com/djylb/authdns/internal/rrcheck"
-	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
@@ -21,7 +21,7 @@ func (c *Checker) Check(ctx context.Context, plan Plan) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	bounded, cancel := timeshim.WithTimeout(ctx, c.options.Clock, c.options.TotalTimeout)
+	bounded, cancel := deadline.WithTimeout(ctx, c.options.Clock, c.options.TotalTimeout)
 	defer cancel()
 	report := Report{Origin: plan.Origin, CheckedAt: c.options.Clock.Now(), ParentDS: Unknown, Observations: make([]Observation, 0, 6*(len(plan.Authorities)+len(plan.Parents)))}
 	for _, group := range []struct {
@@ -51,7 +51,7 @@ func (c *Checker) Check(ctx context.Context, plan Plan) (Report, error) {
 
 func (c *Checker) query(ctx context.Context, plan Plan, role Role, endpoint Endpoint, network, name string, qtype uint16) Observation {
 	observation := Observation{Role: role, Endpoint: endpoint, Network: network, Name: name, Type: qtype, State: Unknown, Rcode: -1}
-	bounded, cancel := timeshim.WithTimeout(ctx, c.options.Clock, c.options.QueryTimeout)
+	bounded, cancel := deadline.WithTimeout(ctx, c.options.Clock, c.options.QueryTimeout)
 	defer cancel()
 	if err := bounded.Err(); err != nil {
 		observation.Reason, observation.Error = "not_queried", err.Error()

@@ -216,11 +216,17 @@ func Limit(m *dns.Msg) int {
 	return 512
 }
 
+// signed reports whether the record gets a MAC. RFC 8945 section 5.3.2 leaves it
+// out if the key or the MAC of the request is wrong.
+func signed(sig *dns.TSIG) bool {
+	return sig != nil && sig.Error != dns.RcodeBadKey && sig.Error != dns.RcodeBadSig
+}
+
 // Fit trims a message to its budget, reserving the final MAC.
 func Fit(m *dns.Msg, limit int) error {
 	sig := m.IsTsig()
 	extra := 0
-	if sig != nil && sig.Error != dns.RcodeBadKey && sig.Error != dns.RcodeBadSig {
+	if signed(sig) {
 		extra = Size(sig.Algorithm)
 	}
 	if m.Len()+extra <= limit {
@@ -254,7 +260,8 @@ func Encode(m *dns.Msg, secret, mac string, timers bool, limit int) ([]byte, str
 	if err := Fit(m, limit); err != nil {
 		return nil, "", err
 	}
-	if m.IsTsig() == nil {
+	if !signed(m.IsTsig()) {
+		// The codec would clear the time, which clients report as a clock error.
 		b, err := m.Pack()
 		return b, "", err
 	}

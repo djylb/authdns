@@ -2,10 +2,13 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
+	"github.com/djylb/authdns/internal/deadline"
 	"github.com/djylb/authdns/internal/dnsname"
 	"github.com/djylb/authdns/internal/rrcheck"
 	"github.com/djylb/authdns/internal/transaction"
@@ -88,7 +91,20 @@ func NewNotifier(options NotifyOptions) (*Notifier, error) {
 			secrets[name] = credential.Secret
 		}
 		client := &dns.Client{Net: "udp", Timeout: options.Timeout, TsigSecret: secrets}
-		notifier.exchange = client.ExchangeContext
+		notifier.exchange = func(ctx context.Context, request *dns.Msg, address string) (*dns.Msg, time.Duration, error) {
+			conn, dialErr := client.DialContext(ctx, address)
+			if dialErr != nil {
+				return nil, 0, dialErr
+			}
+			defer closeConnection(conn)
+			// The client itself only honors deadlines.
+			defer context.AfterFunc(ctx, func() { closeConnection(conn) })()
+			response, elapsed, exchangeErr := client.ExchangeWithConnContext(ctx, request, conn)
+			if ctx.Err() != nil {
+				exchangeErr = ctx.Err()
+			}
+			return response, elapsed, exchangeErr
+		}
 	}
 	return notifier, nil
 }
@@ -108,10 +124,17 @@ func (n *Notifier) Notify(ctx context.Context, snapshot *Snapshot, target Target
 	if !target.Unsigned {
 		request.SetTsig(key, credential.Algorithm, 300, n.clock.Now().Unix())
 	}
-	bounded, cancel := timeshim.WithTimeout(ctx, n.clock, n.timeout)
+	bounded, cancel := deadline.WithTimeout(ctx, n.clock, n.timeout)
 	defer cancel()
 	response, _, err := n.exchange(bounded, request, target.Address.String())
-	if err = transaction.IgnoreSystemClock(err); err != nil {
+	err = transaction.IgnoreSystemClock(err)
+	if response != nil && slices.ContainsFunc([]error{dns.ErrAuth, dns.ErrSig, dns.ErrKeyAlg, dns.ErrSecret}, func(e error) bool { return errors.Is(err, e) }) {
+		if refused := transaction.CheckReply(response.IsTsig(), key, credential, n.clock.Now()); refused != nil {
+			err = refused
+		}
+		return fmt.Errorf("%w: %w", ErrAuthentication, err)
+	}
+	if err != nil {
 		return err
 	}
 	if response == nil || !response.Response || response.Id != request.Id || response.Opcode != dns.OpcodeNotify || len(response.Question) != 1 || response.Question[0].Qtype != request.Question[0].Qtype || response.Question[0].Qclass != request.Question[0].Qclass || !sameName(response.Question[0].Name, snapshot.origin) || !validRecordTypes(response) {

@@ -15,5 +15,6 @@
 // Dynamic resolvers must return immediately from an already published local view.
 // They must not perform network requests. The flatten package provides an explicit
 // refresh/cache boundary for apex address aliases. Open adds a transactional
-// zone store, signed publications and an optional authenticated UPDATE path.
+// zone store and signed publications. Handlers for dynamic updates and transfers
+// work with servers from both constructors.
 package authdns

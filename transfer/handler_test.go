@@ -95,7 +95,7 @@ func TestAuthorization(t *testing.T) {
 	}
 	forged := slices.Clone(raw)
 	forged[13] ^= 0x20
-	if got := collect(t, handler, forged, testPeer())[0]; got.Rcode != dns.RcodeNotAuth || got.IsTsig() == nil || got.IsTsig().Error != dns.RcodeBadSig {
+	if got := collect(t, handler, forged, testPeer())[0]; got.Rcode != dns.RcodeNotAuth || got.IsTsig() == nil || got.IsTsig().Error != dns.RcodeBadSig || got.IsTsig().TimeSigned == 0 || got.IsTsig().MAC != "" {
 		t.Fatal("failed authentication accepted")
 	}
 	request.Extra = nil

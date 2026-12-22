@@ -9,6 +9,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/djylb/authdns/internal/deadline"
 	"github.com/djylb/authdns/internal/dnsname"
 	"github.com/djylb/authdns/internal/transaction"
 	"github.com/djylb/authdns/tsig"
@@ -133,7 +134,7 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 	default:
 		return nil, exceeded("concurrent transfers")
 	}
-	bounded, cancel := timeshim.WithTimeout(ctx, f.clock, f.limits.Duration)
+	bounded, cancel := deadline.WithTimeout(ctx, f.clock, f.limits.Duration)
 	defer cancel()
 	conn, err := f.dial(bounded, "tcp", target.Address.String())
 	if err != nil {

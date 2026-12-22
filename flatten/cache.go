@@ -11,6 +11,7 @@ import (
 
 	"github.com/djylb/authdns"
 	"github.com/djylb/authdns/internal/configerr"
+	"github.com/djylb/authdns/internal/deadline"
 	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
@@ -335,7 +336,7 @@ func (c *Cache) refresh(ctx context.Context, selected [len(familyTypes)]bool) (u
 }
 
 func (c *Cache) lookupFamily(ctx context.Context, qtype uint16) (family, error) {
-	ctx, cancel := timeshim.WithTimeout(ctx, c.clock, c.timeout)
+	ctx, cancel := deadline.WithTimeout(ctx, c.clock, c.timeout)
 	defer cancel()
 	budget := c.maxRecords
 	return c.lookup(ctx, qtype, &budget)

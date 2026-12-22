@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/djylb/authdns/internal/deadline"
 	"github.com/djylb/authdns/internal/rrcheck"
 	"github.com/djylb/authdns/transfer"
-	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
@@ -341,7 +341,7 @@ func (s *Server) startService(ctx context.Context, group *sync.WaitGroup, reques
 // runService calls the handler with its deadline. The caller holds a slot.
 func (s *Server) runService(ctx context.Context, request service) error {
 	if request.timeout > 0 {
-		bounded, cancel := timeshim.WithTimeout(ctx, s.clock, request.timeout)
+		bounded, cancel := deadline.WithTimeout(ctx, s.clock, request.timeout)
 		defer cancel()
 		ctx = bounded
 	}
