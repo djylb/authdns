@@ -53,27 +53,16 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Check every module against this checkout
         run: |
-          base=github.com/djylb/authdns
+          # The untracked workspace builds nested modules against this checkout.
+          GOWORK= go work init
+          GOWORK= go work use -r .
           for file in go.mod */go.mod */*/go.mod; do
             (
               cd "$(dirname "$file")"
               echo "::group::$file"
-              # Keep local paths out of published module files.
               case "$file" in
                 go.mod|benchcmp/go.mod) ;;
-                *)
-                  cp go.mod ci.mod
-                  cp go.sum ci.sum
-                  GOFLAGS="-modfile=$(go env GOMOD | sed 's/go\.mod$/ci.mod/')"
-                  export GOFLAGS
-                  if [[ "$file" == cmd/authdnsd/go.mod ]]; then
-                    go mod edit -replace="$base=../.." \
-                      -replace="$base/management=../../management" \
-                      -replace="$base/sqlite=../../sqlite"
-                  else
-                    go mod edit -replace="$base=.."
-                  fi
-                  ;;
+                *) unset GOWORK ;;
               esac
               go vet ./...
               go test -race -count=1 -timeout=2m ./...

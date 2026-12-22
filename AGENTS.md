@@ -3,7 +3,7 @@
 - Run `gofmt -l .` at the root. It must print nothing. In every module run
   `go vet ./...`, `go test -race -timeout=2m ./...`, `staticcheck -checks all ./...`
   and `golangci-lint run --allow-parallel-runners ./...` (v2.15.0).
-  CI checks Linux, macOS and Windows with `GOWORK=off`.
+  CI checks Linux, macOS and Windows, with nested modules in a workspace.
 - Prefer the standard library. Keep optional integrations in their own
   modules. The root module must never import a nested module. Keep local
   replacements in an untracked workspace, never in published module files.
