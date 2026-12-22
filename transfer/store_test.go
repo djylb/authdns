@@ -199,7 +199,7 @@ func TestIXFRWrapAndFallback(t *testing.T) {
 }
 
 func TestJournalByteBoundAndRemove(t *testing.T) {
-	store := NewStore(StoreOptions{HistoryBytes: 1})
+	store := NewStore(StoreOptions{HistoryEntries: -1, HistoryBytes: 1})
 	for serial := uint32(1); serial < 3; serial++ {
 		if err := store.Publish(testSnapshot(t, serial, 2)); err != nil {
 			t.Fatal(err)

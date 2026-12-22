@@ -9,7 +9,7 @@ import (
 
 func TestExtendedDNSErrors(t *testing.T) {
 	server, zone, clock := fixtureServer(t, false)
-	unavailable := New(Config{Clock: clock, DisableLimits: true, Capture: func(context.Context, Query) (any, error) {
+	unavailable := New(Config{Clock: clock, Limits: noLimits, Capture: func(context.Context, Query) (any, error) {
 		return nil, ErrUnavailable
 	}})
 	dynamic, err := Compile(ZoneConfig{Origin: zone.origin, Records: zone.Records(), Dynamic: []DynamicRRSet{{Name: "www", Type: dns.TypeA, Resolver: ResolverFunc(func(context.Context, Query) (DynamicAnswer, error) {

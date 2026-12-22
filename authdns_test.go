@@ -70,7 +70,7 @@ func fixtureServer(tb testing.TB, signed bool) (*Server, *Zone, *timeshim.Fake) 
 	if err != nil {
 		tb.Fatal(err)
 	}
-	server := New(Config{Clock: clock, DisableLimits: true})
+	server := New(Config{Clock: clock, Limits: noLimits})
 	if err = server.Publish(zone); err != nil {
 		tb.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestAliasHopBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := New(Config{DisableLimits: true})
+	server := New(Config{Limits: noLimits})
 	if err = server.Publish(zone); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestDNAMEExpansionLength(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := New(Config{DisableLimits: true})
+	server := New(Config{Limits: noLimits})
 	if err = server.Publish(zone); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestOwnershipAndAtomicCatalog(t *testing.T) {
 
 func TestFastPathDifferential(t *testing.T) {
 	fast, zone, clock := fixtureServer(t, false)
-	general := New(Config{Clock: clock, DisableFast: true, DisableLimits: true})
+	general := New(Config{Clock: clock, DisableFast: true, Limits: noLimits})
 	if err := general.Publish(zone); err != nil {
 		t.Fatal(err)
 	}

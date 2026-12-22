@@ -96,7 +96,7 @@ func TestCookieOnlyAndWireSubnet(t *testing.T) {
 	s, _, _ := fixtureServer(t, false)
 	s.cookies = new(CookieJar)
 	s.cookies.Rotate([16]byte{})
-	s.rrl = newResponseBudget(RRL{Responses: 10})
+	s.SetRRL(RRL{Responses: 10})
 	client := Client{Address: netip.MustParseAddr("192.0.2.1")}
 	q := new(dns.Msg)
 	q.SetEdns0(1232, false)

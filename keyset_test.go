@@ -109,7 +109,7 @@ func TestKeyChangeEndToEnd(t *testing.T) {
 	}
 	var state dnssec.State
 	var parent []*dns.DS
-	previous := New(Config{Clock: clock, DisableLimits: true})
+	previous := New(Config{Clock: clock, Limits: noLimits})
 	publish := func() {
 		t.Helper()
 		config := ZoneConfig{Origin: "example.test.", Records: fixtureRecords(t)}
@@ -128,7 +128,7 @@ func TestKeyChangeEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		server := New(Config{Clock: clock, DisableLimits: true})
+		server := New(Config{Clock: clock, Limits: noLimits})
 		if err = server.Publish(zone); err != nil {
 			t.Fatal(err)
 		}

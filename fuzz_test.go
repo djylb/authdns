@@ -35,7 +35,7 @@ func FuzzReply(f *testing.F) {
 
 func FuzzFastDifferential(f *testing.F) {
 	fast, zone, clock := fixtureServer(f, false)
-	general := New(Config{Clock: clock, DisableFast: true, DisableLimits: true})
+	general := New(Config{Clock: clock, DisableFast: true, Limits: noLimits})
 	if err := general.Publish(zone); err != nil {
 		f.Fatal(err)
 	}

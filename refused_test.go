@@ -12,7 +12,7 @@ import (
 )
 
 func TestRefusedName(t *testing.T) {
-	server := New(Config{DisableLimits: true})
+	server := New(Config{Limits: noLimits})
 	records := append(fixtureRecords(t), recordsFor(t, `
 * 60 IN A 192.0.2.7
 host.closed 60 IN A 192.0.2.8
@@ -104,7 +104,7 @@ ns.cut 300 IN A 192.0.2.9
 func TestRefusedNameTransactional(t *testing.T) {
 	log := new(memoryEntries)
 	open := func() *Server {
-		s, err := Open(t.Context(), Config{DisableLimits: true}, DatabaseOptions{Store: log})
+		s, err := Open(t.Context(), Config{Limits: noLimits}, DatabaseOptions{Store: log})
 		if err != nil {
 			t.Fatal(err)
 		}

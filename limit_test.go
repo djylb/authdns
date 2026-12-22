@@ -4,10 +4,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/miekg/dns"
 )
+
+// noLimits leaves the query path without any accounting.
+var noLimits = Limits{QueriesPerSecond: -1, PerPrefix: -1, BytesPerSecond: -1}
 
 // prefixAddress returns an address in the numbered IPv4 /24.
 func prefixAddress(number int) netip.Addr {
@@ -46,7 +50,8 @@ func TestFullBucketsRefuseNoSource(t *testing.T) {
 }
 
 func TestSharedBucketKeepsRoomForCountedSources(t *testing.T) {
-	b := newBudget(Limits{QueriesPerSecond: 10, PerPrefix: 4, Prefixes: 1, Slip: -1})
+	b := new(budget)
+	b.set(Limits{QueriesPerSecond: 10, PerPrefix: 4, Prefixes: 1, Slip: -1})
 	if !b.take(prefixAddress(0), 1) {
 		t.Fatal("first source refused")
 	}
@@ -82,7 +87,7 @@ func TestLimitReasons(t *testing.T) {
 		{name: "never truncate", limits: Limits{PerPrefix: 1, Slip: -1}, client: address, want: LimitStats{Source: 3}},
 		{name: "truncation is bounded", limits: Limits{QueriesPerSecond: 1, Slip: 1}, client: address, want: LimitStats{Queries: 3, Truncated: 1}},
 		{name: "no address", client: netip.Addr{}, want: LimitStats{Source: 4}},
-		{name: "unlimited", limits: Limits{QueriesPerSecond: -1, PerPrefix: -1, BytesPerSecond: -1}, client: address},
+		{name: "unlimited", limits: noLimits, client: address},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := New(Config{Limits: test.limits})
@@ -132,7 +137,7 @@ func TestSlipAsksForTCPWithoutEvaluation(t *testing.T) {
 }
 
 func TestReplaceLimitsWhileRunning(t *testing.T) {
-	server, packet := limitedServer(t, Config{Limits: Limits{QueriesPerSecond: -1, PerPrefix: -1, BytesPerSecond: -1}})
+	server, packet := limitedServer(t, Config{Limits: noLimits})
 	client := Client{Address: prefixAddress(1)}
 	ask := func() error {
 		_, err := server.AppendReply(t.Context(), nil, packet, client)
@@ -143,14 +148,19 @@ func TestReplaceLimitsWhileRunning(t *testing.T) {
 			t.Fatal("unlimited server refused", err)
 		}
 	}
-	if err := server.SetLimits(Limits{QueriesPerSecond: 300, Slip: -1}); err != nil {
-		t.Fatal(err)
+	server.SetLimits(Limits{QueriesPerSecond: 3, Slip: -1})
+	for range 2 {
+		if err := ask(); err != nil {
+			t.Fatal("unlimited queries were counted", err)
+		}
 	}
+	server.SetLimits(Limits{QueriesPerSecond: 2, Slip: -1})
 	if err := ask(); !errors.Is(err, ErrLimited) {
 		t.Fatal("work done before the change was forgotten", err)
 	}
-	if err := server.SetLimits(Limits{QueriesPerSecond: -1}); err != nil {
-		t.Fatal(err)
+	server.SetLimits(noLimits)
+	if err := ask(); err != nil || server.Limits() != noLimits {
+		t.Fatal("limits not removed", err, server.Limits())
 	}
 	server.SetRRL(RRL{Responses: 1, Slip: -1})
 	if first, second := ask(), ask(); first != nil || !errors.Is(second, ErrLimited) {
@@ -163,9 +173,6 @@ func TestReplaceLimitsWhileRunning(t *testing.T) {
 	if got := server.Stats().Limited; got != (LimitStats{Queries: 1, Responses: 1}) {
 		t.Fatalf("stats %+v", got)
 	}
-	if err := New(Config{DisableLimits: true}).SetLimits(Limits{}); !errors.Is(err, ErrConfig) {
-		t.Fatal("limits set on a server without limiting", err)
-	}
 }
 
 func TestByteReservationReturnsUnusedBytes(t *testing.T) {
@@ -173,6 +180,19 @@ func TestByteReservationReturnsUnusedBytes(t *testing.T) {
 	for i := range 5 {
 		if _, err := server.AppendReply(t.Context(), nil, packet, Client{Address: prefixAddress(i)}); err != nil {
 			t.Fatal("small replies charged at the full reservation", err)
+		}
+	}
+}
+
+func TestNegativeOptions(t *testing.T) {
+	for _, options := range []NetworkOptions{{UDPWorkers: -1}, {MaxTCPQueries: -1}, {WriteTimeout: -1}} {
+		if err := New(Config{}).Serve(t.Context(), nil, newMemoryListener(), options); !errors.Is(err, ErrConfig) {
+			t.Fatalf("%+v: %v", options, err)
+		}
+	}
+	for _, limits := range []ImportLimits{{Bytes: -1}, {Records: -1}} {
+		if _, err := ParseZone(strings.NewReader(""), "example.test.", limits); !errors.Is(err, ErrConfig) {
+			t.Fatalf("%+v: %v", limits, err)
 		}
 	}
 }

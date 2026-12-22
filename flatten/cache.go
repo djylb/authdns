@@ -161,9 +161,9 @@ func (s Snapshot) DefaultRecords() ([]dns.RR, error) {
 // Update reports one refresh publication. Changed compares the normalized
 // addresses, original capped TTLs and negative states with the prior generation.
 // Recovery of a positive family that was no longer usable also marks Changed.
-// Renewal of a fresh or stale family alone does not. When Changed is true the embedding publisher must
-// update default records, advance its persisted SOA serial and notify secondaries
-// as one zone publication.
+// Renewal of a fresh or stale family alone does not. When Changed is true the
+// embedding publisher must update default records, advance its persisted SOA
+// serial and notify secondaries as one zone publication.
 type Update struct {
 	Snapshot Snapshot
 	Changed  bool
@@ -255,8 +255,9 @@ func (c *Cache) Key() Key { return c.key }
 // A valid negative response replaces that family's old addresses. Any temporary
 // lookup/protocol failure leaves the complete previous generation and its
 // original expiry untouched. The returned Snapshot then describes that unchanged
-// generation, whose families are marked Stale once Config.MaxStale extends them. An injected resolver must honor context cancellation; this package
-// does not spawn an unbounded goroutine to compensate for a broken resolver.
+// generation, whose families are marked Stale once Config.MaxStale extends them.
+// An injected resolver must honor context cancellation; this package does not
+// spawn an unbounded goroutine to compensate for a broken resolver.
 func (c *Cache) Refresh(ctx context.Context) (Update, error) {
 	if !c.busy.CompareAndSwap(false, true) {
 		return Update{Snapshot: c.Snapshot()}, ErrBusy

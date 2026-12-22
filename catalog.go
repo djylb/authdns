@@ -22,8 +22,8 @@ type catalog struct {
 }
 
 // Config configures query evaluation. A nil Clock uses timeshim.Real. UDP is
-// limited by default. DisableLimits is intended for an already bounded embedding
-// transport or isolated benchmarks; it does not disable DNS protocol size limits.
+// limited by default. Set all of Limits to negative values for an embedding
+// transport that is already bounded. DNS protocol size limits always apply.
 type Config struct {
 	Metrics  MetricsSink
 	Observer QueryObserver
@@ -37,10 +37,10 @@ type Config struct {
 	Limits  Limits
 	// Journal bounds the IXFR history and the number of zones that offer
 	// transfers.
-	Journal       transfer.StoreOptions
-	DisableLimits bool
-	DisableFast   bool
-	// MaxDynamicRecords bounds one resolver result. Zero selects the DNS message limit.
+	Journal     transfer.StoreOptions
+	DisableFast bool
+	// MaxDynamicRecords bounds one resolver result. Without a positive value only
+	// the DNS message size does.
 	MaxDynamicRecords int
 }
 
@@ -58,29 +58,28 @@ type Server struct {
 	observer   QueryObserver
 	wire       WireObserver
 	cookies    *CookieJar
-	rrl        *responseBudget
 	db         *database
 	view       atomic.Pointer[catalog]
 	journal    transfer.StoreOptions
 	clock      timeshim.Clock
 	capture    func(ctx context.Context, query Query) (any, error)
-	budget     *budget
 	stats      counters
+	budget     budget
+	rrl        responseBudget
 	fastOff    bool
 	maxDynamic int
 }
 
 // New creates an authoritative engine with an empty catalog.
 func New(config Config) *Server {
-	s := &Server{metrics: config.Metrics, observer: config.Observer, wire: config.Wire, cookies: config.Cookies, rrl: newResponseBudget(config.RRL), clock: timeshim.Or(config.Clock), journal: config.Journal, fastOff: config.DisableFast || config.Observer != nil || config.Wire != nil, capture: config.Capture}
+	s := &Server{metrics: config.Metrics, observer: config.Observer, wire: config.Wire, cookies: config.Cookies, clock: timeshim.Or(config.Clock), journal: config.Journal, fastOff: config.DisableFast || config.Observer != nil || config.Wire != nil, capture: config.Capture}
 	s.maxDynamic = config.MaxDynamicRecords
 	if s.maxDynamic <= 0 {
 		s.maxDynamic = dns.MaxMsgSize
 	}
 	s.view.Store(&catalog{zones: make(map[string]*Zone), journal: transfer.NewStore(config.Journal)})
-	if !config.DisableLimits {
-		s.budget = newBudget(config.Limits)
-	}
+	s.SetLimits(config.Limits)
+	s.SetRRL(config.RRL)
 	return s
 }
 

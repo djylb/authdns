@@ -19,6 +19,7 @@ import (
 
 // QUICOptions limits accepted connections, concurrent streams per connection,
 // and stream lifetime. Defaults are 256 connections, 32 streams and 10 seconds.
+// Negative values are an error.
 type QUICOptions struct {
 	Connections int
 	Streams     int64
@@ -37,20 +38,20 @@ func ServeQUIC(ctx context.Context, server *authdns.Server, conn net.PacketConn,
 			result = errors.Join(result, e)
 		}
 	}()
-	if config == nil || server == nil {
+	if config == nil || server == nil || options.Connections < 0 || options.Streams < 0 || options.Timeout < 0 {
 		return authdns.ErrConfig
 	}
 	addr, err := netip.ParseAddrPort(conn.LocalAddr().String())
 	if err != nil || addr.Port() == 53 {
 		return authdns.ErrConfig
 	}
-	if options.Connections <= 0 {
+	if options.Connections == 0 {
 		options.Connections = 256
 	}
-	if options.Streams <= 0 {
+	if options.Streams == 0 {
 		options.Streams = 32
 	}
-	if options.Timeout <= 0 {
+	if options.Timeout == 0 {
 		options.Timeout = 10 * time.Second
 	}
 	cfg := config.Clone()

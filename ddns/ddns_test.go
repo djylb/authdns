@@ -265,11 +265,11 @@ func TestFormPostAndBounds(t *testing.T) {
 	}
 	apply := func(context.Context, Request) []Result { return nil }
 	for _, options := range []Options{{MaxBytes: -1}, {Paths: []string{"update"}}, {Paths: []string{"/a?b"}}} {
-		if _, err := NewHandler(options, apply); !errors.Is(err, ErrOptions) {
+		if _, err := NewHandler(options, apply); !errors.Is(err, ErrConfig) {
 			t.Fatalf("options %+v: %v", options.Paths, err)
 		}
 	}
-	if _, err := NewHandler(Options{}, nil); !errors.Is(err, ErrOptions) {
+	if _, err := NewHandler(Options{}, nil); !errors.Is(err, ErrConfig) {
 		t.Fatal(err)
 	}
 }

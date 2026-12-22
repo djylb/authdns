@@ -14,8 +14,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-// ImportLimits bounds administrative zone-file work. Nonpositive values
-// select 32 MiB and 1,000,000 records. ParseMaster charges included files against the same byte budget.
+// ImportLimits bounds administrative zone-file work. Zero values select 32 MiB
+// and 1,000,000 records, and negative values are an error. ParseMaster charges
+// included files against the same byte budget.
 type ImportLimits struct {
 	Bytes   int64
 	Records int
@@ -27,7 +28,11 @@ func ParseZone(reader io.Reader, origin string, limits ImportLimits) ([]dns.RR, 
 	if reader == nil {
 		return nil, ErrZone
 	}
-	budget := masterFiles{left: limits.byteLimit()}
+	limits, err := limits.normalized()
+	if err != nil {
+		return nil, err
+	}
+	budget := masterFiles{left: limits.Bytes}
 	data, err := budget.read(reader)
 	if err != nil {
 		return nil, err
@@ -43,11 +48,18 @@ func ParseZone(reader io.Reader, origin string, limits ImportLimits) ([]dns.RR, 
 	return parseMaster(bytes.NewReader(data), origin, "", nil, limits)
 }
 
-func (l ImportLimits) byteLimit() int64 {
-	if l.Bytes <= 0 {
-		return 32 << 20
+func (l ImportLimits) normalized() (ImportLimits, error) {
+	if l.Bytes < 0 || l.Records < 0 {
+		return l, fmt.Errorf("%w: negative import limit", ErrConfig)
 	}
-	return min(l.Bytes, math.MaxInt64-1)
+	if l.Bytes == 0 {
+		l.Bytes = 32 << 20
+	}
+	if l.Records == 0 {
+		l.Records = 1_000_000
+	}
+	l.Bytes = min(l.Bytes, math.MaxInt64-1)
+	return l, nil
 }
 
 type masterFiles struct {
@@ -101,7 +113,11 @@ func ParseMaster(source fs.FS, path, origin string, limits ImportLimits) ([]dns.
 	if source == nil {
 		return nil, ErrZone
 	}
-	files := &masterFiles{source: source, left: limits.byteLimit()}
+	limits, err := limits.normalized()
+	if err != nil {
+		return nil, err
+	}
+	files := &masterFiles{source: source, left: limits.Bytes}
 	f, err := files.Open(path)
 	if err != nil {
 		return nil, err
@@ -113,9 +129,6 @@ func parseMaster(reader io.Reader, origin, path string, files fs.FS, limits Impo
 	canonical, err := Name(origin)
 	if err != nil {
 		return nil, err
-	}
-	if limits.Records <= 0 {
-		limits.Records = 1_000_000
 	}
 	parser := dns.NewZoneParser(reader, canonical, path)
 	if files != nil {

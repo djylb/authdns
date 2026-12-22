@@ -13,6 +13,7 @@ import (
 
 // HTTPSOptions limits active requests and socket lifetimes. The defaults
 // allow 256 concurrent requests, 5 seconds per read/write and 30 seconds idle.
+// Negative values are an error.
 type HTTPSOptions struct {
 	Requests    int
 	Timeout     time.Duration
@@ -26,16 +27,16 @@ func ServeHTTPS(ctx context.Context, listener net.Listener, config *tls.Config, 
 	if listener == nil {
 		return authdns.ErrConfig
 	}
-	if config == nil || handler == nil {
+	if config == nil || handler == nil || options.Requests < 0 || min(options.Timeout, options.IdleTimeout) < 0 {
 		return errors.Join(authdns.ErrConfig, listener.Close())
 	}
-	if options.Requests <= 0 {
+	if options.Requests == 0 {
 		options.Requests = 256
 	}
-	if options.Timeout <= 0 {
+	if options.Timeout == 0 {
 		options.Timeout = 5 * time.Second
 	}
-	if options.IdleTimeout <= 0 {
+	if options.IdleTimeout == 0 {
 		options.IdleTimeout = 30 * time.Second
 	}
 	cfg := config.Clone()

@@ -59,6 +59,18 @@ const (
 	ParentFirst
 )
 
+// String returns a short stable name for documents and logs.
+func (a ParentAction) String() string {
+	switch a {
+	case ParentAlso:
+		return "also"
+	case ParentFirst:
+		return "first"
+	default:
+		return "unchanged"
+	}
+}
+
 // Exposure is the outcome of State.Drop.
 type Exposure struct {
 	// FailUntil is when correct answers validate everywhere again. Before, they
@@ -237,7 +249,7 @@ func (s State) track(o Observation, t Timing) State {
 		case d.ReplacedAt.IsZero():
 			d.ReplacedAt = o.Now
 		}
-		if o.Parent != nil && d.DNSKEY.Flags&dns.SEP != 0 {
+		if len(o.Parent) != 0 && d.DNSKEY.Flags&dns.SEP != 0 {
 			present := false
 			for _, records := range o.Parent {
 				present = present || delegates(records, &d.DNSKEY)

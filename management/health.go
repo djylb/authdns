@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"time"
 
 	"github.com/djylb/authdns"
 	"github.com/djylb/authdns/smart"
@@ -26,7 +25,6 @@ type HealthStore interface {
 type HealthOptions struct {
 	Store  HealthStore
 	Policy func(actor string, target, reporter uint64) (smart.Aggregation, bool)
-	Now    func() time.Time
 }
 
 // Report submits a single authenticated measurement.
@@ -75,11 +73,7 @@ func (a *api) health(w http.ResponseWriter, r *http.Request, actor string) {
 			return
 		}
 	}
-	now := h.Now
-	if now == nil {
-		now = time.Now
-	}
-	next, err := frame.Advance(report.Target, now().UnixMilli(), policy, report.Observation)
+	next, err := frame.Advance(report.Target, a.Clock.Now().UnixMilli(), policy, report.Observation)
 	if err != nil {
 		failure(w, http.StatusBadRequest)
 		return

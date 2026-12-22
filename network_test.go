@@ -124,7 +124,7 @@ func TestServeUDPWorkersAndShutdown(t *testing.T) {
 func TestServeTCPPersistentFraming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, zone, _ := fixtureServer(t, false)
-		server := New(Config{DisableLimits: true})
+		server := New(Config{Limits: noLimits})
 		if err := server.Publish(zone); err != nil {
 			t.Fatal(err)
 		}

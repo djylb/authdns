@@ -39,6 +39,8 @@ type config struct {
 	QUIC     string `json:"doq"`
 	Cert     string `json:"certificate"`
 	Key      string `json:"privateKeyFile"`
+	// Limits apply until others are stored at /v1/limits.
+	Limits management.TrafficLimits `json:"limits"`
 }
 
 func main() {
@@ -113,14 +115,14 @@ func serve(parent context.Context, c config, token string) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
-	server, err := authdns.Open(parent, authdns.Config{}, authdns.DatabaseOptions{Store: store})
+	server, err := authdns.Open(parent, authdns.Config{Limits: authdns.Limits(c.Limits.Queries), RRL: authdns.RRL(c.Limits.Responses)}, authdns.DatabaseOptions{Store: store})
 	if err != nil {
 		return err
 	}
 	if err = seed(parent, server, c); err != nil {
 		return err
 	}
-	handler, err := management.New(management.Options{Server: server, Registry: store, Authorize: authorize(token)})
+	handler, err := management.New(parent, management.Options{Server: server, Registry: store, Authorize: authorize(token)})
 	if err != nil {
 		return err
 	}

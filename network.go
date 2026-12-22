@@ -21,6 +21,7 @@ import (
 // NetworkOptions bounds listeners independently of DNS query semantics. Zero
 // values select 4 UDP workers, 256 TCP connections (32 per source prefix),
 // 128 requests per TCP connection, 2-second reads/writes and a 2-minute lifetime.
+// Negative values are an error.
 // Transfers, incoming NOTIFY and updates need an explicit handler. Replace the
 // policies of installed handlers with their SetPolicy methods while serving.
 type NetworkOptions struct {
@@ -41,28 +42,33 @@ func networkDefaults(options NetworkOptions) NetworkOptions {
 	if options.secure == UDP {
 		options.secure = TCP
 	}
-	if options.UDPWorkers <= 0 {
+	if options.UDPWorkers == 0 {
 		options.UDPWorkers = 4
 	}
-	if options.MaxTCPConnections <= 0 {
+	if options.MaxTCPConnections == 0 {
 		options.MaxTCPConnections = 256
 	}
-	if options.MaxTCPPerPrefix <= 0 {
+	if options.MaxTCPPerPrefix == 0 {
 		options.MaxTCPPerPrefix = 32
 	}
-	if options.MaxTCPQueries <= 0 {
+	if options.MaxTCPQueries == 0 {
 		options.MaxTCPQueries = 128
 	}
-	if options.ReadTimeout <= 0 {
+	if options.ReadTimeout == 0 {
 		options.ReadTimeout = 2 * time.Second
 	}
-	if options.WriteTimeout <= 0 {
+	if options.WriteTimeout == 0 {
 		options.WriteTimeout = 2 * time.Second
 	}
-	if options.ConnectionLifetime <= 0 {
+	if options.ConnectionLifetime == 0 {
 		options.ConnectionLifetime = 2 * time.Minute
 	}
 	return options
+}
+
+func (o NetworkOptions) valid() bool {
+	return min(o.UDPWorkers, o.MaxTCPConnections, o.MaxTCPPerPrefix, o.MaxTCPQueries) >= 0 &&
+		min(o.ReadTimeout, o.WriteTimeout, o.ConnectionLifetime) >= 0
 }
 
 // ListenAndServe binds a matching TCP/UDP address and serves until cancellation.
@@ -96,6 +102,9 @@ func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener
 		if options.secure == DoT && port == 53 || options.secure != DoT && port == 853 {
 			setup = fmt.Errorf("%w: reserved TCP port", ErrConfig)
 		}
+	}
+	if setup == nil && !options.valid() {
+		setup = fmt.Errorf("%w: negative network option", ErrConfig)
 	}
 	if setup == nil && udp != nil {
 		socket, err := packetSocket(udp)
@@ -238,7 +247,8 @@ func (s *Server) packetReply(ctx context.Context, buffer, packet []byte, client 
 		return s.AppendReply(ctx, buffer, packet, client)
 	}
 	second := s.clock.Now().Unix()
-	if s.budget != nil && !s.budget.take(client.Address, second) {
+	counted := s.budget.enabled.Load()
+	if counted && !s.budget.take(client.Address, second) {
 		return buffer, ErrLimited
 	}
 	var reply []byte
@@ -246,7 +256,7 @@ func (s *Server) packetReply(ctx context.Context, buffer, packet []byte, client 
 		reply = message
 		return nil
 	})
-	if s.budget != nil {
+	if counted {
 		s.budget.finish(second, len(reply))
 	}
 	if err != nil {

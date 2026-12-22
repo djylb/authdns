@@ -7,6 +7,7 @@ package transfer
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -179,9 +180,9 @@ func SerialAfter(next, previous uint32) bool {
 	return next != previous && next-previous < 1<<31
 }
 
-// StoreOptions bounds the global journal, across every zone. Values that are
-// not positive select the defaults:
-// 256 retained changes, 32 MiB of journal records and at most 10,000 zones.
+// StoreOptions bounds the global journal, across every zone. Zero values select
+// 256 retained changes, 32 MiB of journal records and at most 10,000 zones. A
+// negative value removes that limit.
 // Current snapshots are owned data; callers additionally bound their input size.
 type StoreOptions struct {
 	HistoryEntries int
@@ -213,17 +214,20 @@ type Store struct {
 	options StoreOptions
 }
 
+func bound[T int | int64](value *T, standard, unlimited T) {
+	switch {
+	case *value == 0:
+		*value = standard
+	case *value < 0:
+		*value = unlimited
+	}
+}
+
 // NewStore constructs an empty transfer store with bounded global history.
 func NewStore(options StoreOptions) *Store {
-	if options.HistoryEntries <= 0 {
-		options.HistoryEntries = 256
-	}
-	if options.HistoryBytes <= 0 {
-		options.HistoryBytes = 32 << 20
-	}
-	if options.MaxZones <= 0 {
-		options.MaxZones = 10000
-	}
+	bound(&options.HistoryEntries, 256, math.MaxInt)
+	bound(&options.HistoryBytes, 32<<20, math.MaxInt64)
+	bound(&options.MaxZones, 10_000, math.MaxInt)
 	s := &Store{options: options}
 	s.view.Store(&View{zones: make(map[string]*Snapshot)})
 	return s

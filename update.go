@@ -28,9 +28,9 @@ func (c UpdateError) Error() string { return "authdns: update answered " + dns.R
 // UpdateRequest is one authenticated and well-formed RFC 2136 message. Names
 // are canonical and lie within Origin. Callbacks must not modify the records.
 type UpdateRequest struct {
-	// Key is the canonical name of the key that signed the message.
-	Key    string
-	Origin string
+	// KeyName is the canonical name of the key that signed the message.
+	KeyName string
+	Origin  string
 	// Prerequisites and Changes are the message sections in wire form: the
 	// class of each record selects its operation.
 	Prerequisites []dns.RR
@@ -150,7 +150,7 @@ func AuthorizeRules(rules ...UpdateRule) (func(context.Context, UpdateRequest) e
 	return func(_ context.Context, request UpdateRequest) error {
 		matching := make([]UpdateRule, 0, 1)
 		for _, r := range rules {
-			if r.KeyName == request.Key && r.Origin == request.Origin && r.Prefix.Contains(request.Client.Address) {
+			if r.KeyName == request.KeyName && r.Origin == request.Origin && r.Prefix.Contains(request.Client.Address) {
 				matching = append(matching, r)
 			}
 		}
@@ -305,7 +305,7 @@ func (h *UpdateHandler) process(ctx context.Context, policy *updatePolicy, m *dn
 	if code != dns.RcodeSuccess {
 		return code
 	}
-	request.Key, request.Client = key, client
+	request.KeyName, request.Client = key, client
 	if policy.authorize == nil {
 		return dns.RcodeRefused
 	}
@@ -411,7 +411,7 @@ func (s *Server) CommitUpdate(ctx context.Context, request UpdateRequest) error 
 		if !changed {
 			return nil
 		}
-		err := s.commit(ctx, view.revision, request.Key, ZoneConfig{Origin: request.Origin, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
+		err := s.commit(ctx, view.revision, request.KeyName, ZoneConfig{Origin: request.Origin, Records: records, MaxAliasHops: zone.maxHops, ValidUntil: zone.lease})
 		if errors.Is(err, ErrRevision) && s.view.Load() != view && ctx.Err() == nil {
 			continue
 		}

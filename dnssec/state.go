@@ -26,6 +26,20 @@ const (
 	Parent
 )
 
+// String returns a short stable name for documents and logs.
+func (p Phase) String() string {
+	switch p {
+	case Introduced:
+		return "introduced"
+	case Switched:
+		return "switched"
+	case Parent:
+		return "parent"
+	default:
+		return "stable"
+	}
+}
+
 // CacheState tells how much cached data carries a signature by a key.
 type CacheState uint8
 
@@ -96,7 +110,7 @@ type Observation struct {
 	// a server only when it can no longer answer.
 	Applied uint64
 	// Parent holds the DS RRset of each server of the parent zone, empty for a
-	// server without one. Nil means unknown.
+	// server without one. No servers means unknown.
 	Parent [][]dns.DS
 }
 
@@ -147,6 +161,20 @@ const (
 	// content is unknown.
 	WaitParent
 )
+
+// String returns a short stable name for documents and logs.
+func (r WaitReason) String() string {
+	switch r {
+	case WaitServers:
+		return "servers"
+	case WaitCaches:
+		return "caches"
+	case WaitParent:
+		return "parent"
+	default:
+		return "nothing"
+	}
+}
 
 // Wait describes the condition for the next step. Until is set for WaitCaches.
 type Wait struct {
@@ -396,7 +424,7 @@ func (s State) dataAlgorithms(include func(StateKey) bool) map[uint8]bool {
 
 func (s State) observeParent(o Observation, t Timing) State {
 	s.DSTTL = max(s.DSTTL, t.DSTTL)
-	if o.Parent == nil {
+	if len(o.Parent) == 0 {
 		return s
 	}
 	complete := true

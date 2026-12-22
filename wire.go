@@ -24,7 +24,7 @@ func (s *Server) AppendReply(ctx context.Context, dst, packet []byte, client Cli
 	now := s.clock.Now()
 	start := len(dst)
 	view := s.view.Load()
-	if !client.Transport.IsStream() && s.budget != nil {
+	if !client.Transport.IsStream() && s.budget.enabled.Load() {
 		switch s.budget.admit(client.Address, now.Unix(), true) {
 		case verdictPass:
 			defer func() { s.budget.finish(now.Unix(), len(dst)-start) }()

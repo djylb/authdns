@@ -43,7 +43,7 @@ func TestControlPlane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api, err := New(Options{Server: s, Registry: m, Authorize: func(r *http.Request) string { return r.Header.Get("Authorization") }})
+	api, err := New(t.Context(), Options{Server: s, Registry: m, Authorize: func(r *http.Request) string { return r.Header.Get("Authorization") }})
 	if err != nil {
 		t.Fatal(err)
 	}

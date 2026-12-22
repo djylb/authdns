@@ -61,8 +61,8 @@ func fastNameFixture(tb testing.TB, name string, qtype uint16) (*Server, *Server
 		tb.Fatal(err)
 	}
 	clock := timeshim.NewFake(time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC))
-	fast := New(Config{Clock: clock, DisableLimits: true})
-	general := New(Config{Clock: clock, DisableLimits: true, DisableFast: true})
+	fast := New(Config{Clock: clock, Limits: noLimits})
+	general := New(Config{Clock: clock, Limits: noLimits, DisableFast: true})
 	for _, server := range []*Server{fast, general} {
 		if publishErr := server.Publish(zone); publishErr != nil {
 			tb.Fatal(publishErr)

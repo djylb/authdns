@@ -46,6 +46,20 @@ const (
 	Standby
 )
 
+// String returns a short stable name for documents and logs.
+func (r Role) String() string {
+	switch r {
+	case Combined:
+		return "combined"
+	case KeySigning:
+		return "key-signing"
+	case ZoneSigning:
+		return "zone-signing"
+	default:
+		return "standby"
+	}
+}
+
 func (r Role) signsKeys() bool { return r == Combined || r == KeySigning }
 func (r Role) signsData() bool { return r == Combined || r == ZoneSigning }
 

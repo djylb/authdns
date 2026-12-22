@@ -8,6 +8,10 @@
 // with New or Open. Queries and publications may run concurrently. Callbacks
 // may be invoked concurrently and must synchronize their own mutable state.
 //
+// In all packages a zero option selects its default. A negative value removes a
+// bound or turns a feature off where the option says so, and is otherwise a
+// configuration error that matches ErrConfig or the error of the function.
+//
 // Dynamic resolvers must return immediately from an already published local view.
 // They must not perform network requests. The flatten package provides an explicit
 // refresh/cache boundary for apex address aliases. Open adds a transactional

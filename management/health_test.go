@@ -12,6 +12,7 @@ import (
 
 	"github.com/djylb/authdns"
 	"github.com/djylb/authdns/smart"
+	"github.com/djylb/timeshim"
 )
 
 type shared struct{ frame smart.HealthFrame }
@@ -31,10 +32,10 @@ func (s *shared) PublishHealth(_ context.Context, f smart.HealthFrame) error {
 }
 
 func TestRemoteHealth(t *testing.T) {
-	h := &HealthOptions{Store: new(shared), Now: func() time.Time { return time.UnixMilli(6000) }, Policy: func(actor string, target, reporter uint64) (smart.Aggregation, bool) {
+	h := &HealthOptions{Store: new(shared), Policy: func(actor string, target, reporter uint64) (smart.Aggregation, bool) {
 		return smart.Aggregation{Reporters: []smart.Reporter{{ID: 1, Generation: 1, Source: smart.Peer}}, MaxAge: 30000, MaxFuture: 1000, Merge: smart.DefaultMergePolicy(), Health: smart.DefaultHealthPolicy()}, actor == "writer" && reporter == 1 && target == 7
 	}}
-	handler, err := New(Options{Server: authdns.New(authdns.Config{}), Registry: new(memory), Health: h, Authorize: func(*http.Request) string { return "writer" }})
+	handler, err := New(t.Context(), Options{Server: authdns.New(authdns.Config{}), Registry: new(memory), Health: h, Clock: timeshim.NewFake(time.UnixMilli(6000)), Authorize: func(*http.Request) string { return "writer" }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestRemoteHealth(t *testing.T) {
 }
 
 func TestAlgorithmStatus(t *testing.T) {
-	handler, err := New(Options{Server: authdns.New(authdns.Config{}), Registry: new(memory), Authorize: func(*http.Request) string { return "reader" }})
+	handler, err := New(t.Context(), Options{Server: authdns.New(authdns.Config{}), Registry: new(memory), Authorize: func(*http.Request) string { return "reader" }})
 	if err != nil {
 		t.Fatal(err)
 	}

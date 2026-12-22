@@ -36,34 +36,37 @@ type responseKey struct {
 
 type responseBudget struct {
 	groups    buckets[responseKey]
-	config    RRL
+	config    RRL // as set
+	limits    RRL // normalized
 	second    int64
 	mu        sync.Mutex
 	over      atomic.Uint64
 	truncated atomic.Uint64
-	// enabled mirrors config.Responses > 0 for the lock-free query path.
+	// enabled mirrors limits.Responses > 0 for the lock-free query path.
 	enabled atomic.Bool
-}
-
-func newResponseBudget(config RRL) *responseBudget {
-	b := &responseBudget{groups: buckets[responseKey]{counts: make(map[responseKey]int)}}
-	b.set(config)
-	return b
 }
 
 // SetRRL replaces the response rate limit while the server is running. A
 // nonpositive Responses turns it off.
 func (s *Server) SetRRL(config RRL) { s.rrl.set(config) }
 
+// RRL returns the response rate limit as it was set.
+func (s *Server) RRL() RRL {
+	s.rrl.mu.Lock()
+	defer s.rrl.mu.Unlock()
+	return s.rrl.config
+}
+
 func (b *responseBudget) set(config RRL) {
-	config.Entries = bound(config.Entries, defaultBuckets)
-	config.Shared = bound(config.Shared, max(config.Entries, config.Responses))
-	config.Slip = slipEvery(config.Slip)
+	limits := config
+	limits.Entries = bound(limits.Entries, defaultBuckets)
+	limits.Shared = bound(limits.Shared, max(limits.Entries, limits.Responses))
+	limits.Slip = slipEvery(limits.Slip)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.config = config
-	b.enabled.Store(config.Responses > 0)
-	if config.Responses <= 0 {
+	b.config, b.limits = config, limits
+	b.enabled.Store(limits.Responses > 0)
+	if limits.Responses <= 0 {
 		b.groups.reset()
 	}
 }
@@ -92,23 +95,23 @@ func (b *responseBudget) allow(now int64, view *catalog, addr netip.Addr, m *dns
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.config.Responses <= 0 {
+	if b.limits.Responses <= 0 {
 		return true
 	}
 	if now > b.second || len(b.groups.counts) == 0 {
 		b.groups.reset()
 		b.second = now
 	}
-	limit := b.config.Responses
-	count, shared := b.groups.add(key, b.config.Entries)
+	limit := b.limits.Responses
+	count, shared := b.groups.add(key, b.limits.Entries)
 	if shared {
-		limit = b.config.Shared
+		limit = b.limits.Shared
 	}
 	if count <= limit {
 		return true
 	}
 	b.over.Add(1)
-	if !slips(count-limit, b.config.Slip) {
+	if !slips(count-limit, b.limits.Slip) {
 		return false
 	}
 	b.truncated.Add(1)

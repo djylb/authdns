@@ -349,6 +349,7 @@ func TestDropReport(t *testing.T) {
 	}
 	old, replaced := []dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)}, []dns.DS{*nextKSK.DNSKEY.ToDS(dns.SHA256)}
 	old[0].Hdr.Ttl = 9000
+	advance(8, [][]dns.DS{}, Wait{For: WaitParent})
 	advance(8, [][]dns.DS{old}, Wait{For: WaitParent})
 	advance(8, [][]dns.DS{replaced}, Wait{For: WaitCaches, Until: now.Add(9000 * time.Second)})
 	if state.Phase != Stable || !state.Keys[1].Anchored {

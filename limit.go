@@ -1,7 +1,6 @@
 package authdns
 
 import (
-	"fmt"
 	"math"
 	"net/netip"
 	"sync"
@@ -98,6 +97,9 @@ type buckets[K comparable] struct {
 }
 
 func (b *buckets[K]) reset() {
+	if b.counts == nil {
+		b.counts = make(map[K]int)
+	}
 	clear(b.counts)
 	b.shared = 0
 }
@@ -124,7 +126,8 @@ const (
 
 type budget struct {
 	sources     buckets[netip.Prefix]
-	limits      Limits
+	config      Limits // as set
+	limits      Limits // normalized
 	second      int64
 	queries     int
 	bytes       int
@@ -137,10 +140,8 @@ type budget struct {
 	overShared  atomic.Uint64
 	truncated   atomic.Uint64
 	initialized bool
-}
-
-func newBudget(limits Limits) *budget {
-	return &budget{limits: limits.normalized(), sources: buckets[netip.Prefix]{counts: make(map[netip.Prefix]int)}}
+	// enabled is false without any limit, so that the query path takes no lock.
+	enabled atomic.Bool
 }
 
 func (l Limits) normalized() Limits {
@@ -157,22 +158,23 @@ func (l Limits) normalized() Limits {
 	return l
 }
 
-// SetLimits replaces the UDP limits while the server is running. Work already
-// counted in the current second still counts. Config.DisableLimits leaves all
-// limiting to the embedding transport, and SetLimits then returns ErrConfig;
-// start with negative limits to be able to restrict them later.
-func (s *Server) SetLimits(limits Limits) error {
-	if s.budget == nil {
-		return fmt.Errorf("%w: limits are disabled", ErrConfig)
-	}
-	s.budget.set(limits)
-	return nil
+// SetLimits replaces the UDP limits while the server is running. Queries already
+// counted in the current second still count. Nothing is counted while
+// QueriesPerSecond, PerPrefix and BytesPerSecond are all negative.
+func (s *Server) SetLimits(limits Limits) { s.budget.set(limits) }
+
+// Limits returns the UDP limits as they were set.
+func (s *Server) Limits() Limits {
+	s.budget.mu.Lock()
+	defer s.budget.mu.Unlock()
+	return s.budget.config
 }
 
 func (b *budget) set(limits Limits) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.limits = limits.normalized()
+	b.config, b.limits = limits, limits.normalized()
+	b.enabled.Store(limits.QueriesPerSecond >= 0 || limits.PerPrefix >= 0 || limits.BytesPerSecond >= 0)
 }
 
 // take admits a message that has no truncated form.
@@ -181,7 +183,7 @@ func (b *budget) take(address netip.Addr, second int64) bool {
 }
 
 // admit accounts for one message. Every passed message must be finished; a
-// truncated or dropped one must not.
+// truncated or dropped one must not. Callers skip both unless enabled is set.
 func (b *budget) admit(address netip.Addr, second int64, truncatable bool) verdict {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -242,13 +244,12 @@ func (b *budget) finish(second int64, size int) {
 }
 
 func (s *Server) limitStats() LimitStats {
-	out := LimitStats{Responses: s.rrl.over.Load(), Truncated: s.rrl.truncated.Load()}
-	if b := s.budget; b != nil {
-		out.Queries, out.Bytes = b.overQueries.Load(), b.overBytes.Load()
-		out.Source, out.Shared = b.overSource.Load(), b.overShared.Load()
-		out.Truncated += b.truncated.Load()
+	b := &s.budget
+	return LimitStats{
+		Queries: b.overQueries.Load(), Bytes: b.overBytes.Load(),
+		Source: b.overSource.Load(), Shared: b.overShared.Load(),
+		Responses: s.rrl.over.Load(), Truncated: b.truncated.Load() + s.rrl.truncated.Load(),
 	}
-	return out
 }
 
 func sourcePrefix(address netip.Addr) netip.Prefix {

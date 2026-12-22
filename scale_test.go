@@ -39,7 +39,7 @@ func TestScale3000Zones(t *testing.T) {
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
-	server := New(Config{DisableLimits: true})
+	server := New(Config{Limits: noLimits})
 	zones := make([]*Zone, 0, zoneCount)
 	for index := range zoneCount {
 		zones = append(zones, scaleZone(t, index, addresses))
@@ -72,7 +72,7 @@ func TestScale3000Zones(t *testing.T) {
 }
 
 func BenchmarkPublish3000Zones(b *testing.B) {
-	server := New(Config{DisableLimits: true})
+	server := New(Config{Limits: noLimits})
 	zones := make([]*Zone, 0, 3000)
 	for index := range 3000 {
 		zones = append(zones, scaleZone(b, index, 100))

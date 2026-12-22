@@ -305,7 +305,7 @@ func TestUpdatePolicyIsPinned(t *testing.T) {
 			return h.SetPolicy(UpdatePolicy{Keys: memoryKeys(2)})
 		}},
 		Commit: func(_ context.Context, request UpdateRequest) error {
-			if request.Key != memoryKey || request.Origin != "example.test." || request.Client.Address != netip.IPv6Loopback() {
+			if request.KeyName != memoryKey || request.Origin != "example.test." || request.Client.Address != netip.IPv6Loopback() {
 				t.Error("request identity")
 			}
 			return failure

@@ -33,7 +33,7 @@ opaque 60 IN TYPE65401 \# 4 00C0FFEE
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := New(Config{DisableLimits: true})
+	server := New(Config{Limits: noLimits})
 	if err = server.Publish(zone); err != nil {
 		t.Fatal(err)
 	}

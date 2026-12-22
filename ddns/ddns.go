@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/djylb/authdns/internal/configerr"
 )
 
 // Code is a dyndns2 response token, never arbitrary response text.
@@ -193,12 +195,15 @@ type Result struct {
 // names and families; parsing never grants authority.
 type ApplyFunc func(context.Context, Request) []Result
 
-type optionError string
+type configError string
 
-func (e optionError) Error() string { return string(e) }
+func (e configError) Error() string { return string(e) }
 
-// ErrOptions reports invalid parser bounds or an absent application callback.
-const ErrOptions optionError = "ddns: invalid options"
+// Is groups configuration failures under authdns.ErrConfig.
+func (e configError) Is(target error) bool { return target == configerr.ErrInvalid }
+
+// ErrConfig reports invalid options or an absent application callback.
+const ErrConfig configError = "ddns: invalid configuration"
 
 // Handler implements the HTTP dyndns2 endpoint. It creates no listener or
 // background goroutine. Configure TLS, request deadlines and an outer rate limit
@@ -215,7 +220,7 @@ func NewHandler(options Options, apply ApplyFunc) (*Handler, error) {
 		return nil, err
 	}
 	if apply == nil {
-		return nil, fmt.Errorf("%w: missing update callback", ErrOptions)
+		return nil, fmt.Errorf("%w: missing update callback", ErrConfig)
 	}
 	options.Paths = slices.Clone(options.Paths)
 	return &Handler{options: options, apply: apply}, nil
@@ -234,7 +239,7 @@ func normalize(options Options) (Options, error) {
 	if options.MaxBytes < 1 || slices.ContainsFunc(options.Paths, func(path string) bool {
 		return !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#\r\n")
 	}) {
-		return Options{}, ErrOptions
+		return Options{}, ErrConfig
 	}
 	return options, nil
 }

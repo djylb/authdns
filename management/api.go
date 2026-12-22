@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/djylb/authdns"
@@ -18,10 +19,11 @@ import (
 	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/authdns/smart"
 	"github.com/djylb/authdns/transfer"
+	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
-// Registry stores opaque key references with CAS. Missing keys start at zero.
+// Registry stores small documents with CAS. Missing keys start at zero.
 // Save must increment the revision even when writing a nil tombstone.
 type Registry interface {
 	Load(ctx context.Context, key string) ([]byte, uint64, error)
@@ -32,10 +34,14 @@ type Registry interface {
 // Authorize returns an audit identity, or an empty string to deny access.
 type Options struct {
 	Health    *HealthOptions
+	Signing   *SigningOptions
 	Server    *authdns.Server
 	Registry  Registry
 	Authorize func(*http.Request) string
-	MaxBytes  int64
+	// Clock dates health reports and key changes. Nil uses timeshim.Real.
+	Clock timeshim.Clock
+	// MaxBytes bounds a request body. Zero selects 32 MiB.
+	MaxBytes int64
 }
 
 // Origin is one element of the zone list.
@@ -63,7 +69,12 @@ type Reference struct {
 	Algorithm string `json:"algorithm"`
 }
 
-type api struct{ Options }
+type api struct {
+	Options
+	configured TrafficLimits // the server's own limits, used while none are stored
+	installed  uint64        // revision of the stored limits in use
+	mu         sync.Mutex
+}
 
 const (
 	zones    = "zones"
@@ -71,11 +82,14 @@ const (
 	records  = "records"
 	tsig     = "tsig"
 	keys     = "keys"
+	signing  = "signing"
 )
 
 // New returns a handler rooted at /v1. Mutations require a strong If-Match
 // containing the exact ETag obtained by reading the resource (including 404).
-func New(o Options) (http.Handler, error) {
+// New applies the limits stored in Registry to Server, so call it before serving.
+// Without stored limits those of the server's Config stay in use.
+func New(ctx context.Context, o Options) (http.Handler, error) {
 	if o.Authorize == nil || o.Server == nil || o.Registry == nil || o.MaxBytes < 0 {
 		return nil, authdns.ErrConfig
 	}
@@ -85,7 +99,12 @@ func New(o Options) (http.Handler, error) {
 	if o.MaxBytes == 0 {
 		o.MaxBytes = 32 << 20
 	}
-	return &api{o}, nil
+	o.Clock = timeshim.Or(o.Clock)
+	a := &api{Options: o}
+	if err := a.restoreLimits(ctx); err != nil {
+		return nil, err
+	}
+	return a, nil
 }
 
 func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -98,9 +117,10 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
 		respond(w, struct {
-			Revision         uint64 `json:"revision"`
-			AlgorithmVersion int    `json:"algorithmVersion"`
-		}{a.Server.Revision(), smart.AlgorithmVersion})
+			Revision         uint64  `json:"revision"`
+			AlgorithmVersion int     `json:"algorithmVersion"`
+			Limited          limited `json:"limited"`
+		}{a.Server.Revision(), smart.AlgorithmVersion, limited(a.Server.Stats().Limited)})
 		return
 	}
 	if r.URL.Path == "/v1/zones" && r.Method == http.MethodGet {
@@ -117,6 +137,14 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.health(w, r, actor)
 		return
 	}
+	if r.URL.Path == "/v1/limits" {
+		if !allow(w, r, http.MethodGet, http.MethodPut, http.MethodDelete) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, a.MaxBytes)
+		a.limits(w, r)
+		return
+	}
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) != 4 || parts[0] != "" || parts[1] != "v1" || parts[3] == "" {
 		failure(w, http.StatusNotFound)
@@ -127,15 +155,21 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, http.StatusBadRequest)
 		return
 	}
-	switch r.Method {
-	case http.MethodGet, http.MethodPut, http.MethodDelete:
-	default:
-		w.Header().Set("Allow", "GET, PUT, DELETE")
-		failure(w, http.StatusMethodNotAllowed)
+	methods := []string{http.MethodGet, http.MethodPut, http.MethodDelete}
+	if parts[2] == signing {
+		methods = []string{http.MethodGet, http.MethodPost}
+	}
+	if !allow(w, r, methods...) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, a.MaxBytes)
 	switch parts[2] {
+	case signing:
+		if a.Signing == nil {
+			failure(w, http.StatusNotFound)
+			return
+		}
+		a.signing(w, r, name)
 	case keys, tsig:
 		a.reference(w, r, parts[2], name)
 	case zones, catalogs, records:
@@ -143,6 +177,15 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		failure(w, http.StatusNotFound)
 	}
+}
+
+func allow(w http.ResponseWriter, r *http.Request, methods ...string) bool {
+	if slices.Contains(methods, r.Method) {
+		return true
+	}
+	w.Header().Set("Allow", strings.Join(methods, ", "))
+	failure(w, http.StatusMethodNotAllowed)
+	return false
 }
 
 func tag(w http.ResponseWriter, v uint64) string {

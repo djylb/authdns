@@ -37,7 +37,18 @@ authenticate with the generated bearer credential, read the zone at
 `/v1/zones/{origin}` and send its quoted ETag in `If-Match` with your PUT.
 Advance the SOA serial when replacing the zone. A 412 response means you
 should read the latest version and review the edit again. Preserve
-`maxAliasHops` and `validUntil` if you want to keep the existing policy.
+`maxAliasHops` and `validUntil` if you want to keep the existing policy. To
+refuse a name and everything below it, PUT `{"refused": true}` at its origin.
+
+Change the query limits without a restart by reading `/v1/limits` and sending
+the edited document back in the same way. The stored limits replace the
+`limits` object of the configuration file, also after a restart, until you
+DELETE them. For example, this allows 500 queries per second from each source
+prefix and 20 equal responses:
+
+```json
+{"queries": {"perPrefix": 500}, "responses": {"responses": 20}}
+```
 
 For `/v1/catalogs/{origin}`, PUT the full records returned by GET or supply
 authority records and a `members` array. Each member's `Groups` field has one
@@ -49,7 +60,8 @@ For encrypted listeners, set `certificate` and `privateKeyFile` in
 `dot`, `doh` and `doq`. Relative paths start at the working directory.
 
 Use authenticated `GET /v1/status` to compare `revision` and
-`algorithmVersion` across nodes. Include `algorithmVersion` in health reports.
+`algorithmVersion` across nodes. Its `limited` object counts the queries over
+each limit. Include `algorithmVersion` in health reports.
 An explicit mismatch returns HTTP 409 with both versions. Readers of shared
 health images can match `smart.ErrAlgorithmVersion` with `errors.Is`.
 Coordinate upgrades before enabling shared routing decisions.
@@ -111,18 +123,21 @@ Reserve port 853 for encrypted DNS and port 53 for plaintext DNS. Use
 listener whose address hides the port, enforce the port rules at bind time.
 Use `errors.Is(err, authdns.ErrConfig)` to diagnose configuration errors.
 
+A zero option always selects its default. A negative value removes a bound or
+turns a feature off where the option says so, and is an error elsewhere.
+
 ## Capabilities
 
 | Area | Library features |
 | --- | --- |
-| Zones | Master files, wildcards, delegations, CNAME and DNAME, apex flattening, ZONEMD, refused names |
+| Zones | Master files, wildcards, delegations, CNAME and DNAME, apex flattening that survives an unreachable target, ZONEMD, refused names |
 | Transports | UDP, TCP, DNS over TLS, HTTPS and QUIC |
-| Traffic policy | EDNS Client Subnet, DNS Cookies, per-prefix budgets and response rate limiting |
-| Routing | Weighted answers, geographic rules, latency, health checks supplied by the application and failover |
-| DNSSEC | Online signing, separate key-signing key holder, verified signed imports, guided key changes, CDS and CDNSKEY, NSEC and NSEC3 with opt-out |
+| Traffic policy | EDNS Client Subnet, DNS Cookies, per-prefix budgets and response rate limiting, all adjustable while serving |
+| Routing | Weighted answers, geographic rules, latency, health checks supplied by the application, failover and answers without health evidence |
+| DNSSEC | Online signing, separate key-signing key holder, verified signed imports, guided key changes, emergency key removal, CDS and CDNSKEY, NSEC and NSEC3 with opt-out |
 | Replication | AXFR, IXFR and NOTIFY with TSIG or trusted sources, catalog zones and revisioned snapshots |
-| Updates | RFC 2136 with TSIG or SIG(0), rules per name or subtree, HTTP dynamic updates and transactional commits |
-| Operations | Independent views, readiness checks, counters, metrics and bounded query logging |
+| Updates | RFC 2136 with TSIG or SIG(0), rules per name or subtree, dyndns2 over HTTP and transactional commits |
+| Operations | Independent views, readiness checks, an HTTP management API, counters, metrics and bounded query logging |
 
 ### Publish across nodes
 
@@ -165,7 +180,7 @@ and everything below it. It overrides wildcards, records and delegations of
 the enclosing zone. A zone with a more specific origin still answers. Compile
 and publish it like any zone, or pass it to `Commit` on a transactional
 server, which stores and replicates it. Publish a normal zone or remove the
-origin to end it. The management API accepts `"refused": true` in a zone.
+origin to end it. `Server.Zones` lists refused names with the zones.
 
 ### Authenticate updates
 
@@ -209,6 +224,23 @@ and until when the old key can still be misused. `State.Exposure` updates the
 answer as servers and the parent follow. A change in progress continues with
 the successor.
 
+The management module can keep this state. Set `Options.Signing`, then GET or
+POST `/v1/signing/{origin}`. A POST contains one of these, with public keys only:
+
+- `change` with the complete list of wanted keys, each a `dnskey` record and a
+  `role` of `combined`, `key-signing` or `zone-signing`
+- `disable` set to true
+- `drop` with the `dnskey` of each compromised key and its `successor`, best
+  together with an `observation`
+- `observation` alone, with the lowest `applied` step and the DS records that
+  each `parent` server holds, to advance the change
+
+The answer shows the step, the keys, the DS records for the parent and, where
+they apply, the wait and the exposure. `SigningOptions.Changed` tells your
+application about each new step. Load the state with `management.SigningState`
+in `DatabaseOptions.Policy` and open the private keys there. Publish the step with
+`Commit` when signing starts or ends, and with `Resign` in between.
+
 To keep the key-signing key off the answering servers, call `SignKeySet`
 where it is held and pass the records as `Config.SignedKeys`. The servers then
 hold only zone-signing keys. Deliver a renewed set before the `RefreshAt` of
@@ -246,10 +278,11 @@ changes. Publication checks all supported digests. The standalone
 ### Limit query traffic
 
 `Config.Limits` bounds UDP queries and response bytes for the server and for
-each source prefix. `Config.RRL` additionally bounds equal responses. Zero
-selects a default and a negative value removes that limit. Replace them on a
-running server with `SetLimits` and `SetRRL`. `DisableLimits` is for transports
-that do their own limiting, and `SetLimits` then returns an error.
+each source prefix. `Config.RRL` additionally bounds equal responses and is off
+until you set `Responses`. Replace them on a running server with `SetLimits` and
+`SetRRL`. A negative value removes a limit. If your transport already limits
+queries, set `QueriesPerSecond`, `PerPrefix` and `BytesPerSecond` to -1, which
+also skips the accounting.
 
 Once `Limits.Prefixes` prefixes have been counted within a second, further
 ones share a common bucket. Every second query over a limit gets an empty
@@ -315,7 +348,7 @@ Static queries skip it.
 | --- | --- |
 | [authdns](https://pkg.go.dev/github.com/djylb/authdns) | Server, DNSSEC, routing, transfers and transactional storage |
 | [cmd/authdnsd](cmd/authdnsd) | Standalone server with a persistent zone store |
-| [management](management) | HTTP API for zones, RRsets, catalogs, key references and health |
+| [management](management) | HTTP API for zones, refused names, RRsets, catalogs, limits, key changes, key references and health |
 | [sqlite](sqlite) | SQLite storage for zones, registry entries and health |
 | [pkcs11](pkcs11) | External signing keys through PKCS#11 |
 | [prometheus](prometheus) | Metrics collector |
