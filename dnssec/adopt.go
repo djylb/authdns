@@ -31,6 +31,9 @@ const maxStep = 1 << 62
 // zero if the servers know no steps. The result always has a higher Step, also
 // if s seems to be current: s cannot show what the servers publish.
 //
+// Timing must cover the TTLs of older answers that may still be cached.
+// Include old data and DNSKEY RRsets in MaxTTL and old DS records in DSTTL.
+//
 // ErrKey means that a server publishes a key which s records as dropped.
 // Usually one server is behind the step that removed the key: let it catch up
 // with the others or stop it, then call Adopt again. If every server publishes

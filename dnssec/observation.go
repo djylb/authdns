@@ -136,15 +136,18 @@ func (s State) unverified() bool {
 	return s.UnknownDS && !s.confirmed(s.CleanAt)
 }
 
-func (s State) fresh(now time.Time) bool {
-	return !s.ParentAt.IsZero() && !now.Before(s.ParentAt) && !now.After(s.dsDeadline(s.ParentAt))
+func (s State) fresh(now time.Time, t Timing) bool {
+	// Going unsigned clears the stored DS TTL, but the last observation
+	// still covers dropped keys for the DS TTL supplied by the caller.
+	until := dsDeadline(s.ParentAt, max(s.DSTTL, t.DSTTL))
+	return !s.ParentAt.IsZero() && !now.Before(s.ParentAt) && !now.After(until)
 }
 
 // corrected detaches the state and moves its present to the observation,
 // unless that is late: older than the present, or of an older clock epoch. A
 // parent observation is usable for at most one DS TTL. After that, every
-// cache could hold a completely different set. Use the previous bound before
-// increasing it for a newly observed TTL.
+// cache could hold a completely different set. Check freshness before
+// including the TTL of any newly observed DS record.
 func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 	s.Keys, s.Dropped = slices.Clone(s.Keys), slices.Clone(s.Dropped)
 	s.CurrentTTL = max(s.CurrentTTL, t.MaxTTL)
@@ -160,7 +163,7 @@ func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 	gap := cacheDeadlines(s.ObservedAt, s.ObservedAt, s.keyTTL(), max(s.MaxTTL, s.CurrentTTL), ttl)
 	epoch := o.Epoch > s.Epoch
 	reset := epoch || !s.ObservedAt.IsZero() && now.After(latest(gap.data, gap.ds))
-	stale := reset || !s.fresh(now)
+	stale := reset || !s.fresh(now, t)
 	s.DSTTL = ttl
 	if stale {
 		// Discard expired evidence only after preserving unresolved risks.

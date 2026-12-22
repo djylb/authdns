@@ -42,11 +42,11 @@ func (s State) carryTTL() uint32 {
 	return bound
 }
 
-func (s State) dsDeadline(start time.Time) time.Time {
-	return cacheDeadlines(time.Time{}, start, 0, 0, s.DSTTL).ds
+func dsDeadline(start time.Time, ttl uint32) time.Time {
+	return cacheDeadlines(time.Time{}, start, 0, 0, ttl).ds
 }
 
-func (s State) adoptionDeadline() time.Time { return s.dsDeadline(s.AdoptedAt) }
+func (s State) adoptionDeadline() time.Time { return dsDeadline(s.AdoptedAt, s.DSTTL) }
 
 func elapsed(now, until time.Time) bool {
 	return !until.IsZero() && !now.Before(until)

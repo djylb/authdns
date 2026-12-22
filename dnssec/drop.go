@@ -388,7 +388,7 @@ func (s State) Exposure(now time.Time, t Timing) (Exposure, error) {
 func (s State) exposure(now time.Time, t Timing) Exposure {
 	e := Exposure{Settled: true}
 	for _, d := range s.Dropped {
-		if d.Delegated && !s.fresh(now) {
+		if d.Delegated && !s.fresh(now, t) {
 			d.GoneAt, d.Severed = time.Time{}, true
 		}
 		d = d.withBounds(s.ObservedAt, t.MaxTTL, t.DSTTL)

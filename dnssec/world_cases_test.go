@@ -16,16 +16,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-// stamp marks an observation with the clock that took it.
-func (w *world) stamp(s worldSample) Observation {
-	o := s.o
-	o.Epoch = s.epoch
-	if s.epoch > w.reported || s.epoch == w.reported && o.Now.After(w.newest) {
-		w.reported, w.newest = s.epoch, o.Now
-	}
-	return o
-}
-
 func adoptState(s State, keys []Key, o Observation, t Timing) (State, uint64, error) {
 	next, takeover, err := s.Adopt(keys, o, t)
 	return next, takeover.Behind, err
@@ -355,7 +345,7 @@ func TestWorldStepRange(t *testing.T) {
 	w := newWorld(t, 6, caseConfig(10*time.Second, 200))
 	w.mustChange(w.key(dns.ED25519, Combined))
 	w.settle()
-	o := w.stamp(w.sample())
+	o := w.sample()
 	o.Latest = math.MaxUint64
 	next, _, err := adoptState(w.state(), w.published(), o, w.timing())
 	if err == nil {
@@ -498,7 +488,7 @@ func TestWorldShorterDNSKEYTTL(t *testing.T) {
 			w.settle()
 			if source == "backup" {
 				// The backup still has the DNSKEY TTL of the last signed zone.
-				next, _, err := adoptState(backup, w.published(), w.stamp(w.sample()), w.timing())
+				next, _, err := adoptState(backup, w.published(), w.sample(), w.timing())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -658,6 +648,39 @@ func TestWorldLongerTTLAfterDrop(t *testing.T) {
 				t.Fatalf("TTL increase changed exposure from %+v to %+v, wait %v", before, after, w.wait)
 			}
 		})
+	}
+}
+
+// Removing the last DS record must not change the exposure of a key
+// whose own record was already removed and stayed absent.
+func TestWorldDisableAfterSettledDrop(t *testing.T) {
+	w := newWorld(t, 31, caseConfig(10*time.Second, 60))
+	a, b := w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning)
+	w.mustChange(a, b, w.key(dns.ED25519, ZoneSigning))
+	w.settle()
+	w.run(200 * time.Second)
+	if err := w.drop(a.DNSKEY, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.settle()
+	before := stateExposure(t, w.state(), w.clock(), w.timing())
+	if !before.Settled || before.Parent != ParentUnchanged || !before.FailUntil.IsZero() || !w.clock().Before(before.MisuseUntil) {
+		t.Fatalf("expected only replay risk: %+v", before)
+	}
+
+	w.disable()
+	w.manual = true
+	w.hold(nil)
+	w.pace(7) // First denial and one DS TTL.
+	if len(w.steps[w.head].keys) != 0 {
+		t.Fatal("zone is still signed")
+	}
+	if got := stateExposure(t, w.state(), w.clock().Add(5*time.Second), w.timing()); got != before {
+		t.Errorf("five seconds after signing stopped: got %+v, want %+v", got, before)
+	}
+	w.pace(10)
+	if got := stateExposure(t, w.state(), w.clock(), w.timing()); got != before {
+		t.Errorf("after further denials: got %+v, want %+v", got, before)
 	}
 }
 

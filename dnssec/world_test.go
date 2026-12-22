@@ -20,12 +20,14 @@ import (
 // servers with their own DS sets, every answer that a cache may still hold or
 // an attacker may replay, and validators that combine them freely. It reads
 // no field of State but Step, which the servers report, and knows nothing of
-// phases or waits. It judges four things:
+// phases or waits. It judges the following:
 //
 //   - Every DS, DNSKEY and data answer that is still within its TTL validates
 //     together (RFC 4035 section 5), unless Exposure.FailUntil announces a failure.
 //   - No validator accepts an answer made with a dropped key, from records
 //     that can still be replayed, after Exposure.MisuseUntil.
+//   - While the parent keeps denying the dropped keys, it needs no urgent
+//     intervention and settled limits stay final.
 //   - A step number never stands for two publications.
 //   - A calm world lets every change finish.
 type world struct {
@@ -55,7 +57,8 @@ type world struct {
 	delegated map[string]servedDS
 	stolen    []dns.DNSKEY
 	verdicts  map[string]bool
-	samples   []worldSample
+	samples   []Observation
+	denial    worldDenial
 
 	// The coordinator keeps its state only in stored form.
 	stored  []byte
@@ -129,13 +132,16 @@ type servedDS struct {
 	records []dns.DS
 }
 
-type worldSample struct {
-	o     Observation
-	epoch uint64
+// worldDenial follows reports to the coordinator, not answers that only
+// the validators saw. A new drop or takeover changes which keys count.
+type worldDenial struct {
+	until   time.Time
+	settled Exposure
+	timing  Timing
 }
 
 type queued struct {
-	worldSample
+	Observation
 	due time.Time
 }
 
@@ -319,26 +325,26 @@ func (w *world) tick() {
 }
 
 // sample is what an observer finds at this moment.
-func (w *world) sample() worldSample {
-	o := Observation{Now: w.clock(), Applied: w.servers[0].step}
+func (w *world) sample() Observation {
+	o := Observation{Now: w.clock(), Epoch: w.epoch, Applied: w.servers[0].step}
 	for _, n := range w.servers {
 		o.Applied, o.Latest = min(o.Applied, n.step), max(o.Latest, n.step)
 	}
 	for _, n := range w.parents {
 		o.Parent = append(o.Parent, ParentServer{Known: true, DS: slices.Clone(n.ds)})
 	}
-	return worldSample{o: o, epoch: w.epoch}
+	return o
 }
 
-func (w *world) send(s worldSample) {
+func (w *world) send(s Observation) {
 	if !w.chaos {
-		w.queue = append(w.queue, queued{worldSample: s, due: w.now})
+		w.queue = append(w.queue, queued{Observation: s, due: w.now})
 		return
 	}
-	s.o.Parent = slices.Clone(s.o.Parent)
-	for i := range s.o.Parent {
+	s.Parent = slices.Clone(s.Parent)
+	for i := range s.Parent {
 		if w.rng.IntN(6) == 0 {
-			s.o.Parent[i] = ParentServer{}
+			s.Parent[i] = ParentServer{}
 		}
 	}
 	copies := 1
@@ -353,7 +359,7 @@ func (w *world) send(s worldSample) {
 		if w.rng.IntN(4) == 0 {
 			delay = w.rng.IntN(60)
 		}
-		w.queue = append(w.queue, queued{worldSample: s, due: w.now.Add(time.Duration(delay) * w.cfg.tick)})
+		w.queue = append(w.queue, queued{Observation: s, due: w.now.Add(time.Duration(delay) * w.cfg.tick)})
 	}
 }
 
@@ -372,34 +378,75 @@ func (w *world) deliver() {
 		w.rng.Shuffle(len(due), func(i, j int) { due[i], due[j] = due[j], due[i] })
 	}
 	for _, q := range due {
-		if q.epoch < w.reported || q.epoch == w.reported && q.o.Now.Before(w.newest) {
+		if q.Epoch < w.reported || q.Epoch == w.reported && q.Now.Before(w.newest) {
 			w.late++
 		}
-		w.observe(q.worldSample)
+		w.observe(q.Observation)
 	}
 }
 
 // observe reports one observation to the coordinator.
-func (w *world) observe(s worldSample) {
+func (w *world) observe(o Observation) {
 	w.t.Helper()
-	next, wait, err := w.state().Advance(w.stamp(s), w.timing())
+	next, wait, err := w.state().Advance(o, w.timing())
 	if err != nil {
 		w.t.Fatal(err)
 	}
+	w.recordDenial(o)
+	w.accept(o)
 	w.wait = wait
 	w.save(next)
 }
 
+// Only accepted observations change the clock of the stored state. A
+// rejected Drop, for example, may be the first report after a correction.
+func (w *world) accept(o Observation) {
+	if o.Epoch > w.reported || o.Epoch == w.reported && o.Now.After(w.newest) {
+		w.reported, w.newest = o.Epoch, o.Now
+	}
+}
+
+func (w *world) recordDenial(o Observation) {
+	if len(w.stolen) == 0 {
+		return
+	}
+	if o.Epoch != w.reported || o.Now.After(w.denial.until) {
+		w.denial = worldDenial{}
+	}
+	// Even a late or partial report can reveal a delegation.
+	complete := len(o.Parent) == len(w.parents)
+	for _, server := range o.Parent {
+		if !server.Known {
+			complete = false
+			continue
+		}
+		for i := range server.DS {
+			if slices.ContainsFunc(w.stolen, func(key dns.DNSKEY) bool { return names(&server.DS[i], &key, true) }) {
+				w.denial = worldDenial{}
+				return
+			}
+		}
+	}
+	if o.Epoch < w.reported || o.Epoch == w.reported && o.Now.Before(w.newest) {
+		return
+	}
+	// A lagging server can still ask for a dropped key until all servers
+	// have caught up once. Later changes cannot ask for it again.
+	if complete && (o.Applied == w.head || !w.denial.until.IsZero()) {
+		w.denial.until = o.Now.Add(ttl(w.cfg.dsTTL))
+	}
+}
+
 // at returns the observation that was made d after the start of the world.
-func (w *world) at(start time.Time, d time.Duration) worldSample {
+func (w *world) at(start time.Time, d time.Duration) Observation {
 	w.t.Helper()
 	for _, s := range w.samples {
-		if s.epoch == w.epoch && s.o.Now.Equal(start.Add(d).Add(w.skew)) {
+		if s.Epoch == w.epoch && s.Now.Equal(start.Add(d).Add(w.skew)) {
 			return s
 		}
 	}
 	w.t.Fatalf("no observation %v after the start", d)
-	return worldSample{}
+	return Observation{}
 }
 
 // names reports that a validator takes ds as a hash of key. Validators differ
@@ -489,6 +536,27 @@ func (w *world) forges(key *dns.DNSKEY) bool {
 	return false
 }
 
+func (w *world) judgeDenial(clock time.Time, e Exposure) {
+	if clock.After(w.denial.until) {
+		return
+	}
+	if e.Parent == ParentFirst {
+		w.findf("at %v parent action is first despite denials valid through %v", clock, w.denial.until)
+	}
+	// Advance can forget expired drops, reducing the maximum of their
+	// limits. A change of bounds can extend an outstanding cache wait.
+	changed := func(old, now time.Time) bool {
+		return now.After(old) || now.Before(old) && w.newest.Before(old)
+	}
+	if old := w.denial.settled; old.Settled {
+		moved := changed(old.FailUntil, e.FailUntil) || changed(old.MisuseUntil, e.MisuseUntil)
+		if !e.Settled || e.Parent != old.Parent || moved && w.timing() == w.denial.timing {
+			w.findf("at %v settled exposure changed from %+v to %+v", clock, old, e)
+		}
+	}
+	w.denial.settled, w.denial.timing = e, w.timing()
+}
+
 // judge compares what validators can meet with what the coordinator reports.
 func (w *world) judge() {
 	w.t.Helper()
@@ -498,6 +566,7 @@ func (w *world) judge() {
 	if err != nil {
 		w.t.Fatal(err)
 	}
+	w.judgeDenial(clock, exposure)
 	for id, served := range w.delegated {
 		if len(served.records) == 0 || !within(served.last, ttl(served.records[0].Hdr.Ttl), w.now) {
 			continue
@@ -582,11 +651,14 @@ func (w *world) disable() {
 // drop removes a key that an attacker holds from now on.
 func (w *world) drop(key dns.DNSKEY, successor *Key) error {
 	w.t.Helper()
-	next, _, err := w.state().Drop([]Compromise{{Key: key, Successor: successor}}, w.stamp(w.sample()), w.timing())
+	o := w.sample()
+	next, _, err := w.state().Drop([]Compromise{{Key: key, Successor: successor}}, o, w.timing())
 	if err != nil {
 		return err
 	}
+	w.accept(o)
 	w.stolen = append(w.stolen, key)
+	w.denial = worldDenial{}
 	w.wanted = slices.DeleteFunc(slices.Clone(w.wanted), func(k Key) bool { return k.DNSKEY.PublicKey == key.PublicKey })
 	if successor != nil {
 		w.wanted = append(w.wanted, *successor)
@@ -652,10 +724,13 @@ func (w *world) adopt(backup []byte) (uint64, error) {
 			timing.DSTTL = max(timing.DSTTL, remaining(d.last.Add(ttl(d.records[0].Hdr.Ttl))))
 		}
 	}
-	next, behind, err := adoptState(s, keys, w.stamp(w.sample()), timing)
+	o := w.sample()
+	next, behind, err := adoptState(s, keys, o, timing)
 	if err != nil {
 		return 0, err
 	}
+	w.accept(o)
+	w.denial = worldDenial{}
 	// The servers publish at most the keys that stay.
 	w.wanted = slices.DeleteFunc(slices.Clone(keys), func(k Key) bool { return k.Role == Standby })
 	w.save(next)
