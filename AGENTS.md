@@ -14,8 +14,16 @@
 - `world` in `dnssec/world_test.go` is the reference for `dnssec.State`. It
   simulates only servers, parent, caches and validators, and must read nothing
   of a State but `Step`. A fault of the state machine first becomes a case
-  that fails there. Sweep with `DNSSEC_MODEL_SEEDS=100000 go test -run
-  TestWorldHistories ./dnssec` before a release.
+  that fails there. Keep tests that inspect internals in the white-box
+  fixture. Only world is the reference.
+- Keep one `AppliedAt` per publication. Record evidence separately from the
+  pure wait decision. Derive DNSKEY, data and DS deadlines in
+  `cacheDeadlines`, including those used by Drop and Exposure. Keep a single
+  JSON format and decoder.
+- Sweep 100,000 world histories before a release. Run
+  `DNSSEC_MODEL_START=0 DNSSEC_MODEL_SEEDS=20000 go test -count=1 -timeout=18m -run '^TestWorldHistories$' ./dnssec`
+  with starts 0, 20000, 40000, 60000 and 80000. A failing subtest names
+  the absolute seed.
 - Write short imperative commit subjects in English. Never commit hostnames,
   IP addresses or credentials.
 

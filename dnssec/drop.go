@@ -33,8 +33,9 @@ type DroppedKey struct {
 	DNSKEY dns.DNSKEY `json:"dnskey"`
 	// Step is the first State.Step without the key.
 	Step uint64 `json:"step"`
-	// DSTTL is the largest DS TTL seen at the parent.
-	DSTTL uint32 `json:"dsTtl"`
+	// MaxTTL and DSTTL retain the bounds for answers issued before removal.
+	MaxTTL uint32 `json:"maxTtl"`
+	DSTTL  uint32 `json:"dsTtl"`
 	// Signed reports that cached data may depend on a signature by the key.
 	Signed bool `json:"signed"`
 	// Delegated reports that the parent may have held its DS record.
@@ -114,10 +115,9 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	if o.latest() > s.Step {
 		return original, Exposure{}, ErrOutdated
 	}
-	next := s
-	next.Dropped = slices.Clone(s.Dropped)
+	next := s.prepare()
 	var kept, successors []StateKey
-	for _, k := range s.Keys {
+	for _, k := range next.Keys {
 		if !slices.ContainsFunc(compromised, func(c Compromise) bool { return samePublicKey(&c.Key, &k.DNSKEY) }) {
 			kept = append(kept, k)
 		}
@@ -128,7 +128,7 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 		if i < 0 || next.dropped(&c.Key) {
 			return original, Exposure{}, fmt.Errorf("%w: dropped key is not published", ErrKey)
 		}
-		next.Dropped = append(next.Dropped, s.drop(s.Keys[i], kept, c.KeySetsUntil))
+		next.Dropped = append(next.Dropped, s.drop(next.Keys[i], kept, c.KeySetsUntil))
 		signerDropped = signerDropped || s.Keys[i].Role.signsKeys()
 		anchored = anchored || s.trusted(s.Keys[i], s.ObservedAt)
 		if c.Successor != nil {
@@ -169,7 +169,7 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 		// The parent gets an algorithm before caches have its signatures.
 		next.Dropped[len(next.Dropped)-1].Signed = true
 	}
-	next = original.publish(next.enter(phase))
+	next = s.publish(next.enter(phase))
 	if signerDropped {
 		next.ConfirmedAt = time.Time{}
 	}
@@ -187,12 +187,12 @@ func (s State) drop(k StateKey, kept []StateKey, setsUntil time.Time) DroppedKey
 	// A DS record that has left the caches can be replayed for as long as the
 	// parent's signature is valid (RFC 4035 section 5.3.3), so the record of a
 	// past delegation outlives the dependence of caches on it.
-	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, DSTTL: s.DSTTL, Delegated: k.Delegated || s.trusted(k, now), GoneAt: k.AbsentAt}
+	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, MaxTTL: s.MaxTTL, DSTTL: s.DSTTL, Delegated: k.Delegated || s.trusted(k, now), GoneAt: k.AbsentAt}
 	// Data fails if it is cached with a signature by this key only and a cached
 	// DS record demands its algorithm.
-	d.Signed = (k.Active.signsData() || k.Cached != CachedNone) && among(s.Keys, func(other StateKey) bool { return s.trusted(other, now) }) &&
-		!among(kept, func(other StateKey) bool { return other.Active.signsData() && other.Cached == CachedAll })
-	d.Severed = s.trusted(k, now) && !backed(&k.DNSKEY, kept)
+	d.Signed = (k.Active.signsData() || k.Prior != CachedNone) && among(s.Keys, func(other StateKey) bool { return s.trusted(other, now) }) &&
+		!among(kept, func(other StateKey) bool { return other.Active.signsData() && other.Prior == CachedAll })
+	d.Severed = s.trusted(k, now) && !s.backed(&k.DNSKEY, kept)
 	return d
 }
 
@@ -203,16 +203,21 @@ func (s State) drop(k StateKey, kept []StateKey, setsUntil time.Time) DroppedKey
 // zone. Once that is used, its DS record is requested after the wait of the
 // step that made it sign, which covers the DNSKEY TTL, or by a Drop that
 // severs the delegation and announces a failure for at least as long.
-func backed(dropped *dns.DNSKEY, kept []StateKey) bool {
+func (s State) backed(dropped *dns.DNSKEY, kept []StateKey) bool {
 	return slices.ContainsFunc(kept, func(k StateKey) bool {
-		return k.DNSKEY.Algorithm == dropped.Algorithm && k.Target && k.Requested && k.eligible() && !k.HeldFrom.IsZero() && k.Known
+		return k.DNSKEY.Algorithm == dropped.Algorithm && k.Target && k.Requested && k.eligible() && s.confirmed(k.PresentAt) && (!k.Missing || elapsed(s.ObservedAt, s.deadlines().keys))
 	})
+}
+
+// A suspended request can resume at any time during Disable.
+func (s State) anchored(k StateKey) bool {
+	return k.Requested || k.Seen && !s.confirmed(k.AbsentAt)
 }
 
 // trusted reports that a DS record for a published key may be at the parent or in
 // caches.
 func (s State) trusted(k StateKey, now time.Time) bool {
-	return k.Anchored || now.Before(s.AdoptedUntil)
+	return s.anchored(k) || now.Before(s.adoptionDeadline())
 }
 
 func (s State) requested() bool {
@@ -229,9 +234,9 @@ func (s State) anchor() bool {
 		if !k.eligible() || !k.Target && !s.Disabling() {
 			continue
 		}
-		k.Anchored, k.Delegated, k.Requested, k.AbsentAt = true, true, true, time.Time{}
+		k.Seen, k.Delegated, k.Requested, k.AbsentAt = true, true, true, time.Time{}
 		ready = ready && slices.ContainsFunc(s.Keys, func(other StateKey) bool {
-			return other.DNSKEY.Algorithm == k.DNSKEY.Algorithm && other.Active.signsData() && other.Cached == CachedAll
+			return other.DNSKEY.Algorithm == k.DNSKEY.Algorithm && other.Active.signsData() && other.Prior == CachedAll
 		})
 	}
 	return ready
@@ -247,7 +252,7 @@ func succeed(old StateKey, key Key) (StateKey, error) {
 		key.DNSKEY.Algorithm != old.DNSKEY.Algorithm || key.DNSKEY.Hdr.Ttl != old.DNSKEY.Hdr.Ttl {
 		return StateKey{}, fmt.Errorf("%w: successor differs in zone, role, algorithm or TTL", ErrKey)
 	}
-	return StateKey{DNSKEY: key.DNSKEY, Role: old.Role, Active: old.Active, Target: old.Target}, nil
+	return StateKey{DNSKEY: key.DNSKEY, Role: old.Role, Active: old.Active, Target: old.Target, Missing: true}, nil
 }
 
 // promote lets introduced keys sign data if their algorithm lost its signer.
@@ -296,6 +301,7 @@ func (s State) track(o Observation, t Timing, at time.Time, late, complete bool)
 	for _, d := range s.Dropped {
 		confirm(&d.ReplacedAt, at, !late, o.Applied < d.Step)
 		d.DSTTL = max(d.DSTTL, s.DSTTL)
+		d.MaxTTL = max(d.MaxTTL, t.MaxTTL)
 		seen := slices.ContainsFunc(o.Parent, func(server ParentServer) bool {
 			return server.Known && slices.ContainsFunc(server.DS, func(ds dns.DS) bool {
 				_, possible := compareDS(&ds, &d.DNSKEY)
@@ -304,7 +310,7 @@ func (s State) track(o Observation, t Timing, at time.Time, late, complete bool)
 		})
 		confirm(&d.GoneAt, at, complete, seen)
 		d.Delegated = d.Delegated || seen
-		if seen && !backed(&d.DNSKEY, s.Keys) {
+		if seen && !s.backed(&d.DNSKEY, s.Keys) {
 			d.Severed = true
 		}
 		failing, misuse := d.limits(s.ObservedAt, t)
@@ -329,19 +335,18 @@ func (d DroppedKey) limits(now time.Time, t Timing) (failing, misuse time.Time) 
 	if gone.IsZero() {
 		gone = now
 	}
-	keyTTL := d.DNSKEY.Hdr.Ttl
-	dsTTL := seconds(max(d.DSTTL, t.DSTTL))
+	cache := cacheDeadlines(replaced, gone, d.DNSKEY.Hdr.Ttl, max(d.MaxTTL, t.MaxTTL), max(d.DSTTL, t.DSTTL))
 	if d.Signed {
-		failing = replaced.Add(seconds(t.recordTTL(keyTTL)))
+		failing = cache.data
 	}
 	if d.Severed {
-		failing = latest(failing, latest(replaced.Add(seconds(keyTTL)), gone.Add(dsTTL)))
+		failing = latest(failing, latest(cache.keys, cache.ds))
 	}
 	if misuse = d.SetsUntil; misuse.IsZero() {
 		misuse = replaced.Add(t.KeySetValidity)
 	}
 	if d.Delegated {
-		misuse = latest(misuse, gone.Add(max(dsTTL, t.DSValidity)))
+		misuse = latest(misuse, latest(cache.ds, gone.Add(t.DSValidity)))
 	}
 	return failing, misuse
 }
@@ -371,7 +376,7 @@ func (s State) Exposure(now time.Time, t Timing) (Exposure, error) {
 func (s State) exposure(now time.Time, t Timing) Exposure {
 	e := Exposure{Settled: true}
 	for _, d := range s.Dropped {
-		if d.Delegated && !s.fresh(now, t) {
+		if d.Delegated && !s.fresh(now) {
 			d.GoneAt, d.Severed = time.Time{}, true
 		}
 		failing, misuse := d.limits(now, t)
@@ -394,7 +399,7 @@ func (s State) dropWait(now time.Time, t Timing) Wait {
 	switch {
 	case slices.ContainsFunc(s.Dropped, func(d DroppedKey) bool { return d.ReplacedAt.IsZero() }):
 		return Wait{For: WaitServers}
-	case !e.Settled || s.Unverified || len(s.Keys) > 0 && s.ConfirmedAt.IsZero():
+	case !e.Settled || s.unverified() || len(s.Keys) > 0 && s.ConfirmedAt.IsZero():
 		return Wait{For: WaitParent}
 	case now.Before(e.FailUntil):
 		return Wait{For: WaitCaches, Until: e.FailUntil}

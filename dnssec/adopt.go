@@ -2,7 +2,6 @@ package dnssec
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/miekg/dns"
 )
@@ -67,7 +66,7 @@ func (s State) Adopt(keys []Key, o Observation, t Timing) (State, Takeover, erro
 	}
 	// The times of s stay comparable only for its dropped keys. Everything
 	// else starts with this observation.
-	next := State{Dropped: s.Dropped, Step: highest + 1, DSTTL: s.DSTTL, Epoch: s.Epoch, Unverified: s.Unverified}
+	next := State{Dropped: s.Dropped, Step: highest + 1, DSTTL: s.DSTTL, Epoch: s.Epoch, UnknownDS: s.unverified(), MaxTTL: s.MaxTTL}
 	published := make([]dns.RR, len(keys))
 	for i := range keys {
 		key := &keys[i]
@@ -75,7 +74,7 @@ func (s State) Adopt(keys []Key, o Observation, t Timing) (State, Takeover, erro
 			return s, Takeover{}, fmt.Errorf("%w: key was dropped as compromised", ErrKey)
 		}
 		published[i] = &key.DNSKEY
-		next.Keys = append(next.Keys, StateKey{DNSKEY: key.DNSKEY, Role: key.Role, Active: key.Role, Target: key.Role != Standby, Cached: CachedSome, Delegated: true})
+		next.Keys = append(next.Keys, StateKey{DNSKEY: key.DNSKEY, Role: key.Role, Active: key.Role, Target: key.Role != Standby, Missing: true, Prior: CachedSome, Delegated: true})
 	}
 	if len(keys) != 0 {
 		if err = validateCoverage(published, keys, true, true); err != nil {
@@ -83,6 +82,5 @@ func (s State) Adopt(keys []Key, o Observation, t Timing) (State, Takeover, erro
 		}
 	}
 	next = next.observe(o, t, true)
-	next.AppliedAt = time.Time{}
 	return next, Takeover{Behind: o.latest() - min(s.Step, o.latest())}, nil
 }

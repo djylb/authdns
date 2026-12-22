@@ -282,7 +282,7 @@ func TestSigningSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Requested: true, Anchored: true, HeldFrom: clock.Now(), Cached: dnssec.CachedAll}}}
+	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Requested: true, Seen: true, Prior: dnssec.CachedAll}}}
 	state, err := stable.Change([]dnssec.Key{next})
 	if err != nil {
 		t.Fatal(err)

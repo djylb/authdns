@@ -1,10 +1,13 @@
 package dnssec
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,8 +309,10 @@ func TestWorldStateOfOtherFormat(t *testing.T) {
 	w.mustChange(w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, KeySigning), w.key(dns.ED25519, ZoneSigning))
 	w.settle()
 	old := string(w.stored)
-	for _, field := range []string{`"requested":true,`, `"format":1,`} {
-		old = strings.ReplaceAll(old, field, "")
+	old = strings.Replace(old, `"format":2`, `"format":1`, 1)
+	old = strings.ReplaceAll(old, `"requested":true,`, "")
+	if err := json.Unmarshal([]byte(old), new(State)); !errors.Is(err, ErrFormat) {
+		t.Fatal("accepted a different state format", err)
 	}
 	w.manual = true
 	w.hold(nil)
@@ -409,6 +414,157 @@ func TestWorldDetectsUnderstatedBounds(t *testing.T) {
 	}
 }
 
+// TTL changes apply to new answers. Earlier answers keep their original
+// lifetime, even if the coordinator restarts between observations.
+func TestWorldTTLChange(t *testing.T) {
+	for _, change := range []string{"shorter", "longer", "after drop"} {
+		t.Run(change, func(t *testing.T) {
+			w := newWorld(t, 12, caseConfig(10*time.Second, 200))
+			w.lag = 0
+			if change == "after drop" {
+				first := w.key(dns.ED25519, ZoneSigning)
+				w.mustChange(w.key(dns.ED25519, KeySigning), first)
+				w.settle()
+				next := w.key(dns.ED25519, ZoneSigning)
+				if err := w.drop(first.DNSKEY, &next); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				w.tick() // Cache the last unsigned answer.
+				w.mustChange(w.key(dns.ED25519, Combined))
+			}
+			w.follow()
+			w.tick()
+			start := w.clock()
+			w.cfg.dataTTL = 50
+			want := start.Add(300 * time.Second)
+			if change == "longer" {
+				w.cfg.dataTTL = 450
+				want = start.Add(450 * time.Second)
+			}
+			w.tick()
+			if w.wait.For != WaitCaches || !w.wait.Until.Equal(want) {
+				t.Errorf("got %v, want caches until %v", w.wait, want)
+			}
+			w.settle()
+		})
+	}
+}
+
+// Answers issued just before a shorter TTL took effect can outlive the
+// step that served them. Drop must still cover those signatures.
+func TestWorldTTLChangeBeforeDrop(t *testing.T) {
+	w := newWorld(t, 15, caseConfig(10*time.Second, 50))
+	w.lag = 0
+	data := w.key(dns.ED25519, ZoneSigning)
+	w.mustChange(w.key(dns.ED25519, KeySigning), data)
+	w.run(300 * time.Second)
+	w.cfg.dataTTL = 50
+	w.settle()
+	next := w.key(dns.ED25519, ZoneSigning)
+	if err := w.drop(data.DNSKEY, &next); err != nil {
+		t.Fatal(err)
+	}
+	w.settle()
+}
+
+func TestWorldClockStep(t *testing.T) {
+	for _, delta := range []time.Duration{-time.Minute, time.Minute} {
+		t.Run(delta.String(), func(t *testing.T) {
+			w := newWorld(t, 13, caseConfig(10*time.Second, 200))
+			w.manual = true
+			w.mustChange(w.key(dns.ED25519, Combined))
+			w.pace(25)
+			old := w.sample()
+			w.correct(delta)
+			w.pace(1)
+			w.observe(old)
+			want := w.clock().Add(ttl(w.cfg.dataTTL))
+			if w.wait.For != WaitCaches || !w.wait.Until.Equal(want) {
+				t.Fatalf("got %v after correction, want caches until %v", w.wait, want)
+			}
+			w.manual = false
+			w.settle()
+		})
+	}
+}
+
+// Retiring a data signer changes no DS request. After the last old
+// signatures expire, all servers still publish the same step.
+func TestWorldUnchangedPublication(t *testing.T) {
+	w := newWorld(t, 16, caseConfig(10*time.Second, 200))
+	ksk := w.key(dns.ED25519, KeySigning)
+	w.mustChange(ksk, w.key(dns.ED25519, ZoneSigning))
+	w.settle()
+	w.manual = true
+	w.mustChange(ksk, w.key(dns.ED25519, ZoneSigning))
+	w.pace(11) // Publication and a DNSKEY TTL.
+	w.pace(1)
+	applied := w.head
+	w.pace(30) // The data TTL.
+	if w.head != applied || w.wait.For != WaitParent {
+		t.Fatalf("step %d after %d, waiting for %v", w.head, applied, w.wait)
+	}
+	w.manual = false
+	w.settle()
+}
+
+func TestWorldResumeAfterDowntime(t *testing.T) {
+	t.Run("publication", func(t *testing.T) {
+		w := newWorld(t, 17, caseConfig(10*time.Second, 200))
+		w.manual = true
+		w.mustChange(w.key(dns.ED25519, Combined))
+		w.pace(5)
+		w.run(time.Hour)
+		w.observe(w.sample())
+		want := w.clock().Add(ttl(w.cfg.dataTTL))
+		if w.wait.For != WaitCaches || !w.wait.Until.Equal(want) {
+			t.Fatalf("got %v after downtime, want caches until %v", w.wait, want)
+		}
+		w.manual = false
+		w.settle()
+	})
+	t.Run("withdrawal", func(t *testing.T) {
+		w := newWorld(t, 14, caseConfig(10*time.Second, 200))
+		w.mustChange(w.key(dns.ED25519, Combined))
+		w.settle()
+		w.manual = true
+		w.disable()
+		w.hold(nil)
+		w.pace(5)
+		w.run(time.Hour)
+		w.observe(w.sample())
+		want := w.clock().Add(ttl(w.cfg.dsTTL))
+		if w.wait.For != WaitCaches || !w.wait.Until.Equal(want) {
+			t.Fatalf("got %v after downtime, want caches until %v", w.wait, want)
+		}
+		w.manual = false
+		w.settle()
+	})
+}
+
+// modelSeeds returns how many random histories a test tries.
+func modelSeeds(usual uint64) uint64 {
+	if n, err := strconv.ParseUint(os.Getenv("DNSSEC_MODEL_SEEDS"), 10, 64); err == nil {
+		return n
+	}
+	return usual
+}
+
+// modelRuns lets the test runner bound the number of simultaneous histories.
+func modelRuns(t *testing.T, start, count uint64, run func(*testing.T, uint64)) {
+	t.Helper()
+	t.Run("seeds", func(t *testing.T) {
+		for offset := range count {
+			seed := start + offset
+			t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
+				t.Parallel()
+				run(t, seed)
+			})
+		}
+	})
+}
+
 // TestWorldHistories lets requests, emergencies, restores, clock corrections
 // and unreliable observations follow each other at random.
 func TestWorldHistories(t *testing.T) {
@@ -419,7 +575,8 @@ func TestWorldHistories(t *testing.T) {
 		}
 		t.Log("drops", drops.Load(), "adoptions", adoptions.Load(), "of them without a drop record", lost.Load(), "clock corrections", corrections.Load(), "late observations", late.Load())
 	}()
-	modelRuns(t, 200, func(t *testing.T, seed uint64) {
+	start, _ := strconv.ParseUint(os.Getenv("DNSSEC_MODEL_START"), 10, 64)
+	modelRuns(t, start, modelSeeds(200), func(t *testing.T, seed uint64) {
 		t.Helper()
 		w := newWorld(t, seed, randomConfig(rand.New(rand.NewPCG(seed, 3))))
 		algorithms := []uint8{dns.ED25519, dns.ECDSAP256SHA256}

@@ -25,6 +25,7 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 			ttl = max(ttl, server.DS[i].Hdr.Ttl)
 		}
 	}
+	previous := s
 	s, late := s.corrected(o, t, ttl)
 	// now is the present. at places the observation among the starts of the
 	// confirmations: one of another clock has no place and is taken as new.
@@ -37,13 +38,17 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 	// its request and return to the content that the evidence denies.
 	complete := o.complete() && applied
 	if adopting {
-		s.AdoptedUntil = now.Add(seconds(ttl))
+		s.AdoptedAt = now
 	}
+	restarting := s.AppliedAt.IsZero()
 	confirm(&s.AppliedAt, at, applied, o.Applied < s.Step)
-	if !s.AppliedAt.IsZero() && len(s.Keys) != 0 && now.Sub(s.AppliedAt) >= seconds(s.keyTTL()) {
-		for i := range s.Keys {
-			s.Keys[i].Known = true
-		}
+	if !previous.AppliedAt.IsZero() && (restarting || s.AppliedAt.IsZero()) {
+		// Restart only outstanding waits. Answers that had already expired
+		// before the interruption cannot reappear in caches.
+		s.inherit(previous.ObservedAt, previous.deadlines())
+	}
+	if complete {
+		s.ParentAt = now
 	}
 	matching, clean := true, true
 	for i := range s.Keys {
@@ -71,19 +76,8 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		// A denial can precede fulfillment of an outstanding request.
 		// It cannot start the cache or replay wait for its withdrawal.
 		confirm(&k.AbsentAt, at, complete, requested || !absent)
-		switch {
-		case k.PresentAt.IsZero() || now.Sub(k.PresentAt) < seconds(ttl):
-			k.HeldFrom = time.Time{}
-		case complete:
-			k.HeldFrom = k.PresentAt.Add(seconds(ttl))
-		}
-		// A suspended request can resume at any time during Disable,
-		// so only forget risk for unrequested keys.
-		switch {
-		case k.Requested || !absent:
-			k.Anchored, k.Delegated = true, true
-		case complete && !k.AbsentAt.IsZero() && now.Sub(k.AbsentAt) >= seconds(ttl):
-			k.Anchored = false
+		if k.Requested || !absent {
+			k.Seen, k.Delegated = true, true
 		}
 		if requested && !present {
 			matching = false
@@ -107,17 +101,11 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 	if adopting && !clean && !s.requested() {
 		s.anchor()
 	}
-	s.Unverified = s.Unverified || !clean
-	if s.Unverified {
+	s.UnknownDS = s.UnknownDS || !clean
+	if s.UnknownDS {
 		confirm(&s.CleanAt, at, complete, !clean)
-		if complete && !s.CleanAt.IsZero() && now.Sub(s.CleanAt) >= seconds(ttl) {
-			s.Unverified, s.CleanAt = false, time.Time{}
-		}
 	}
-	confirm(&s.ConfirmedAt, at, complete, !matching || s.Unverified)
-	if o.complete() && !late {
-		s.ParentAt = now
-	}
+	confirm(&s.ConfirmedAt, at, complete, !matching || s.unverified())
 	return s.track(o, t, at, late, complete)
 }
 
@@ -132,8 +120,18 @@ func confirm(since *time.Time, at time.Time, establish, refuted bool) {
 	}
 }
 
-func (s State) fresh(now time.Time, t Timing) bool {
-	return !s.ParentAt.IsZero() && !s.ParentAt.After(now) && now.Sub(s.ParentAt) <= seconds(max(s.DSTTL, t.DSTTL))
+// Only a full observation can finish a run of parent evidence. A partial
+// answer can break it, but cannot turn it into proof by the passage of time.
+func (s State) confirmed(start time.Time) bool {
+	return elapsed(s.ParentAt, s.dsDeadline(start))
+}
+
+func (s State) unverified() bool {
+	return s.UnknownDS && !s.confirmed(s.CleanAt)
+}
+
+func (s State) fresh(now time.Time) bool {
+	return !s.ParentAt.IsZero() && !now.Before(s.ParentAt) && !now.After(s.dsDeadline(s.ParentAt))
 }
 
 // corrected detaches the state and moves its present to the observation,
@@ -143,50 +141,50 @@ func (s State) fresh(now time.Time, t Timing) bool {
 // increasing it for a newly observed TTL.
 func (s State) corrected(o Observation, t Timing, ttl uint32) (State, bool) {
 	s.Keys, s.Dropped = slices.Clone(s.Keys), slices.Clone(s.Dropped)
+	s.MaxTTL = max(s.MaxTTL, t.MaxTTL)
+	s.CurrentTTL = max(s.CurrentTTL, t.MaxTTL)
 	if o.Epoch < s.Epoch || o.Epoch == s.Epoch && o.Now.Before(s.ObservedAt) {
 		// What a late observation shows can only add to the risk.
 		s.DSTTL = ttl
 		return s, true
 	}
 	now := o.Now
-	longest := max(t.recordTTL(s.keyTTL()), ttl)
-	// Times of another epoch cannot be compared with now. Neither can
-	// times before a gap that no cache lifetime explains.
+	gap := cacheDeadlines(s.ObservedAt, s.ObservedAt, s.keyTTL(), s.MaxTTL, ttl)
 	epoch := o.Epoch > s.Epoch
-	reset := epoch || !s.ObservedAt.IsZero() && now.Sub(s.ObservedAt) > seconds(longest)
-	stale := reset || !s.fresh(now, t)
+	reset := epoch || !s.ObservedAt.IsZero() && now.After(latest(gap.data, gap.ds))
+	stale := reset || !s.fresh(now)
+	s.DSTTL = ttl
 	if stale {
+		// Discard expired evidence only after preserving unresolved risks.
+		s.UnknownDS = s.unverified()
+		for i := range s.Keys {
+			k := &s.Keys[i]
+			k.Seen = s.anchored(*k)
+			k.PresentAt, k.AbsentAt = time.Time{}, time.Time{}
+		}
 		s.ParentAt, s.ConfirmedAt, s.CleanAt = time.Time{}, time.Time{}, time.Time{}
 	}
 	if reset {
 		s.AppliedAt = time.Time{}
-	}
-	if !s.AdoptedUntil.IsZero() {
-		start := s.AdoptedUntil.Add(-seconds(s.DSTTL))
-		if reset {
-			start = now
-		}
-		s.AdoptedUntil = start.Add(seconds(ttl))
-		if !now.Before(s.AdoptedUntil) {
-			s.AdoptedUntil = time.Time{}
-		}
-	}
-	for i := range s.Keys {
-		k := &s.Keys[i]
-		if stale {
-			k.PresentAt, k.AbsentAt = time.Time{}, time.Time{}
+		if !s.AdoptedAt.IsZero() {
+			if s.ObservedAt.Before(s.adoptionDeadline()) {
+				s.AdoptedAt = now
+			} else {
+				s.AdoptedAt = time.Time{}
+			}
 		}
 	}
 	for i := range s.Dropped {
 		d := &s.Dropped[i]
-		if epoch || reset && s.ObservedAt.Sub(d.ReplacedAt) < seconds(longest) {
+		previous := cacheDeadlines(d.ReplacedAt, d.ReplacedAt, d.DNSKEY.Hdr.Ttl, max(d.MaxTTL, s.MaxTTL), max(d.DSTTL, ttl))
+		if epoch || reset && s.ObservedAt.Before(latest(previous.data, previous.ds)) {
 			d.ReplacedAt = time.Time{}
 		}
 		if stale {
 			d.GoneAt = time.Time{}
 		}
 	}
-	s.DSTTL, s.ObservedAt, s.Epoch = ttl, now, o.Epoch
+	s.ObservedAt, s.Epoch = now, o.Epoch
 	return s, false
 }
 

@@ -253,15 +253,27 @@ type, or one that names a key which is not a key-signing key, confirms nothing
 and holds back every withdrawal until the parent has dropped it. `Wait` tells
 what is missing. Pass its `Until` as `Config.NextChange` to have `RefreshAt`
 include it. `Advance` and `Exposure` return `ErrConfig` for a negative `Timing`.
-`Timing.MaxTTL` is the largest TTL of the zone's data. The DNSKEY TTL is read
-from the keys, and every wait for cached answers takes the larger of the two.
+
+Each publication has one `AppliedAt`, the first observation that every server
+publishes that step. A phase change alone keeps that time. A key set can stay
+cached for the DNSKEY TTL from the keys. When old data or signatures matter,
+the wait from `AppliedAt` covers the larger of that TTL and `Timing.MaxTTL`,
+including negative answers. A DS withdrawal waits from confirmation by all
+parent servers for the largest configured or observed DS TTL.
+
+Report TTL increases before serving longer-lived answers. Lowering a TTL
+cannot shorten a wait already in progress. The next step still has to cover
+the longest-lived answers served by the previous one. Store the result of
+every `Advance`, even when `Step` stays the same.
 
 Set `Observation.Now` to the time at which the answers were collected.
 Observations may arrive late, twice and in any order: one that is older than
 the newest can end a confirmation and starts none. Parent answers start a
 confirmation only when every answering server publishes the current step.
 Whenever the observer's clock is corrected, in either direction, increase
-`Observation.Epoch`, which restarts all waits.
+`Observation.Epoch`, which restarts all waits. After a gap longer than every
+cache lifetime, the next observation also restarts outstanding waits. Obtain
+fresh observations from all servers after downtime.
 
 Once no server publishes an older request, the state relies on the parent not
 to return to one. RFC 7344 section 6.2 obliges a parent that follows CDS or
@@ -281,9 +293,8 @@ it assumes that each of them may have signed data, may be missing from cached
 key sets and may have had a DS record. `Takeover.Behind` counts the steps that
 the servers published after the adopted state. Keys that `Drop` removed during
 those steps are no longer on record: keep them out of use yourself until the
-`MisuseUntil` that `Drop` returned. A stored state carries a format number. One
-of another format is refused with `dnssec.ErrFormat`: adopt the zone from the
-zero `State`.
+`MisuseUntil` that `Drop` returned. The only accepted state format
+is version 2. On `dnssec.ErrFormat`, adopt the zone from the zero `State`.
 
 `Adopt` returns `ErrKey` when a server still publishes a key that the state
 records as dropped. Usually that server is behind the step which removed the

@@ -13,7 +13,7 @@ import (
 
 // restore replaces the state by an older one, as from a backup, and adopts what
 // the servers and the parent have. The coordinator also retains the highest issued step.
-func (m *zoneModel) restore(backup State) {
+func (m *whiteBox) restore(backup State) {
 	m.t.Helper()
 	o := Observation{Now: m.clock.Now(), Epoch: m.epoch}
 	var keys []Key
@@ -58,14 +58,14 @@ func (m *zoneModel) restore(backup State) {
 
 // misdate changes recorded times as if the clock had been far ahead and was
 // then corrected.
-func (m *zoneModel) misdate() {
+func (m *whiteBox) misdate() {
 	m.epoch++
 	state := m.state
 	state.Keys = slices.Clone(state.Keys)
 	state.Dropped = slices.Clone(state.Dropped)
-	times := []*time.Time{&state.AppliedAt, &state.ConfirmedAt, &state.ObservedAt, &state.ParentAt, &state.CleanAt, &state.AdoptedUntil}
+	times := []*time.Time{&state.AppliedAt, &state.ConfirmedAt, &state.ObservedAt, &state.ParentAt, &state.CleanAt, &state.AdoptedAt}
 	for i := range state.Keys {
-		times = append(times, &state.Keys[i].HeldFrom, &state.Keys[i].PresentAt, &state.Keys[i].AbsentAt)
+		times = append(times, &state.Keys[i].PresentAt, &state.Keys[i].AbsentAt)
 	}
 	for i := range state.Dropped {
 		times = append(times, &state.Dropped[i].ReplacedAt, &state.Dropped[i].GoneAt)
@@ -80,7 +80,7 @@ func (m *zoneModel) misdate() {
 
 // Every operation can follow every other one at any moment. Answers validate
 // except during the reported times, and the zone always settles.
-func TestStateHistory(t *testing.T) {
+func TestWhiteBoxStateHistory(t *testing.T) {
 	const (
 		change = iota
 		replaceData
@@ -97,7 +97,7 @@ func TestStateHistory(t *testing.T) {
 	var done [operations]atomic.Bool
 	run := func(t *testing.T, seed uint64) {
 		t.Helper()
-		m := newZoneModel(t, seed, modelTiming())
+		m := newWhiteBox(t, seed, modelTiming())
 		m.drops.central = m.random.IntN(2) == 0
 		m.silent = 2 * m.random.IntN(3)
 		pick := func() []Key {
@@ -219,7 +219,7 @@ func TestStateHistory(t *testing.T) {
 		m.forget()
 	}
 	t.Run("random", func(t *testing.T) {
-		modelRuns(t, 60, run)
+		modelRuns(t, 0, 60, run)
 		for i := range done {
 			if !done[i].Load() {
 				t.Fatal("untested operation", i)
@@ -274,7 +274,7 @@ func TestAdopt(t *testing.T) {
 		if err != nil || state.Step != 13 || state.Phase != Stable {
 			t.Fatal(tc.name, state.Phase, err)
 		}
-		if requested, dsErr := state.ParentDS(0); dsErr != nil || len(requested) != tc.requested || !state.Keys[0].HeldFrom.IsZero() || !state.Keys[0].PresentAt.IsZero() {
+		if requested, dsErr := state.ParentDS(0); dsErr != nil || len(requested) != tc.requested || !state.Keys[0].PresentAt.IsZero() {
 			t.Error(tc.name, requested, dsErr)
 		}
 		// The standby key can have signed data that is still cached.
@@ -295,7 +295,7 @@ func TestAdopt(t *testing.T) {
 			t.Error(tc.name, wait)
 		}
 		later := Observation{Now: now.Add(2 * time.Hour), Applied: 13}
-		if state, wait = advanceState(t, state, later, timing); wait.For != WaitParent || state.Keys[1].Cached != CachedAll || state.Keys[2].Cached != CachedNone {
+		if state, wait = advanceState(t, state, later, timing); wait.For != WaitParent || state.Keys[1].cached(later.Now, state.deadlines()) != CachedAll || state.Keys[2].cached(later.Now, state.deadlines()) != CachedNone {
 			t.Error(tc.name, wait, state.Keys)
 		}
 		if next, err = state.Change(keys[:2]); err != nil || next.Phase == Stable || len(next.Keys) != 3 {
@@ -331,7 +331,7 @@ func TestAdoptWithdrawnDelegation(t *testing.T) {
 	if _, wait := advanceState(t, state, Observation{Now: now.Add(time.Hour), Applied: state.Step}, timing); wait != (Wait{For: WaitCaches, Until: until}) {
 		t.Error("the caches were ignored", wait)
 	}
-	if state, _ = advanceState(t, state, Observation{Now: until, Applied: state.Step}, timing); state.Phase == Introduced || !state.AdoptedUntil.IsZero() {
+	if state, _ = advanceState(t, state, Observation{Now: until, Applied: state.Step}, timing); state.Phase == Introduced || until.Before(state.adoptionDeadline()) {
 		t.Error("the wait did not end", state.Phase)
 	}
 }
@@ -393,7 +393,7 @@ func TestDropKeepsDelegation(t *testing.T) {
 // changeParent edits one server independently. The parent may revoke its
 // delegation, restore a previous key or add an unusable DS. It must preserve
 // validation of answers already in circulation.
-func (m *zoneModel) changeParent() {
+func (m *whiteBox) changeParent() {
 	m.t.Helper()
 	i := m.random.IntN(len(m.parents))
 	n := &m.parents[i]
@@ -428,8 +428,8 @@ func (m *zoneModel) changeParent() {
 
 // One known parent can undo a previous confirmation even in a Drop that
 // replaces only a data signer.
-func TestDropRefutesDisable(t *testing.T) {
-	m := newZoneModel(t, 1, modelTiming())
+func TestWhiteBoxDropRefutesDisable(t *testing.T) {
+	m := newWhiteBox(t, 1, modelTiming())
 	ksk, zsk := m.key(dns.ED25519, KeySigning), m.key(dns.ED25519, ZoneSigning)
 	m.change(ksk, zsk)
 	m.settle()
@@ -457,8 +457,8 @@ func TestDropRefutesDisable(t *testing.T) {
 	}
 }
 
-func TestStateModelDetectsIgnoredContraryObservation(t *testing.T) {
-	m := newZoneModel(t, 2, modelTiming())
+func TestWhiteBoxStateDetectsIgnoredContraryObservation(t *testing.T) {
+	m := newWhiteBox(t, 2, modelTiming())
 	first, second := m.key(dns.ED25519, Combined), m.key(dns.ED25519, Combined)
 	both := []dns.DS{*first.DNSKEY.ToDS(dns.SHA256), *second.DNSKEY.ToDS(dns.SHA256)}
 	o := Observation{Now: m.clock.Now(), Parent: heldBy(both, both)}
@@ -474,12 +474,12 @@ func TestStateModelDetectsIgnoredContraryObservation(t *testing.T) {
 	m.clock.Advance(modelMaxTTL * time.Second / 2)
 	o.Now = m.clock.Now()
 	state, _ = advanceState(t, state, o, m.timing)
-	if state.Keys[1].HeldFrom.IsZero() {
+	if !state.confirmed(state.Keys[1].PresentAt) {
 		t.Fatal("missing baseline")
 	}
 	partial := Observation{Now: o.Now.Add(modelTick), Applied: state.Step, Parent: append(heldBy(both), ParentServer{})}
 	unchanged, _ := advanceState(t, state, partial, m.timing)
-	if unchanged.ParentAt != state.ParentAt || unchanged.Keys[1].PresentAt != state.Keys[1].PresentAt || unchanged.Keys[1].HeldFrom != state.Keys[1].HeldFrom {
+	if unchanged.ParentAt != state.ParentAt || unchanged.Keys[1].PresentAt != state.Keys[1].PresentAt {
 		t.Fatal("missing answer changed evidence for the backup key")
 	}
 	c := []Compromise{{Key: first.DNSKEY}}
@@ -498,13 +498,13 @@ func TestStateModelDetectsIgnoredContraryObservation(t *testing.T) {
 	}
 	o.Parent = append(heldBy(both[:1]), ParentServer{})
 	next, e, err := state.Drop(c, o, m.timing)
-	if err != nil || e.Parent != ParentFirst || !e.FailUntil.After(o.Now) || !next.Keys[0].HeldFrom.IsZero() {
+	if err != nil || e.Parent != ParentFirst || !e.FailUntil.After(o.Now) || next.confirmed(next.Keys[0].PresentAt) {
 		t.Fatal(e, err)
 	}
 	refuted, _ := advanceState(t, state, o, m.timing)
 	o.Parent = heldBy(both, both)
 	refuted, _ = advanceState(t, refuted, o, m.timing)
-	if !refuted.Keys[1].HeldFrom.IsZero() {
+	if refuted.confirmed(refuted.Keys[1].PresentAt) {
 		t.Fatal("skipped renewed cache wait")
 	}
 	o.Now, o.Parent = o.Now.Add((modelDSTTL+1)*time.Second), nil
@@ -514,8 +514,8 @@ func TestStateModelDetectsIgnoredContraryObservation(t *testing.T) {
 	}
 }
 
-func TestStateUnverifiableDelegation(t *testing.T) {
-	m := newZoneModel(t, 3, modelTiming())
+func TestWhiteBoxStateUnverifiableDelegation(t *testing.T) {
+	m := newWhiteBox(t, 3, modelTiming())
 	ksk, zsk, spare := m.key(dns.ED25519, KeySigning), m.key(dns.ED25519, ZoneSigning), m.key(dns.ED25519, KeySigning)
 	spare.Role = Standby
 	ds := *ksk.DNSKEY.ToDS(dns.SHA256)
@@ -528,7 +528,7 @@ func TestStateUnverifiableDelegation(t *testing.T) {
 	}
 	o.Applied = state.Step
 	state, wait := advanceState(t, state, o, m.timing)
-	if wait.For != WaitParent || !state.ConfirmedAt.IsZero() || !state.Keys[0].PresentAt.IsZero() || !state.Keys[0].Anchored {
+	if wait.For != WaitParent || !state.ConfirmedAt.IsZero() || !state.Keys[0].PresentAt.IsZero() || !state.anchored(state.Keys[0]) {
 		t.Fatal(wait)
 	}
 	for _, bad := range []Key{zsk, spare} {
@@ -539,7 +539,7 @@ func TestStateUnverifiableDelegation(t *testing.T) {
 			t.Fatal(adoptErr)
 		}
 		m.adopt(adopted)
-		if len(m.signals[adopted.Step]) != 2 || len(m.parentDS[adopted.Step]) != 1 || !adopted.Unverified {
+		if len(m.signals[adopted.Step]) != 2 || len(m.parentDS[adopted.Step]) != 1 || !adopted.unverified() {
 			t.Fatal("unusable DS published")
 		}
 		c := m.compromise(bad.DNSKEY, bad.Role != Standby)
@@ -569,14 +569,14 @@ func TestStateUnverifiableDelegation(t *testing.T) {
 		}
 		clean.Now = clean.Now.Add(modelDSTTL * time.Second)
 		dropped, _ = advanceState(t, dropped, clean, m.timing)
-		if dropped.Unverified || dropped.ConfirmedAt.IsZero() {
+		if dropped.unverified() || dropped.ConfirmedAt.IsZero() {
 			t.Fatal("never confirmed clean set")
 		}
 	}
 }
 
-func TestStateObservedSecondDelegation(t *testing.T) {
-	m := newZoneModel(t, 4, modelTiming())
+func TestWhiteBoxStateObservedSecondDelegation(t *testing.T) {
+	m := newWhiteBox(t, 4, modelTiming())
 	a, b := m.key(dns.ED25519, Combined), m.key(dns.ED25519, Combined)
 	ds := []dns.DS{*a.DNSKEY.ToDS(dns.SHA256), *b.DNSKEY.ToDS(dns.SHA256)}
 	o := Observation{Now: m.clock.Now(), Parent: heldBy(ds[:1])}
@@ -588,13 +588,13 @@ func TestStateObservedSecondDelegation(t *testing.T) {
 	o.Applied, o.Parent = state.Step, heldBy(ds)
 	next, wait := advanceState(t, state, o, m.timing)
 	m.adopt(next)
-	if wait.For != WaitParent || !next.Keys[1].Anchored || next.Step != state.Step {
+	if wait.For != WaitParent || !next.anchored(next.Keys[1]) || next.Step != state.Step {
 		t.Fatal(wait)
 	}
 }
 
-func TestStateTiming(t *testing.T) {
-	m := newZoneModel(t, 5, modelTiming())
+func TestWhiteBoxStateTiming(t *testing.T) {
+	m := newWhiteBox(t, 5, modelTiming())
 	key := m.key(dns.ED25519, Combined)
 	m.change(key)
 	o := Observation{Now: m.clock.Now(), Parent: heldBy(nil)}
@@ -616,8 +616,8 @@ func TestStateTiming(t *testing.T) {
 	}
 }
 
-func TestDropOutOfOrder(t *testing.T) {
-	m := newZoneModel(t, 2556, modelTiming())
+func TestWhiteBoxDropOutOfOrder(t *testing.T) {
+	m := newWhiteBox(t, 2556, modelTiming())
 	old := m.key(dns.ED25519, Combined)
 	m.change(old)
 	m.settle()
@@ -631,8 +631,8 @@ func TestDropOutOfOrder(t *testing.T) {
 
 // An explicit successor can also replace the only signer of a previously
 // undelegated algorithm while its new key-signing key is being introduced.
-func TestDropSuccessorBeforeDelegation(t *testing.T) {
-	m := newZoneModel(t, 94730, modelTiming())
+func TestWhiteBoxDropSuccessorBeforeDelegation(t *testing.T) {
+	m := newWhiteBox(t, 94730, modelTiming())
 	first := m.key(dns.ECDSAP256SHA256, Combined)
 	zsk := m.key(dns.ED25519, ZoneSigning)
 	keys := []Key{first, m.key(dns.ED25519, KeySigning), zsk}
@@ -655,8 +655,8 @@ func TestDropSuccessorBeforeDelegation(t *testing.T) {
 }
 
 // A denial during a live request cannot prove withdrawal after Disable.
-func TestDropPendingRequestAfterDisable(t *testing.T) {
-	m := newZoneModel(t, 83516, modelTiming())
+func TestWhiteBoxDropPendingRequestAfterDisable(t *testing.T) {
+	m := newWhiteBox(t, 83516, modelTiming())
 	key := m.key(dns.ED25519, Combined)
 	m.change(key)
 	for range 100 {
@@ -684,8 +684,8 @@ func TestDropPendingRequestAfterDisable(t *testing.T) {
 
 // A successor newly requested at the parent can have a DS before any cache
 // has its DNSKEY. A retiring signer cannot back the new request.
-func TestDropDuringParentReplacement(t *testing.T) {
-	m := newZoneModel(t, 876, modelTiming())
+func TestWhiteBoxDropDuringParentReplacement(t *testing.T) {
+	m := newWhiteBox(t, 876, modelTiming())
 	old, target := m.key(dns.ED25519, Combined), m.key(dns.ED25519, KeySigning)
 	m.change(old)
 	m.settle()
@@ -711,8 +711,8 @@ func TestDropDuringParentReplacement(t *testing.T) {
 // A new clock epoch starts the wait for caches again, and answers of only
 // some parent servers neither shorten the wait nor renew evidence that has
 // become too old.
-func TestStateEpochRestartsWaits(t *testing.T) {
-	m := newZoneModel(t, 1380, modelTiming())
+func TestWhiteBoxStateEpochRestartsWaits(t *testing.T) {
+	m := newWhiteBox(t, 1380, modelTiming())
 	m.change(m.key(dns.ED25519, Combined))
 	m.settle()
 	m.adopt(m.state.Disable())
@@ -744,13 +744,13 @@ func TestStateEpochRestartsWaits(t *testing.T) {
 	}
 }
 
-func TestDropUnknownDoesNotDelegate(t *testing.T) {
-	m := newZoneModel(t, 14181, modelTiming())
+func TestWhiteBoxDropUnknownDoesNotDelegate(t *testing.T) {
+	m := newWhiteBox(t, 14181, modelTiming())
 	ksk, zsk := m.key(dns.ED25519, KeySigning), m.key(dns.ED25519, ZoneSigning)
 	m.change(ksk, zsk)
 	o := Observation{Now: m.clock.Now(), Applied: m.state.Step, Parent: append(heldBy(nil), ParentServer{})}
 	s, _ := advanceState(t, m.state, o, m.timing)
-	if s.Keys[0].Anchored || s.Keys[1].Anchored || !s.Keys[1].AbsentAt.IsZero() {
+	if s.anchored(s.Keys[0]) || s.anchored(s.Keys[1]) || !s.Keys[1].AbsentAt.IsZero() {
 		t.Fatal("a missing answer created delegation evidence")
 	}
 	next, e, err := s.Drop([]Compromise{m.compromise(zsk.DNSKEY, true)}, o, m.timing)
@@ -762,8 +762,8 @@ func TestDropUnknownDoesNotDelegate(t *testing.T) {
 // Disable can be interrupted after the parent's caches have expired but
 // before all answering servers have applied it. Re-enabling can immediately
 // revive the request while the dropped data signer's answers are cached.
-func TestDropDuringSuspendedRequest(t *testing.T) {
-	m := newZoneModel(t, 11132, modelTiming())
+func TestWhiteBoxDropDuringSuspendedRequest(t *testing.T) {
+	m := newWhiteBox(t, 11132, modelTiming())
 	ksk, zsk := m.key(dns.ED25519, KeySigning), m.key(dns.ED25519, ZoneSigning)
 	m.change(ksk, zsk)
 	m.settle()
@@ -777,8 +777,8 @@ func TestDropDuringSuspendedRequest(t *testing.T) {
 	}
 }
 
-func TestStateModelDetectsUnknownAsAgreement(t *testing.T) {
-	m := newZoneModel(t, 6, modelTiming())
+func TestWhiteBoxStateDetectsUnknownAsAgreement(t *testing.T) {
+	m := newWhiteBox(t, 6, modelTiming())
 	m.change(m.key(dns.ED25519, Combined))
 	m.settle()
 	m.adopt(m.state.Disable())

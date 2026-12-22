@@ -12,9 +12,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-// dropModel is an attacker who recorded every signed key set and DS RRset, holds
+// whiteBoxDrops is an attacker who recorded every signed key set and DS RRset, holds
 // the private part of each dropped key and can intercept any query.
-type dropModel struct {
+type whiteBoxDrops struct {
 	keys []dns.DNSKEY
 	// keySets holds when the last signature over the key set of a step expires.
 	keySets     map[uint64]time.Time
@@ -25,12 +25,12 @@ type dropModel struct {
 	central bool
 }
 
-func (d *dropModel) report(e Exposure) {
+func (d *whiteBoxDrops) report(e Exposure) {
 	d.limit.FailUntil = latest(d.limit.FailUntil, e.FailUntil)
 	d.limit.MisuseUntil = latest(d.limit.MisuseUntil, e.MisuseUntil)
 }
 
-func (m *zoneModel) attack(now time.Time) {
+func (m *whiteBox) attack(now time.Time) {
 	d := &m.drops
 	if d.central {
 		d.keySets[m.state.Step] = now.Add(modelKeySets)
@@ -51,7 +51,7 @@ func (m *zoneModel) attack(now time.Time) {
 	}
 }
 
-func (m *zoneModel) forges(stolen *dns.DNSKEY) bool {
+func (m *whiteBox) forges(stolen *dns.DNSKEY) bool {
 	for _, delegation := range m.drops.delegations {
 		trusted := func(key *dns.DNSKEY) bool {
 			return slices.ContainsFunc(delegation.records, func(ds dns.DS) bool { return identifies(&ds, key) })
@@ -71,7 +71,7 @@ func (m *zoneModel) forges(stolen *dns.DNSKEY) bool {
 }
 
 // compromise prepares a successor of the same kind if one is wanted.
-func (m *zoneModel) compromise(key dns.DNSKEY, successor bool) Compromise {
+func (m *whiteBox) compromise(key dns.DNSKEY, successor bool) Compromise {
 	m.t.Helper()
 	c := Compromise{Key: key}
 	if m.drops.central {
@@ -90,7 +90,7 @@ func (m *zoneModel) compromise(key dns.DNSKEY, successor bool) Compromise {
 	return c
 }
 
-func (m *zoneModel) drop(compromised ...Compromise) (Exposure, error) {
+func (m *whiteBox) drop(compromised ...Compromise) (Exposure, error) {
 	m.t.Helper()
 	if len(m.drops.keys) == 0 && m.gaps != 0 {
 		m.t.Fatal("validation gap before the first drop")
@@ -109,7 +109,7 @@ func (m *zoneModel) drop(compromised ...Compromise) (Exposure, error) {
 }
 
 // forget runs until no dropped key has effects and checks the reported limits.
-func (m *zoneModel) forget() {
+func (m *whiteBox) forget() {
 	m.t.Helper()
 	for range 2000 {
 		if m.state.Phase == Stable && len(m.state.Dropped) == 0 {
@@ -131,15 +131,15 @@ func modelTiming() Timing {
 }
 
 // The reported times are upper bounds that are reached.
-func TestDropLimits(t *testing.T) {
+func TestWhiteBoxDropLimits(t *testing.T) {
 	// Two keys back each other up only after caches have both DS records.
-	split := func(m *zoneModel) []Key {
+	split := func(m *whiteBox) []Key {
 		return []Key{m.key(dns.ED25519, KeySigning), m.key(dns.ED25519, ZoneSigning)}
 	}
 	for _, scenario := range []struct {
 		name   string
-		keys   func(m *zoneModel) []Key
-		during func(m *zoneModel, keys []Key)
+		keys   func(m *whiteBox) []Key
+		during func(m *whiteBox, keys []Key)
 		drop   []int
 		alone  bool
 		parent ParentAction
@@ -150,29 +150,29 @@ func TestDropLimits(t *testing.T) {
 		{name: "zone signing key", keys: split, drop: []int{1}, fails: true},
 		{name: "key signing key", keys: split, drop: []int{0}, parent: ParentFirst, fails: true},
 		{name: "both keys", keys: split, drop: []int{0, 1}, parent: ParentFirst, fails: true},
-		{name: "combined key", keys: func(m *zoneModel) []Key { return []Key{m.key(dns.ED25519, Combined)} }, drop: []int{0}, parent: ParentFirst, fails: true},
-		{name: "one of two key signing keys", keys: func(m *zoneModel) []Key { return append(split(m), m.key(dns.ED25519, KeySigning)) }, drop: []int{0}, alone: true, parent: ParentAlso},
-		{name: "one of two zone signing keys", keys: func(m *zoneModel) []Key { return append(split(m), m.key(dns.ED25519, ZoneSigning)) }, drop: []int{1}, alone: true},
-		{name: "introduced zone signing key", keys: split, during: func(m *zoneModel, keys []Key) {
+		{name: "combined key", keys: func(m *whiteBox) []Key { return []Key{m.key(dns.ED25519, Combined)} }, drop: []int{0}, parent: ParentFirst, fails: true},
+		{name: "one of two key signing keys", keys: func(m *whiteBox) []Key { return append(split(m), m.key(dns.ED25519, KeySigning)) }, drop: []int{0}, alone: true, parent: ParentAlso},
+		{name: "one of two zone signing keys", keys: func(m *whiteBox) []Key { return append(split(m), m.key(dns.ED25519, ZoneSigning)) }, drop: []int{1}, alone: true},
+		{name: "introduced zone signing key", keys: split, during: func(m *whiteBox, keys []Key) {
 			m.change(keys[0], m.key(dns.ED25519, ZoneSigning))
 			m.run(2)
 		}, drop: []int{2}},
-		{name: "replaced zone signing key", keys: split, during: func(m *zoneModel, keys []Key) {
+		{name: "replaced zone signing key", keys: split, during: func(m *whiteBox, keys []Key) {
 			m.change(keys[0], m.key(dns.ED25519, ZoneSigning))
 			m.run(2)
 		}, drop: []int{1}, alone: true, fails: true},
-		{name: "replaced key signing key", keys: split, during: func(m *zoneModel, keys []Key) {
+		{name: "replaced key signing key", keys: split, during: func(m *whiteBox, keys []Key) {
 			m.change(m.key(dns.ED25519, KeySigning), keys[1])
 			m.run(2)
 		}, drop: []int{0}, alone: true, parent: ParentFirst, fails: true},
-		{name: "zone signing key while turning off", keys: split, during: func(m *zoneModel, _ []Key) {
+		{name: "zone signing key while turning off", keys: split, during: func(m *whiteBox, _ []Key) {
 			m.adopt(m.state.Disable())
 		}, drop: []int{1}, fails: true, early: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			failMargin, misuseMargin := time.Hour, time.Hour
 			for seed := range uint64(8) {
-				m := newZoneModel(t, seed, modelTiming())
+				m := newWhiteBox(t, seed, modelTiming())
 				m.drops.central = seed%2 == 1
 				if seed%4 == 2 {
 					m.lagging = 60
@@ -215,12 +215,12 @@ func TestDropLimits(t *testing.T) {
 }
 
 // Any key can be dropped at any moment of any change, repeatedly.
-func TestDropInterruption(t *testing.T) {
+func TestWhiteBoxDropInterruption(t *testing.T) {
 	var phases [4]atomic.Bool
 	var disabling atomic.Bool
-	modelRuns(t, 40, func(t *testing.T, seed uint64) {
+	modelRuns(t, 0, 40, func(t *testing.T, seed uint64) {
 		t.Helper()
-		m := newZoneModel(t, seed, modelTiming())
+		m := newWhiteBox(t, seed, modelTiming())
 		m.drops.central = m.random.IntN(2) == 0
 		pick := func() []Key {
 			algorithm := []uint8{dns.ED25519, dns.ECDSAP256SHA256}[m.random.IntN(2)]
@@ -306,8 +306,8 @@ func TestDropReport(t *testing.T) {
 	timing := Timing{MaxTTL: 7200, DSTTL: 500, KeySetValidity: 6 * time.Hour, DSValidity: 48 * time.Hour}
 	ksk, zsk := testKey(t, KeySigning), testKey(t, ZoneSigning)
 	stable := State{Step: 7, Keys: []StateKey{
-		{DNSKEY: ksk.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Requested: true, Anchored: true, HeldFrom: now},
-		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true, Cached: CachedAll},
+		{DNSKEY: ksk.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Requested: true, Seen: true},
+		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true, Prior: CachedAll},
 	}}
 	nextKSK, nextZSK := testKey(t, KeySigning), testKey(t, ZoneSigning)
 	parent := heldBy([]dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)})
@@ -367,7 +367,7 @@ func TestDropReport(t *testing.T) {
 	}
 	now = now.Add(9000 * time.Second)
 	advance(8, heldBy(replaced), Wait{})
-	if state.Phase != Stable || !state.Keys[1].Anchored {
+	if state.Phase != Stable || !state.anchored(state.Keys[1]) {
 		t.Fatalf("%+v", state)
 	}
 }

@@ -51,7 +51,7 @@ type world struct {
 	parents []worldNode
 	// answered and delegated hold when a server last gave the answers of a
 	// step, and a parent server a DS set.
-	answered  map[uint64]time.Time
+	answered  map[uint64]servedStep
 	delegated map[string]servedDS
 	stolen    []dns.DNSKEY
 	verdicts  map[string]bool
@@ -120,6 +120,10 @@ type worldNode struct {
 	frozen bool
 }
 
+type servedStep struct {
+	last, dataUntil time.Time
+}
+
 type servedDS struct {
 	last    time.Time
 	records []dns.DS
@@ -141,7 +145,7 @@ func newWorld(t *testing.T, seed uint64, cfg worldConfig) *world {
 		t: t, rng: rand.New(rand.NewPCG(seed, 7)), cfg: cfg,
 		now:   time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC),
 		steps: map[uint64]publication{0: {identity: "unsigned"}}, servers: make([]worldNode, 3), parents: make([]worldNode, 2),
-		answered: make(map[uint64]time.Time), delegated: make(map[string]servedDS), verdicts: make(map[string]bool),
+		answered: make(map[uint64]servedStep), delegated: make(map[string]servedDS), verdicts: make(map[string]bool),
 		handles: make(map[string]crypto.Signer), lag: 3, skews: []time.Duration{0},
 	}
 	w.save(State{})
@@ -276,7 +280,12 @@ func (w *world) tick() {
 		if !w.manual {
 			w.sync(n, func() { n.step = w.head })
 		}
-		w.answered[n.step] = w.now
+		answer := w.answered[n.step]
+		answer.last = w.now
+		if until := w.now.Add(ttl(w.cfg.dataTTL)); until.After(answer.dataUntil) {
+			answer.dataUntil = until
+		}
+		w.answered[n.step] = answer
 	}
 	for i := range w.parents {
 		n := &w.parents[i]
@@ -455,9 +464,9 @@ func (w *world) forges(key *dns.DNSKEY) bool {
 		if trusted(key) {
 			return true
 		}
-		for step, last := range w.answered {
+		for step, answer := range w.answered {
 			set := w.steps[step].keys
-			if within(last, max(w.cfg.keySets, ttl(w.cfg.keyTTL)), w.now) &&
+			if within(answer.last, max(w.cfg.keySets, ttl(w.cfg.keyTTL)), w.now) &&
 				slices.ContainsFunc(set, func(k Key) bool { return k.DNSKEY.PublicKey == key.PublicKey }) &&
 				slices.ContainsFunc(set, func(k Key) bool { return signsKeys(k.Role) && trusted(&k.DNSKEY) }) {
 				return true
@@ -480,17 +489,17 @@ func (w *world) judge() {
 		if len(served.records) == 0 || !within(served.last, ttl(w.cfg.dsTTL), w.now) {
 			continue
 		}
-		for published, keysAt := range w.answered {
-			lifetime := w.cfg.keyTTL
+		for published, answer := range w.answered {
+			until := answer.last.Add(ttl(w.cfg.keyTTL))
 			if len(w.steps[published].keys) == 0 {
 				// The denial of the key set has the TTL of ordinary data.
-				lifetime = w.cfg.dataTTL
+				until = answer.dataUntil
 			}
-			if !within(keysAt, ttl(lifetime), w.now) {
+			if !w.now.Before(until) {
 				continue
 			}
-			for signed, dataAt := range w.answered {
-				if !within(dataAt, ttl(w.cfg.dataTTL), w.now) || w.validates(id, served.records, published, signed) {
+			for signed, data := range w.answered {
+				if !w.now.Before(data.dataUntil) || w.validates(id, served.records, published, signed) {
 					continue
 				}
 				if !clock.Before(exposure.FailUntil) {
