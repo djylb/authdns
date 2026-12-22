@@ -51,26 +51,54 @@ func (e *extensions) cookieReply(j *CookieJar, client Client, now time.Time) int
 		return dns.RcodeServerFailure
 	}
 	stamp := uint32(now.Unix())
+	verified := client.Transport.IsStream() || validCookie(*keys, data, addr, stamp)
 	prefix := make([]byte, 12, 24)
 	copy(prefix, data[:8])
 	prefix[8] = 1
 	prefix = binary.BigEndian.AppendUint32(prefix, stamp)
 	prefix = append(prefix, cookieMAC((*keys)[0], prefix, addr)...)
 	e.cookie = &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: hex.EncodeToString(prefix)}
-	if len(data) == 8 || client.Transport.IsStream() {
+	if len(data) == 8 || verified {
 		return dns.RcodeSuccess
 	}
-	if len(data) == 24 && data[8] == 1 {
-		age := int32(stamp - binary.BigEndian.Uint32(data[12:16]))
-		if age >= -300 && age <= 3600 {
-			valid := 0
-			for _, key := range *keys {
-				valid |= subtle.ConstantTimeCompare(data[16:], cookieMAC(key, data[:16], addr))
-			}
-			if valid == 1 {
-				return dns.RcodeSuccess
-			}
+	return dns.RcodeBadCookie
+}
+
+// validCookie checks a complete client and server cookie.
+func validCookie(keys [][16]byte, data []byte, addr netip.Addr, stamp uint32) bool {
+	if len(data) != 24 || data[8] != 1 {
+		return false
+	}
+	if age := int32(stamp - binary.BigEndian.Uint32(data[12:16])); age < -300 || age > 3600 {
+		return false
+	}
+	valid := 0
+	for _, key := range keys {
+		valid |= subtle.ConstantTimeCompare(data[16:], cookieMAC(key, data[:16], addr))
+	}
+	return valid == 1
+}
+
+// verifies reports whether a datagram carries a cookie that this jar issued to
+// its source address.
+func (j *CookieJar) verifies(packet []byte, address netip.Addr, now time.Time) bool {
+	if j == nil {
+		return false
+	}
+	keys := j.active.Load()
+	message := new(dns.Msg)
+	if keys == nil || !address.IsValid() || message.Unpack(packet) != nil {
+		return false
+	}
+	opt := message.IsEdns0()
+	if opt == nil {
+		return false
+	}
+	for _, option := range opt.Option {
+		if cookie, ok := option.(*dns.EDNS0_COOKIE); ok {
+			data, err := hex.DecodeString(cookie.Cookie)
+			return err == nil && validCookie(*keys, data, address.WithZone(""), uint32(now.Unix()))
 		}
 	}
-	return dns.RcodeBadCookie
+	return false
 }

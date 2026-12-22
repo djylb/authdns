@@ -151,8 +151,8 @@ For DNS secondaries, serve `TransferView` through `transfer.Config.Current`,
 install the handler in `NetworkOptions.Transfers` and call `Server.Notify`
 after a change. A server created with `New` offers the zones compiled with
 `ZoneConfig.Transfer` and keeps a bounded IXFR history in memory. Advance the
-SOA serial whenever the records change. Otherwise the publication fails with
-`transfer.ErrSerial`. A dynamic RRset needs a static default of
+SOA serial whenever the records or the signing keys change. Otherwise the
+publication fails with `transfer.ErrSerial`. A dynamic RRset needs a static default of
 the same name and type. Secondaries receive that default. Capture a single
 immutable view with `Config.Capture` to keep dynamic answers consistent
 through a CNAME chain.
@@ -163,13 +163,19 @@ to keep (default 64). Cold starts and readers behind the retained window use
 the checkpoint. After a checkpoint load, a missing IXFR base triggers AXFR.
 Keep an independent audit archive if you need a permanent history.
 
-Bind `Secondary.Notify` to `transfer.Config.OnNotify` to acknowledge promptly
-and share one refresh per zone with `Secondary.Run`. An expired lease stops
-answers. An unchanged IXFR response can renew the lease while the signatures
-remain valid. Changed signatures require a new serial. Cancel the service
-context and use `WaitRefresh` before closing the store. Set `transfer.Limits`
-on both the handler and the fetcher for concurrent operations, message and
-transfer sizes, record count and duration. For catalog consumers, persist
+Run `Secondary.Run` for every secondary zone and bind `Secondary.Notify` to
+`transfer.Config.OnNotify`. A notification is acknowledged at once and wakes
+the running service, which refreshes the zone. If an incremental transfer
+cannot be used, the fetcher requests the full zone once. An unchanged IXFR
+response can renew the lease while the signatures remain valid. Changed
+signatures require a new serial. An expired lease stops answers. The next
+refresh then takes the full zone with any serial, for example from a primary
+that was restored from a backup. Cancel the service context and use
+`WaitRefresh` before closing the store.
+
+Set `transfer.Limits` on the handler and `transfer.FetchLimits` on the fetcher
+for concurrent operations, transfer size, record count and duration. An
+incremental answer is never larger than the full zone. For catalog consumers, persist
 `Consumer.Checkpoint()` with the corresponding catalog snapshots. Use
 `catalogzone.Restore` to resume pending ownership changes.
 
@@ -182,6 +188,10 @@ and publish it like any zone, or pass it to `Commit` on a transactional
 server, which stores and replicates it. Publish a normal zone or remove the
 origin to end it. `Server.Zones` lists refused names with the zones.
 
+If the enclosing zone is signed, keep a delegation (NS) at the refused name.
+Resolvers may otherwise answer for it from cached denial records or a cached
+wildcard of the enclosing zone, without asking this server.
+
 ### Authenticate updates
 
 Install the result of `NewUpdateHandler` in `NetworkOptions.Updates`. It
@@ -191,6 +201,12 @@ bind a key, source prefix and zone to a name, with `Below` for its whole
 subtree. With `Open`, pass `Server.CommitUpdate` as the commit. With `New`,
 apply the request to your own records with `UpdateRequest.Check` and `Apply`.
 [The memory example](memory_example_test.go) shows both updates and transfers.
+
+Updates and notifications run beside the queries in slots of their own. Each
+has `NetworkOptions.ServiceTimeout` to finish, 5 seconds by default. A handler
+that acts on the source address can require `Client.Verified`, which is true on
+streams and for a UDP packet with a valid cookie. Clients such as `nsupdate -v`
+use TCP. An update without a net effect changes neither records nor serial.
 
 Each `tsig.Key` fixes one algorithm. Secrets shorter than 32 octets need
 `AllowShort`. Use `PublicKeys` for SIG(0) and choose key names that differ
@@ -212,9 +228,18 @@ increments skip zero on wraparound.
 or a return to unsigned answers without a validation gap. Start with `Change`
 or `Disable`. After each new `Step`, store the state, give every answering
 server the result of `SignerKeys` and `Signals`, and bring the parent to
-`ParentDS`. Call `Advance` with the lowest step that all servers publish and
-the DS records of each parent server. `Wait` tells what is missing. Pass its
-`Until` as `Config.NextChange` to have `RefreshAt` include it.
+`ParentDS`. Call `Advance` with the lowest and the highest step that the servers
+publish and the DS records of each parent server. Mark a parent server that did
+not answer as unknown. `Wait` tells what is missing. Pass its `Until` as
+`Config.NextChange` to have `RefreshAt` include it.
+
+If secondaries transfer the zone, publish each step with a new SOA serial. A
+secondary publishes the step once it serves that serial.
+
+Use `State.Adopt` with the published keys and the DS records at the parent to
+take over a zone that is already signed, or after restoring a state from a
+backup. `Advance` answers `WaitAdopt` and `Drop` returns `ErrOutdated` when a
+server publishes a later step than the state.
 
 If somebody else may hold a key, call `State.Drop` in any phase. The key stops
 signing and leaves the key set in the next step, and its successor takes over
@@ -232,8 +257,11 @@ POST `/v1/signing/{origin}`. A POST contains one of these, with public keys only
 - `disable` set to true
 - `drop` with the `dnskey` of each compromised key and its `successor`, best
   together with an `observation`
-- `observation` alone, with the lowest `applied` step and the DS records that
-  each `parent` server holds, to advance the change
+- `adopt` with all published keys and their present roles, including `standby`,
+  together with an `observation`
+- `observation` alone to advance the change: the lowest step as `applied`, the
+  highest as `latest`, and for each `parent` server its `ds` records and whether
+  they are `known`
 
 The answer shows the step, the keys, the DS records for the parent and, where
 they apply, the wait and the exposure. `SigningOptions.Changed` tells your
@@ -244,7 +272,8 @@ in `DatabaseOptions.Policy` and open the private keys there. Publish the step wi
 To keep the key-signing key off the answering servers, call `SignKeySet`
 where it is held and pass the records as `Config.SignedKeys`. The servers then
 hold only zone-signing keys. Deliver a renewed set before the `RefreshAt` of
-the old one. When a set expires, its key records are answered with SERVFAIL.
+the old one. When a set expires, the whole zone is answered with SERVFAIL, so
+a server that was cut off for longer cannot hold up a key change.
 
 ### Keep signatures fresh
 
@@ -289,23 +318,34 @@ ones share a common bucket. Every second query over a limit gets an empty
 truncated response, so that resolvers can retry over TCP. Change this with
 `Slip`. `Stats().Limited` counts by the limit that was exceeded.
 
+`Limits` also bounds open TCP connections and running services, which are
+updates, notifications and transfers, in total and for each source prefix. Set
+`Connections`, `ConnectionsPerPrefix`, `Services` and `ServicesPerPrefix`.
+
 ### Keep answering without health evidence
 
 By default a selection returns no address when all targets are down or their
 evidence has expired. Set `smart.Config.AllowUnhealthy` to return the
 addresses that still qualify by eligibility, weight and publication deadline.
 IPv4 and IPv6 are judged separately. `Answer.Basis` names the evidence used:
-healthy, last-good, unverified or unhealthy. `Explain` adds the finding for
-each node.
+healthy, last-good, unverified or unhealthy. Every finding, good or bad,
+expires at `FreshUntil`; after that the target has no evidence and is not
+considered down. A server that has not received a health image yet is in the
+same state. `Explain` gives the evidence level and the reason for each node that
+was not returned.
 
 ### Follow an alias target
 
 `flatten.Cache` resolves an apex alias outside the query path. Set `MaxStale`
-to keep the former addresses while the target cannot be looked up. Such results
-are marked `Stale` in `Snapshot`, and `RefreshedAt` tells their age. When the
+to keep the former addresses while the target cannot be looked up. IPv4 and IPv6
+are refreshed separately: each has its own `RefreshedAt`, deadlines, `State` and
+`Err`, and one can fail without holding back the other. Results past their
+expiry are marked `Stale`. Default records use `DefaultTTL`, so `Changed` is set
+only when addresses or states differ. When the
 target answers that it has no address of a family, the family has the state
 `Negative` and `Resolve` returns `flatten.ErrNegative`. Withdraw the record type
 in the zone, or serve its published default from a wrapping resolver.
+`Unavailable` is no reason to withdraw a type.
 
 ### Accept address updates over HTTP
 
@@ -327,6 +367,8 @@ A malformed name or address only affects its own line.
   ignored.
 - Set `ParameterCredentials` for clients that can only send `username` and
   `password` in the URL. Keep these query strings out of access logs.
+- `Options.Observe` receives every outcome, including rejected requests with a
+  `RequestError` that names the reason. It never contains the secret.
 
 ### Size a routing policy
 

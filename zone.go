@@ -27,6 +27,7 @@ type rrsets map[uint16][]dns.RR
 // at least one apex NS. Signer manages DNSKEY, RRSIG and the denial chain when
 // non-nil. Its CDS and CDNSKEY records, if any, replace those in Records.
 // ValidUntil is an optional hard lease deadline for the entire publication.
+// Key records that were signed elsewhere set one too, by their expiration.
 type ZoneConfig struct {
 	ValidUntil time.Time
 	Signer     dnssec.ZoneSigner
@@ -46,6 +47,10 @@ type ZoneConfig struct {
 	// over an enclosing zone, its wildcards and its delegations, but a zone with
 	// a more specific origin still answers. Records of an enclosing zone below
 	// Origin stay part of that zone's transfers and denial chain.
+	//
+	// If the enclosing zone is signed, keep a delegation (NS) for Origin in it.
+	// Otherwise its denial records or wildcards also cover Origin, and a resolver
+	// that uses them for other names (RFC 8198) can answer without asking here.
 	Refused bool
 }
 
@@ -95,7 +100,9 @@ func Compile(config ZoneConfig) (*Zone, error) {
 		return nil, ErrZone
 	}
 	if z.signer != nil {
-		z.refresh, _ = z.signer.KeyLifetime()
+		var until time.Time
+		z.refresh, until = z.signer.KeyLifetime()
+		z.validUntil = earliest(z.validUntil, until)
 	}
 	if config.Transfer {
 		if err = z.exportImage(); err != nil {

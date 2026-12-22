@@ -25,8 +25,23 @@ type transferError string
 
 func (e transferError) Error() string { return string(e) }
 
-// Is groups configuration failures under authdns.ErrConfig.
-func (e transferError) Is(target error) bool { return e == ErrConfig && target == configerr.ErrInvalid }
+// Is groups configuration failures under authdns.ErrConfig and unusable responses
+// under ErrResponse.
+func (e transferError) Is(target error) bool {
+	return e == ErrConfig && target == configerr.ErrInvalid || (e == ErrBase || e == ErrAuthentication) && target == ErrResponse
+}
+
+// RcodeError is a request that the peer refused with a DNS response code. It
+// matches ErrResponse.
+type RcodeError int
+
+// Error names the response code.
+func (e RcodeError) Error() string { return "transfer: peer answered " + dns.RcodeToString[int(e)] }
+
+// Is groups refusals under ErrResponse.
+func (e RcodeError) Is(target error) bool { return target == ErrResponse }
+
+func exceeded(limit string) error { return fmt.Errorf("%w: %s", ErrLimit, limit) }
 
 // Errors returned by configuration, publication and protocol operations.
 const (
@@ -35,6 +50,10 @@ const (
 	ErrSerial   transferError = "transfer: serial did not advance"
 	ErrLimit    transferError = "transfer: resource limit"
 	ErrResponse transferError = "transfer: invalid response"
+	// ErrBase means that an incremental response does not fit the base image.
+	ErrBase transferError = "transfer: response differs from the base image"
+	// ErrAuthentication means that a response is not signed as required.
+	ErrAuthentication transferError = "transfer: response not authenticated"
 )
 
 // Snapshot is an immutable default zone image, including all DNSSEC records when
@@ -281,7 +300,7 @@ func (s *Store) add(next *View, snapshot *Snapshot) error {
 		return ErrSerial
 	}
 	if previous == nil && len(next.zones) >= s.options.MaxZones {
-		return ErrLimit
+		return exceeded("zones")
 	}
 	next.zones[snapshot.origin] = snapshot
 	if previous != nil {
@@ -345,7 +364,7 @@ func difference(before, after *Snapshot) change {
 			delta.bytes += int64(len(key))
 		}
 	}
-	delta.bytes += int64(dns.Len(before.soa) + dns.Len(after.soa))
+	delta.bytes += int64(len(before.soaWire) + len(after.soaWire))
 	return delta
 }
 
@@ -355,6 +374,8 @@ type transferPlan struct {
 	single   bool
 }
 
+// plan selects the smallest form of a transfer: the changes since serial, unless
+// they are larger than the full image.
 func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, bool) {
 	snapshot := v.zones[origin]
 	if snapshot == nil {
@@ -369,8 +390,13 @@ func (v *View) plan(origin string, qtype uint16, serial uint32) (transferPlan, b
 		return plan, true
 	}
 	nextSerial := serial
+	records, bytes := 0, int64(len(snapshot.soaWire))
 	for _, delta := range v.history {
 		if delta.origin == origin && delta.before.Serial == nextSerial {
+			records += 2 + len(delta.deleted) + len(delta.added)
+			if bytes += delta.bytes; records > len(snapshot.body) || bytes > snapshot.bytes {
+				break
+			}
 			plan.deltas = append(plan.deltas, delta)
 			nextSerial = delta.after.Serial
 			if nextSerial == snapshot.Serial() {

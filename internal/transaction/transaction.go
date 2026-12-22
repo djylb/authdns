@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -139,10 +140,10 @@ func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credent
 	case int(sig.MACSize) > size || int(sig.MACSize) < max(10, size/2):
 		return "", Credential{}, Reply(m, dns.RcodeFormatError)
 	default:
-		status := dns.TsigVerifyWithProvider(slices.Clone(raw), Verifier{Secret: key.Secret}, "", false)
+		status := IgnoreSystemClock(dns.TsigVerifyWithProvider(slices.Clone(raw), Verifier{Secret: key.Secret}, "", false))
 		delta := now.Unix() - int64(sig.TimeSigned)
 		switch {
-		case status != nil && !errors.Is(status, dns.ErrTime):
+		case status != nil:
 			code = dns.RcodeBadSig
 		case delta > int64(sig.Fudge) || delta < -int64(sig.Fudge):
 			code = dns.RcodeBadTime
@@ -166,6 +167,45 @@ func Check(m *dns.Msg, raw []byte, keys Keyring, now time.Time) (string, Credent
 	r := Reply(m, dns.RcodeNotAuth)
 	r.Extra = append(r.Extra, t)
 	return name, key, r
+}
+
+// CheckReply compares the TSIG record of a response with the key of the request
+// and the configured clock. It does not verify the MAC.
+func CheckReply(sig *dns.TSIG, key string, credential Credential, now time.Time) error {
+	if sig == nil {
+		return errors.New("unsigned message")
+	}
+	name, err := dnsname.Canonical(sig.Hdr.Name)
+	switch {
+	case sig.Error != 0:
+		return fmt.Errorf("peer reported %s", dns.RcodeToString[int(sig.Error)])
+	case err != nil || name != key || dns.CanonicalName(sig.Algorithm) != credential.Algorithm || int(sig.MACSize) != credential.MACSize():
+		return dns.ErrKeyAlg
+	case sig.Fudge == 0 || sig.Fudge > 300:
+		return dns.ErrTime
+	}
+	if delta := now.Unix() - int64(sig.TimeSigned); delta > int64(sig.Fudge) || delta < -int64(sig.Fudge) {
+		return dns.ErrTime
+	}
+	return nil
+}
+
+// VerifyReply authenticates one message of a response completely. Previous is the
+// MAC that it continues, and intervening holds the unsigned messages since then.
+func VerifyReply(raw []byte, sig *dns.TSIG, key string, credential Credential, now time.Time, previous string, intervening []byte, timers bool) error {
+	if err := CheckReply(sig, key, credential, now); err != nil {
+		return err
+	}
+	return IgnoreSystemClock(dns.TsigVerifyWithProvider(raw, Verifier{Secret: credential.Secret, Intervening: intervening}, previous, timers))
+}
+
+// IgnoreSystemClock drops the time error of the DNS codec, which reads the system
+// clock instead of the configured one and only after it has verified the MAC.
+func IgnoreSystemClock(err error) error {
+	if errors.Is(err, dns.ErrTime) {
+		return nil
+	}
+	return err
 }
 
 // Limit returns the negotiated datagram budget.

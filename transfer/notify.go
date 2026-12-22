@@ -44,8 +44,9 @@ func (t Target) resolve(keys transaction.Keyring) (string, transaction.Credentia
 }
 
 // ExchangeFunc can inject a controlled transport for tests. Its implementation
-// must verify response TSIG exactly as dns.Client.ExchangeContext does; the
-// notifier additionally rejects a response to a signed request that has no TSIG.
+// must verify the MAC of a response exactly as dns.Client.ExchangeContext does.
+// The notifier then checks the key and the time with its own clock, and ignores
+// dns.ErrTime if the response comes with it.
 type ExchangeFunc func(context.Context, *dns.Msg, string) (*dns.Msg, time.Duration, error)
 
 // NotifyOptions configures change notifications.
@@ -110,18 +111,19 @@ func (n *Notifier) Notify(ctx context.Context, snapshot *Snapshot, target Target
 	bounded, cancel := timeshim.WithTimeout(ctx, n.clock, n.timeout)
 	defer cancel()
 	response, _, err := n.exchange(bounded, request, target.Address.String())
-	if err != nil {
+	if err = transaction.IgnoreSystemClock(err); err != nil {
 		return err
 	}
-	if response == nil || !response.Response || response.Id != request.Id || response.Opcode != dns.OpcodeNotify || response.Rcode != dns.RcodeSuccess || len(response.Question) != 1 || response.Question[0].Qtype != request.Question[0].Qtype || response.Question[0].Qclass != request.Question[0].Qclass || !sameName(response.Question[0].Name, snapshot.origin) || !validRecordTypes(response) {
+	if response == nil || !response.Response || response.Id != request.Id || response.Opcode != dns.OpcodeNotify || len(response.Question) != 1 || response.Question[0].Qtype != request.Question[0].Qtype || response.Question[0].Qclass != request.Question[0].Qclass || !sameName(response.Question[0].Name, snapshot.origin) || !validRecordTypes(response) {
 		return ErrResponse
 	}
-	if target.Unsigned {
-		return nil
+	if !target.Unsigned {
+		if err = transaction.CheckReply(response.IsTsig(), key, credential, n.clock.Now()); err != nil {
+			return fmt.Errorf("%w: %w", ErrAuthentication, err)
+		}
 	}
-	sig := response.IsTsig()
-	if sig == nil || sig.MAC == "" || !sameName(sig.Hdr.Name, key) || dns.CanonicalName(sig.Algorithm) != credential.Algorithm || sig.Error != 0 {
-		return fmt.Errorf("%w: missing or unexpected response TSIG", ErrResponse)
+	if response.Rcode != dns.RcodeSuccess {
+		return RcodeError(response.Rcode)
 	}
 	return nil
 }

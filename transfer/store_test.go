@@ -161,7 +161,7 @@ func TestSerialAfter(t *testing.T) {
 func TestIXFRWrapAndFallback(t *testing.T) {
 	store := NewStore(StoreOptions{HistoryEntries: 2})
 	for _, serial := range []uint32{math.MaxUint32 - 1, math.MaxUint32, 0} {
-		if err := store.Publish(testSnapshot(t, serial, 1)); err != nil {
+		if err := store.Publish(testSnapshot(t, serial, 25)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,7 +180,7 @@ func TestIXFRWrapAndFallback(t *testing.T) {
 	if fmt.Sprint(serials) != fmt.Sprint(want) {
 		t.Fatalf("IXFR SOA sequence: %v", serials)
 	}
-	if err := store.Publish(testSnapshot(t, 1, 2)); err != nil {
+	if err := store.Publish(testSnapshot(t, 1, 26)); err != nil {
 		t.Fatal(err)
 	}
 	plan, ok = store.view.Load().plan("example.test.", dns.TypeIXFR, math.MaxUint32-1)
@@ -193,8 +193,18 @@ func TestIXFRWrapAndFallback(t *testing.T) {
 			t.Fatal("current or newer serial did not produce one SOA")
 		}
 	}
-	if err := store.Publish(testSnapshot(t, 1, 3)); !errors.Is(err, ErrSerial) {
+	if err := store.Publish(testSnapshot(t, 1, 7)); !errors.Is(err, ErrSerial) {
 		t.Fatalf("unchanged serial accepted: %v", err)
+	}
+	// Changes that need more than the full image are not worth sending.
+	if err := store.Publish(testSnapshot(t, 2, 40)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Publish(testSnapshot(t, 3, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if plan, ok = store.view.Load().plan("example.test.", dns.TypeIXFR, 2); !ok || len(plan.deltas) != 0 {
+		t.Fatal("changes larger than the zone")
 	}
 }
 
@@ -297,7 +307,7 @@ func TestIXFRCanonicalRData(t *testing.T) {
 	next := dns.Copy(soa).(*dns.SOA)
 	next.Serial++
 	mx.Mx = strings.ToUpper(mx.Mx)
-	limits, err := normalizeLimits(Limits{})
+	limits, err := FetchLimits{}.normalized()
 	if err != nil {
 		t.Fatal(err)
 	}

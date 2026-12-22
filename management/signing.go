@@ -75,6 +75,10 @@ type SigningRequest struct {
 	// Drop lists compromised keys. An observation makes the exposure more exact.
 	Drop    []SigningDrop `json:"drop,omitempty"`
 	Disable bool          `json:"disable,omitempty"`
+	// Adopt takes over a zone that is already signed, or replaces an outdated
+	// state. It lists all published keys with their present roles, including
+	// "standby", and needs an observation. See dnssec.State.Adopt.
+	Adopt []SigningKey `json:"adopt,omitempty"`
 }
 
 // SigningDrop is the JSON form of dnssec.Compromise.
@@ -86,11 +90,18 @@ type SigningDrop struct {
 
 // SigningObservation is the JSON form of dnssec.Observation.
 type SigningObservation struct {
-	// Parent holds the DS records of each server of the parent zone. Leave it
-	// out if they are unknown.
-	Parent [][]string `json:"parent,omitempty"`
+	// Parent has one entry for each server of the parent zone.
+	Parent []SigningParent `json:"parent,omitempty"`
 	// Applied is the lowest step that any answering server publishes.
 	Applied uint64 `json:"applied"`
+	// Latest is the highest step that any server publishes. Zero means Applied.
+	Latest uint64 `json:"latest,omitempty"`
+}
+
+// SigningParent is the JSON form of dnssec.ParentServer.
+type SigningParent struct {
+	DS    []string `json:"ds"`
+	Known bool     `json:"known"`
 }
 
 // SigningState returns the stored key state of a zone and its revision. A zone
@@ -135,7 +146,7 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 	next, wait, err := request.apply(state, name, now, a.Signing.Timing)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, dnssec.ErrBusy) {
+		if errors.Is(err, dnssec.ErrBusy) || errors.Is(err, dnssec.ErrOutdated) {
 			status = http.StatusConflict
 		}
 		w.WriteHeader(status)
@@ -197,41 +208,41 @@ func describe(state dnssec.State, now time.Time, timing dnssec.Timing) (Signing,
 func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, timing dnssec.Timing) (dnssec.State, *SigningWait, error) {
 	observation := dnssec.Observation{Now: now}
 	if q.Observation != nil {
-		if q.Observation.Applied > state.Step {
-			return state, nil, fmt.Errorf("%w: step %d does not exist yet", authdns.ErrConfig, q.Observation.Applied)
-		}
-		observation.Applied = q.Observation.Applied
+		observation.Applied, observation.Latest = q.Observation.Applied, q.Observation.Latest
 		for _, server := range q.Observation.Parent {
-			records := make([]dns.DS, len(server))
-			for i, text := range server {
+			records := make([]dns.DS, len(server.DS))
+			for i, text := range server.DS {
 				record, err := parseRecord[*dns.DS](text, origin)
 				if err != nil {
 					return state, nil, err
 				}
 				records[i] = *record
 			}
-			observation.Parent = append(observation.Parent, records)
+			observation.Parent = append(observation.Parent, dnssec.ParentServer{DS: records, Known: server.Known})
 		}
 	}
 	asked := 0
-	for _, present := range []bool{len(q.Change) != 0, len(q.Drop) != 0, q.Disable} {
+	for _, present := range []bool{len(q.Change) != 0, len(q.Drop) != 0, len(q.Adopt) != 0, q.Disable} {
 		if present {
 			asked++
 		}
 	}
 	switch {
-	case asked > 1 || asked == 0 && q.Observation == nil || q.Observation != nil && asked == 1 && len(q.Drop) == 0:
-		return state, nil, fmt.Errorf("%w: expected one of change, disable, drop with an optional observation, or an observation", authdns.ErrConfig)
+	case asked > 1 || asked == 0 && q.Observation == nil || q.Observation != nil && asked == 1 && len(q.Drop)+len(q.Adopt) == 0 || q.Observation == nil && len(q.Adopt) != 0:
+		return state, nil, fmt.Errorf("%w: expected one of change, disable, drop with an optional observation, adopt with an observation, or an observation", authdns.ErrConfig)
 	case len(q.Change) != 0:
-		keys := make([]dnssec.Key, len(q.Change))
-		for i := range q.Change {
-			key, err := q.Change[i].parse(origin)
-			if err != nil {
-				return state, nil, err
-			}
-			keys[i] = key
+		keys, err := parseKeys(q.Change, origin)
+		if err != nil {
+			return state, nil, err
 		}
 		next, err := state.Change(keys)
+		return next, nil, err
+	case len(q.Adopt) != 0:
+		keys, err := parseKeys(q.Adopt, origin)
+		if err != nil {
+			return state, nil, err
+		}
+		next, err := state.Adopt(keys, observation, timing)
 		return next, nil, err
 	case q.Disable:
 		return state.Disable(), nil, nil
@@ -259,8 +270,20 @@ func (q SigningRequest) apply(state dnssec.State, origin string, now time.Time, 
 	}
 }
 
+func parseKeys(input []SigningKey, origin string) ([]dnssec.Key, error) {
+	keys := make([]dnssec.Key, len(input))
+	for i := range input {
+		key, err := input[i].parse(origin)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = key
+	}
+	return keys, nil
+}
+
 func (k SigningKey) parse(origin string) (dnssec.Key, error) {
-	roles := []dnssec.Role{dnssec.Combined, dnssec.KeySigning, dnssec.ZoneSigning}
+	roles := []dnssec.Role{dnssec.Combined, dnssec.KeySigning, dnssec.ZoneSigning, dnssec.Standby}
 	i := slices.IndexFunc(roles, func(role dnssec.Role) bool { return role.String() == k.Role })
 	if i < 0 {
 		return dnssec.Key{}, fmt.Errorf("%w: unknown key role", dnssec.ErrKey)

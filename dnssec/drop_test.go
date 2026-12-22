@@ -216,7 +216,7 @@ func TestDropLimits(t *testing.T) {
 func TestDropInterruption(t *testing.T) {
 	phases := make(map[Phase]int)
 	disabling := 0
-	for seed := range uint64(40) {
+	for seed := range modelSeeds(40) {
 		m := newZoneModel(t, seed, modelTiming())
 		m.drops.central = m.random.IntN(2) == 0
 		pick := func() []Key {
@@ -312,7 +312,7 @@ func TestDropReport(t *testing.T) {
 	if e := state.Exposure(deadline, timing); !e.FailUntil.Equal(deadline.Add(2 * time.Hour)) {
 		t.Fatalf("%+v", e)
 	}
-	advance := func(applied uint64, parent [][]dns.DS, want Wait) {
+	advance := func(applied uint64, parent []ParentServer, want Wait) {
 		t.Helper()
 		var wait Wait
 		if state, wait = state.Advance(Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want {
@@ -349,9 +349,9 @@ func TestDropReport(t *testing.T) {
 	}
 	old, replaced := []dns.DS{*ksk.DNSKEY.ToDS(dns.SHA256)}, []dns.DS{*nextKSK.DNSKEY.ToDS(dns.SHA256)}
 	old[0].Hdr.Ttl = 9000
-	advance(8, [][]dns.DS{}, Wait{For: WaitParent})
-	advance(8, [][]dns.DS{old}, Wait{For: WaitParent})
-	advance(8, [][]dns.DS{replaced}, Wait{For: WaitCaches, Until: now.Add(9000 * time.Second)})
+	advance(8, []ParentServer{}, Wait{For: WaitParent})
+	advance(8, heldBy(old), Wait{For: WaitParent})
+	advance(8, heldBy(replaced), Wait{For: WaitCaches, Until: now.Add(9000 * time.Second)})
 	if state.Phase != Stable || !state.Keys[1].Anchored {
 		t.Fatalf("%+v", state)
 	}

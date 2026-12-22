@@ -173,6 +173,39 @@ func TestUpdateWKS(t *testing.T) {
 	}
 }
 
+func TestUpdateWithoutNetEffect(t *testing.T) {
+	origin := "example.test."
+	records := fixtureRecords(t)
+	host := recordsFor(t, "www 60 IN A 192.0.2.2")[0]
+	fresh := recordsFor(t, "fresh 60 IN A 192.0.2.9")[0]
+	other := dns.Copy(host)
+	other.Header().Ttl = 61
+	remove := func(rr dns.RR, class, kind uint16) dns.RR {
+		gone := dns.Copy(rr)
+		gone.Header().Class, gone.Header().Ttl = class, 0
+		if class == dns.ClassANY {
+			return &dns.ANY{Hdr: dns.RR_Header{Name: rr.Header().Name, Class: dns.ClassANY, Rrtype: kind}}
+		}
+		return gone
+	}
+	for name, tc := range map[string]struct {
+		ops     []dns.RR
+		changed bool
+	}{
+		"existing record":   {[]dns.RR{host}, false},
+		"replaced by equal": {[]dns.RR{remove(host, dns.ClassANY, dns.TypeA), host}, false},
+		"added and removed": {[]dns.RR{fresh, remove(fresh, dns.ClassNONE, dns.TypeA)}, false},
+		"TTL and back":      {[]dns.RR{other, host}, false},
+		"other TTL":         {[]dns.RR{other}, true},
+		"removed":           {[]dns.RR{remove(host, dns.ClassNONE, dns.TypeA)}, true},
+	} {
+		edited, changed := applyEdits(records, origin, tc.ops)
+		if changed != tc.changed || !changed && !sameRecords(edited, records) {
+			t.Error(name, changed, edited)
+		}
+	}
+}
+
 type memoryEntries struct{ entries []Entry }
 
 func (m *memoryEntries) Read(_ context.Context, after uint64) ([]Entry, error) {
@@ -202,20 +235,45 @@ func TestNotificationCoalescing(t *testing.T) {
 		}
 		r := Secondary{Server: s, Fetcher: f, Origin: "example.test.", Primary: transfer.Target{Address: peer, KeyName: "key."}}
 		n := transfer.Notice{Origin: r.Origin, Peer: peer.Addr()}
-		done := make(chan error, 3)
-		for range 2 {
-			go func() { done <- r.Notify(t.Context(), n) }()
+		if err = r.Notify(t.Context(), n); !errors.Is(err, ErrUnavailable) {
+			t.Fatal("acknowledged without a service", err)
 		}
-		go func() { _, e := r.Refresh(t.Context()); done <- e }()
+		ctx, cancel := context.WithCancel(t.Context())
+		running := make(chan error, 1)
+		go func() { running <- r.Run(ctx, time.Hour, nil) }()
 		synctest.Wait()
-		if len(done) != 2 || calls.Load() != 1 {
-			t.Error("acknowledgments and calls", len(done), calls.Load())
+		// The notification does not depend on the life of its request.
+		for range 2 {
+			request, end := context.WithCancel(t.Context())
+			if err = r.Notify(request, n); err != nil {
+				t.Error(err)
+			}
+			end()
+		}
+		joined := make(chan error, 1)
+		go func() { _, e := r.Refresh(t.Context()); joined <- e }()
+		synctest.Wait()
+		if len(joined) != 0 || calls.Load() != 1 {
+			t.Error("calls", calls.Load())
 		}
 		close(block)
-		for range 3 {
-			if e := <-done; e != nil && !errors.Is(e, ErrUnavailable) {
-				t.Error(e)
-			}
+		if e := <-joined; !errors.Is(e, ErrUnavailable) {
+			t.Error(e)
+		}
+		synctest.Wait()
+		// One transfer follows a notification that came during another one.
+		if calls.Load() != 2 {
+			t.Error("calls", calls.Load())
+		}
+		if err = r.Notify(t.Context(), n); err != nil {
+			t.Error(err)
+		}
+		if err = r.WaitRefresh(t.Context()); !errors.Is(err, ErrUnavailable) || calls.Load() != 3 {
+			t.Error("calls", calls.Load(), err)
+		}
+		cancel()
+		if err = <-running; !errors.Is(err, context.Canceled) {
+			t.Error(err)
 		}
 	})
 }
@@ -223,7 +281,7 @@ func TestNotificationCoalescing(t *testing.T) {
 func TestFetchConcurrency(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		block := make(chan struct{})
-		f, err := transfer.NewFetcher(transfer.FetchOptions{Limits: transfer.Limits{Concurrent: 1}, Keys: []tsig.Key{{Name: "key.", Secret: base64.StdEncoding.EncodeToString(make([]byte, 32))}}, Dial: func(context.Context, string, string) (net.Conn, error) { <-block; return nil, ErrUnavailable }})
+		f, err := transfer.NewFetcher(transfer.FetchOptions{Limits: transfer.FetchLimits{Concurrent: 1}, Keys: []tsig.Key{{Name: "key.", Secret: base64.StdEncoding.EncodeToString(make([]byte, 32))}}, Dial: func(context.Context, string, string) (net.Conn, error) { <-block; return nil, ErrUnavailable }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -387,13 +445,19 @@ func TestSignedLeaseExpiry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The primary was restored from a backup with an older serial.
 		cfg := ZoneConfig{Origin: z.origin, Records: fixtureRecords(t), ValidUntil: clock.Now().Add(time.Minute)}
+		cfg.Records[0].(*dns.SOA).Serial = z.soa.Serial + 5
 		if err = server.Commit(t.Context(), 0, "", cfg); err != nil {
 			t.Fatal(err)
 		}
 		clock.Advance(time.Minute)
 		if server.TransferView(z.origin) != nil {
 			t.Fatal("expired lease")
+		}
+		image, err := z.ExportRecords()
+		if err != nil {
+			t.Fatal(err)
 		}
 		client, peer := net.Pipe()
 		secrets := map[string]string{z.origin: base64.StdEncoding.EncodeToString(make([]byte, 32))}
@@ -413,13 +477,14 @@ func TestSignedLeaseExpiry(t *testing.T) {
 				t.Error(e)
 				return
 			}
-			if q.Question[0].Qtype != dns.TypeIXFR {
-				t.Error("lost the transfer base")
+			if q.Question[0].Qtype != dns.TypeAXFR {
+				t.Error("compared serials with an expired copy")
 				return
 			}
 			reply := new(dns.Msg).SetReply(q)
 			reply.Authoritative = true
-			reply.Answer = []dns.RR{z.soa}
+			reply.Answer = append([]dns.RR{z.soa}, slices.DeleteFunc(image, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeSOA })...)
+			reply.Answer = append(reply.Answer, z.soa)
 			reply.SetTsig(z.origin, dns.HmacSHA256, 300, time.Now().Unix())
 			raw, _, e := dns.TsigGenerate(reply, secrets[z.origin], q.IsTsig().MAC, false)
 			if e == nil {
@@ -430,10 +495,10 @@ func TestSignedLeaseExpiry(t *testing.T) {
 			}
 		}()
 		r := Secondary{Server: server, Fetcher: fetcher, Origin: z.origin, Primary: transfer.Target{Address: netip.AddrPortFrom(netip.IPv6Loopback(), 53), KeyName: z.origin}}
-		if _, err = r.Refresh(t.Context()); err != nil || server.TransferView(strings.ToUpper(z.origin)) == nil {
+		if _, err = r.Refresh(t.Context()); err != nil || server.TransferView(strings.ToUpper(z.origin)) == nil || server.view.Load().zones[z.origin].Serial() != z.soa.Serial {
 			t.Fatal("renewal", err)
 		}
-		clock.Advance(24*time.Hour - time.Minute)
+		clock.Advance(24 * time.Hour)
 		if server.TransferView(z.origin) != nil {
 			t.Fatal("lease outlived signatures")
 		}

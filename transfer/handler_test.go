@@ -289,7 +289,7 @@ func TestNotifierExplicitExchange(t *testing.T) {
 		response := new(dns.Msg)
 		response.SetReply(request)
 		response.SetTsig("transfer.example.", dns.HmacSHA256, 300, clock.Now().Unix())
-		response.IsTsig().MAC = strings.Repeat("00", 32)
+		response.IsTsig().MAC, response.IsTsig().MACSize = strings.Repeat("00", 32), 32
 		return response, 0, nil
 	}})
 	if err != nil {

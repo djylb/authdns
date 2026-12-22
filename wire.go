@@ -25,9 +25,10 @@ func (s *Server) AppendReply(ctx context.Context, dst, packet []byte, client Cli
 	start := len(dst)
 	view := s.view.Load()
 	if !client.Transport.IsStream() && s.budget.enabled.Load() {
-		switch s.budget.admit(client.Address, now.Unix(), true) {
+		admitted, window := s.budget.admit(client.Address, now, true)
+		switch admitted {
 		case verdictPass:
-			defer func() { s.budget.finish(now.Unix(), len(dst)-start) }()
+			defer func() { s.budget.finish(window, len(dst)-start) }()
 		case verdictTruncate:
 			view = nil
 		case verdictDrop:
@@ -53,7 +54,7 @@ func (s *Server) AppendReply(ctx context.Context, dst, packet []byte, client Cli
 		return dst, ErrPacket
 	}
 	response, match := s.answerWire(ctx, view, request, client, now, valid)
-	if rated && !s.rrl.allow(now.Unix(), view, client.Address, response, match) {
+	if rated && !s.rrl.allow(now, view, client.Address, response, match) {
 		return dst, ErrLimited
 	}
 	limit := dns.MaxMsgSize

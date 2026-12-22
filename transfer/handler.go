@@ -18,9 +18,11 @@ import (
 // 30 seconds between the first and last write. The serving listener must also
 // bound each blocking socket write.
 type Limits struct {
-	Concurrent   int
-	Records      int
-	Bytes        int64
+	Concurrent int
+	Records    int
+	Bytes      int64
+	// MessageBytes is the target size of a message. A message with a single
+	// larger record exceeds it.
 	MessageBytes int
 	Duration     time.Duration
 }
@@ -40,10 +42,13 @@ type Config struct {
 	// zone cannot be transferred. authdns.Server.TransferView has this form.
 	// Set at most one of Store and Current. A handler with neither serves only
 	// NOTIFY.
-	Current  func(string) *View
-	Policy   Policy
-	Clock    timeshim.Clock
-	Limits   Limits
+	Current func(string) *View
+	Policy  Policy
+	Clock   timeshim.Clock
+	Limits  Limits
+	// OnNotify decides the reply to an authorized NOTIFY. Its context ends with
+	// the request, so it must hand longer work to somebody else, as
+	// authdns.Secondary.Notify does.
 	OnNotify func(context.Context, Notice) error
 }
 
@@ -112,25 +117,14 @@ func (h *Handler) SetPolicy(input Policy) error {
 }
 
 func normalizeLimits(limits Limits) (Limits, error) {
-	if limits.Concurrent == 0 {
-		limits.Concurrent = 2
-	}
-	if limits.Records == 0 {
-		limits.Records = 1000000
-	}
-	if limits.Bytes == 0 {
-		limits.Bytes = 64 << 20
-	}
+	common, err := FetchLimits{Concurrent: limits.Concurrent, Records: limits.Records, Bytes: limits.Bytes, Duration: limits.Duration}.normalized()
 	if limits.MessageBytes == 0 {
 		limits.MessageBytes = 32768
 	}
-	if limits.Duration == 0 {
-		limits.Duration = 30 * time.Second
-	}
-	if limits.Concurrent < 1 || limits.Records < 2 || limits.Bytes < 1 || limits.MessageBytes < 1 || limits.MessageBytes > dns.MaxMsgSize || limits.Duration <= 0 {
+	if err != nil || limits.MessageBytes < 1 || limits.MessageBytes > dns.MaxMsgSize {
 		return Limits{}, ErrConfig
 	}
-	return limits, nil
+	return Limits{Concurrent: common.Concurrent, Records: common.Records, Bytes: common.Bytes, MessageBytes: limits.MessageBytes, Duration: common.Duration}, nil
 }
 
 // Stats returns current aggregate operation counts.
@@ -255,7 +249,7 @@ func (h *Handler) transfer(ctx context.Context, x *exchange, origin string) erro
 	default:
 		return x.refuse(dns.RcodeServerFailure)
 	}
-	if !withinLimits(plan, h.config.Limits) {
+	if !withinLimits(plan, h.config.Limits, x.room()) {
 		return x.refuse(dns.RcodeServerFailure)
 	}
 	if err := x.image(ctx, plan); err != nil {
@@ -280,13 +274,14 @@ func requestSerial(request *dns.Msg, origin string) (uint32, bool) {
 	return soa.Serial, true
 }
 
-func withinLimits(plan transferPlan, limits Limits) bool {
+// withinLimits checks a whole plan. A single record must fit into room.
+func withinLimits(plan transferPlan, limits Limits, room int) bool {
 	count, bytes := 0, int64(0)
 	for rr := range plan.each {
 		count++
 		length := dns.Len(rr)
 		bytes += int64(length)
-		if count > limits.Records || bytes > limits.Bytes || length > limits.MessageBytes {
+		if count > limits.Records || bytes > limits.Bytes || length > room {
 			return false
 		}
 	}

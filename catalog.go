@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 )
 
 type catalog struct {
+	bridging   sync.Once
+	bridges    map[string]*Zone
 	journal    *transfer.Store
 	zones      map[string]*Zone
 	generation uint64
@@ -49,25 +52,32 @@ type Config struct {
 type Client struct {
 	Address   netip.Addr
 	Transport Transport
+	// Verified reports that Address cannot be spoofed: the request arrived on a
+	// stream or carried a valid cookie of Config.Cookies. Listeners set it for an
+	// UpdateService. Answering ordinary queries ignores it.
+	Verified bool
 }
 
 // Server holds an atomically published catalog and aggregate counters. Create it
 // with New. One instance can be shared by UDP, TCP and management previews.
 type Server struct {
-	metrics    MetricsSink
-	observer   QueryObserver
-	wire       WireObserver
-	cookies    *CookieJar
-	db         *database
-	view       atomic.Pointer[catalog]
-	journal    transfer.StoreOptions
-	clock      timeshim.Clock
-	capture    func(ctx context.Context, query Query) (any, error)
-	stats      counters
-	budget     budget
-	rrl        responseBudget
-	fastOff    bool
-	maxDynamic int
+	metrics  MetricsSink
+	observer QueryObserver
+	wire     WireObserver
+	cookies  *CookieJar
+	db       *database
+	view     atomic.Pointer[catalog]
+	journal  transfer.StoreOptions
+	clock    timeshim.Clock
+	capture  func(ctx context.Context, query Query) (any, error)
+	stats    counters
+	budget   budget
+	// connections and services are shared by all listeners.
+	connections slots
+	services    slots
+	rrl         responseBudget
+	fastOff     bool
+	maxDynamic  int
 }
 
 // New creates an authoritative engine with an empty catalog.
@@ -96,6 +106,9 @@ func (c *catalog) advance(zones map[string]*Zone, revision uint64, changed ...st
 			continue
 		}
 		if offered && offers && after.image.Serial() == before.image.Serial() && sameRecords(after.records, before.records) {
+			if !maps.Equal(signers(after.image), signers(before.image)) {
+				return nil, fmt.Errorf("transfer image of %s: %w: other signing keys", origin, transfer.ErrSerial)
+			}
 			// Only serving behavior or signatures differ. Secondaries keep the
 			// image of this serial until the caller advances it.
 			kept := *after
@@ -119,6 +132,24 @@ func (c *catalog) advance(zones map[string]*Zone, revision uint64, changed ...st
 		next.journal = batch.Store()
 	}
 	return next, nil
+}
+
+type imageSigner struct {
+	tag        uint16
+	algorithm  uint8
+	keyRecords bool
+}
+
+// signers returns the keys whose signatures an image holds.
+func signers(image *transfer.Snapshot) map[imageSigner]bool {
+	found := make(map[imageSigner]bool)
+	for _, rr := range image.Records() {
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			kind := sig.TypeCovered
+			found[imageSigner{tag: sig.KeyTag, algorithm: sig.Algorithm, keyRecords: kind == dns.TypeDNSKEY || kind == dns.TypeCDS || kind == dns.TypeCDNSKEY}] = true
+		}
+	}
+	return found
 }
 
 func sameRecords(a, b []dns.RR) bool {
@@ -146,8 +177,8 @@ func earliest(a, b time.Time) time.Time {
 
 // Replace atomically replaces the complete catalog. Duplicate origins are an
 // error and leave the current generation unchanged. A zone that offers
-// transfers needs a newer serial if its records changed, or transfer.ErrSerial
-// is returned.
+// transfers needs a newer serial if its records or signing keys changed, or
+// transfer.ErrSerial is returned.
 func (s *Server) Replace(zones ...*Zone) error {
 	if s.db != nil {
 		return ErrRevision
@@ -248,15 +279,50 @@ func (s *Server) Generation() uint64 { return s.view.Load().generation }
 // names. DS records belong to the parent side of a zone cut.
 func (c *catalog) find(name string, qtype uint16) *Zone {
 	zone := c.enclosing(name)
-	if zone == nil || zone.refused || qtype != dns.TypeDS || zone.origin != name || name == "." {
+	if zone == nil || qtype != dns.TypeDS || name == "." || !zone.refused && zone.origin != name {
 		return zone
 	}
-	for above := c.enclosing(parent(name)); above != nil; above = c.enclosing(parent(above.origin)) {
-		if above.refused || above.cut(name) == name {
+	above := zone
+	if !zone.refused {
+		above = c.enclosing(parent(name))
+	}
+	for ; above != nil; above = c.enclosing(parent(above.origin)) {
+		if above.refused {
+			if bridge := c.bridge(name); bridge != nil {
+				return bridge
+			}
+			return above
+		}
+		if above.cut(name) == name {
 			return above
 		}
 	}
 	return zone
+}
+
+// bridge returns the zone that proves the delegation at name across a refused
+// name. A validating resolver needs the DS answers of every name from there down
+// to the delegated zone. The index is built once per generation.
+func (c *catalog) bridge(name string) *Zone {
+	c.bridging.Do(func() {
+		c.bridges = make(map[string]*Zone)
+		for origin, zone := range c.zones {
+			if zone.refused || origin == "." {
+				continue
+			}
+			above := c.enclosing(parent(origin))
+			for above != nil && above.refused {
+				above = c.enclosing(parent(above.origin))
+			}
+			if above == nil || above.cut(origin) != origin {
+				continue
+			}
+			for between := origin; between != above.origin; between = parent(between) {
+				c.bridges[between] = above
+			}
+		}
+	})
+	return c.bridges[name]
 }
 
 func (c *catalog) enclosing(name string) *Zone {

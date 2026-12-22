@@ -13,7 +13,7 @@ import (
 type incoming struct {
 	origin      string
 	base        *Snapshot
-	limits      Limits
+	limits      FetchLimits
 	records     []dns.RR
 	wireBytes   int64
 	recordBytes int64
@@ -24,13 +24,16 @@ type incoming struct {
 
 func (in *incoming) receive(answer []dns.RR, wireBytes int) (*Snapshot, error) {
 	in.wireBytes += int64(wireBytes)
-	if in.limits.MessageBytes > 0 && wireBytes > in.limits.MessageBytes || in.wireBytes > in.limits.Bytes || len(answer) > in.limits.Records-len(in.records) {
-		return nil, ErrLimit
+	if in.wireBytes > in.limits.Bytes {
+		return nil, exceeded("bytes")
+	}
+	if len(answer) > in.limits.Records-len(in.records) {
+		return nil, exceeded("records")
 	}
 	for i, rr := range answer {
 		in.recordBytes += int64(dns.Len(rr))
 		if in.recordBytes > in.limits.Bytes {
-			return nil, ErrLimit
+			return nil, exceeded("bytes")
 		}
 		soa, isSOA := rr.(*dns.SOA)
 		if isSOA && (soa.Hdr.Class != dns.ClassINET || !sameName(soa.Hdr.Name, in.origin)) {
@@ -47,7 +50,10 @@ func (in *incoming) receive(answer []dns.RR, wireBytes int) (*Snapshot, error) {
 				if soa.Serial != in.base.Serial() {
 					return nil, ErrSerial
 				}
-				if len(answer) != 1 || !equalSOA(soa, in.base.soa) {
+				if !equalSOA(soa, in.base.soa) {
+					return nil, ErrBase
+				}
+				if len(answer) != 1 {
 					return nil, ErrResponse
 				}
 				return in.base, nil
@@ -102,11 +108,11 @@ func (in *incoming) apply() (*Snapshot, error) {
 			if deleting {
 				if !SerialAfter(soa.Serial, current.Serial) ||
 					soa.Serial != in.target.Serial && !SerialAfter(in.target.Serial, soa.Serial) {
-					return nil, ErrSerial
+					return nil, fmt.Errorf("%w: unordered changes", ErrResponse)
 				}
 				current = soa
 			} else if !equalSOA(soa, current) {
-				return nil, fmt.Errorf("%w: IXFR base SOA mismatch", ErrResponse)
+				return nil, ErrBase
 			}
 			deleting = !deleting
 			continue
@@ -120,7 +126,7 @@ func (in *incoming) apply() (*Snapshot, error) {
 		}
 		position, exists := index[key]
 		if deleting != exists {
-			return nil, fmt.Errorf("%w: IXFR record conflicts with base", ErrResponse)
+			return nil, ErrBase
 		}
 		if deleting {
 			records[position] = nil
@@ -135,14 +141,14 @@ func (in *incoming) apply() (*Snapshot, error) {
 	}
 	records = slices.DeleteFunc(records, func(rr dns.RR) bool { return rr == nil })
 	if len(records) > in.limits.Records {
-		return nil, ErrLimit
+		return nil, exceeded("records")
 	}
 	snapshot, err := NewSnapshot(in.origin, records)
 	if err != nil {
 		return nil, err
 	}
 	if snapshot.bytes > in.limits.Bytes {
-		return nil, ErrLimit
+		return nil, exceeded("bytes")
 	}
 	return snapshot, nil
 }

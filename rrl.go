@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -38,7 +39,6 @@ type responseBudget struct {
 	groups    buckets[responseKey]
 	config    RRL // as set
 	limits    RRL // normalized
-	second    int64
 	mu        sync.Mutex
 	over      atomic.Uint64
 	truncated atomic.Uint64
@@ -71,7 +71,7 @@ func (b *responseBudget) set(config RRL) {
 	}
 }
 
-func (b *responseBudget) allow(now int64, view *catalog, addr netip.Addr, m *dns.Msg, match string) bool {
+func (b *responseBudget) allow(now time.Time, view *catalog, addr netip.Addr, m *dns.Msg, match string) bool {
 	if !addr.IsValid() || len(m.Question) > 1 {
 		b.over.Add(1)
 		return false
@@ -98,10 +98,7 @@ func (b *responseBudget) allow(now int64, view *catalog, addr netip.Addr, m *dns
 	if b.limits.Responses <= 0 {
 		return true
 	}
-	if now > b.second || len(b.groups.counts) == 0 {
-		b.groups.reset()
-		b.second = now
-	}
+	b.groups.advance(now)
 	limit := b.limits.Responses
 	count, shared := b.groups.add(key, b.limits.Entries)
 	if shared {

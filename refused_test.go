@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/authdns/dnssec"
 	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
 )
@@ -101,6 +102,51 @@ ns.cut 300 IN A 192.0.2.9
 }
 
 // Refused names survive a restart, reach replicas and give way to a normal zone.
+// A validating resolver follows the chain through a refused name, also if it asks
+// for the DS records of every label.
+func TestRefusedNameKeepsChain(t *testing.T) {
+	for _, denial := range []dnssec.DenialMode{dnssec.NSEC, dnssec.NSEC3} {
+		_, inner, clock := fixtureServer(t, true)
+		signer := inner.signer.(*dnssec.Signer)
+		delegated := recordsFor(t, "open.closed 300 IN NS ns.other.test.\nplain.closed 300 IN NS ns.other.test.")
+		ds := anchor(t, signer)
+		ds.Hdr = dns.RR_Header{Name: "open.closed.example.test.", Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 300}
+		outer, err := Compile(ZoneConfig{Origin: "example.test.", Records: append(fixtureRecords(t), append(delegated, ds)...), Signer: signer, Denial: denial})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zones := []*Zone{outer}
+		for _, config := range []ZoneConfig{
+			{Origin: "closed.example.test.", Refused: true},
+			{Origin: "open.closed.example.test.", Records: retargeted(t, "open.closed.example.test.")},
+			{Origin: "undelegated.closed.example.test.", Records: retargeted(t, "undelegated.closed.example.test.")},
+		} {
+			zone, compileErr := Compile(config)
+			if compileErr != nil {
+				t.Fatal(compileErr)
+			}
+			zones = append(zones, zone)
+		}
+		server := New(Config{Clock: clock, Limits: noLimits})
+		if err = server.Replace(zones...); err != nil {
+			t.Fatal(err)
+		}
+		keys := trustFixtureKeys(t, server, outer, clock.Now())
+		for name, answers := range map[string]int{"open.closed.example.test.": 2, "closed.example.test.": 0} {
+			reply := signedWireReply(t, server, question(name, dns.TypeDS, true))
+			if reply.Rcode != dns.RcodeSuccess || !reply.Authoritative || len(reply.Answer) != answers || answers == 0 && len(reply.Ns) < 4 {
+				t.Fatal(denial, name, reply)
+			}
+			verifySignedRecords(t, sectionRecords(reply), keys, clock.Now(), nil)
+		}
+		for _, name := range []string{"plain.closed.example.test.", "undelegated.closed.example.test.", "other.closed.example.test."} {
+			if reply := signedWireReply(t, server, question(name, dns.TypeDS, true)); reply.Rcode != dns.RcodeRefused {
+				t.Error(denial, name, reply)
+			}
+		}
+	}
+}
+
 func TestRefusedNameTransactional(t *testing.T) {
 	log := new(memoryEntries)
 	open := func() *Server {

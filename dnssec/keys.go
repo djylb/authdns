@@ -3,6 +3,7 @@ package dnssec
 import (
 	"crypto"
 	"fmt"
+	"slices"
 
 	"github.com/djylb/authdns/internal/configerr"
 	"github.com/djylb/authdns/internal/dnsname"
@@ -26,6 +27,8 @@ const (
 	ErrInactive Error = "dnssec: no active signing key"
 	// ErrBusy indicates that another key change is still in progress.
 	ErrBusy Error = "dnssec: key change in progress"
+	// ErrOutdated indicates a State older than what a server publishes.
+	ErrOutdated Error = "dnssec: outdated key state"
 	// ErrRRset indicates an invalid or mixed resource-record set.
 	ErrRRset Error = "dnssec: invalid RRset"
 	// ErrZone indicates invalid authoritative zone data.
@@ -105,6 +108,10 @@ func Generate(origin string, algorithm uint8, ttl uint32) (Key, error) {
 		Flags: 257, Protocol: 3, Algorithm: algorithm,
 	}
 	private, err := generateKey(&public)
+	// The DNS codec refuses to sign with key tag 0, which one key in 65536 has.
+	for err == nil && slices.Contains([]uint16{tagWith(public, 256), tagWith(public, 257)}, 0) {
+		private, err = generateKey(&public)
+	}
 	if err != nil {
 		return Key{}, err
 	}
@@ -113,6 +120,11 @@ func Generate(origin string, algorithm uint8, ttl uint32) (Key, error) {
 		return Key{}, fmt.Errorf("%w: implementation does not provide crypto.Signer", ErrKey)
 	}
 	return Key{DNSKEY: public, Private: handle, Role: Combined}, nil
+}
+
+func tagWith(public dns.DNSKEY, flags uint16) uint16 {
+	public.Flags = flags
+	return public.KeyTag()
 }
 
 func canonicalName(name string) (string, error) {

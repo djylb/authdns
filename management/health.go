@@ -49,10 +49,6 @@ func (a *api) health(w http.ResponseWriter, r *http.Request, actor string) {
 		return
 	}
 	if r.Method == http.MethodGet {
-		if frame.Generation == 0 {
-			failure(w, http.StatusNotFound)
-			return
-		}
 		respond(w, frame.Image(nil))
 		return
 	}
@@ -127,8 +123,11 @@ func (h RemoteHealth) Snapshot(ctx context.Context, generation uint64) (smart.Ru
 		return nil, authdns.ErrPacket
 	}
 	var local smart.MemoryHealth
-	if err = local.Publish(image); err != nil {
-		return nil, err
+	// Generation 0 without content means that nothing was published yet.
+	if image.Generation != 0 || len(image.Targets)+len(image.Loads) != 0 {
+		if err = local.Publish(image); err != nil {
+			return nil, err
+		}
 	}
 	return local.Snapshot(ctx, generation)
 }

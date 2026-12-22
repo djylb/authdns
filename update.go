@@ -58,7 +58,8 @@ func (r UpdateRequest) check(records []dns.RR) error {
 // Apply returns the records after all changes, without evaluating the
 // prerequisites, and whether anything changed. The input is not modified. The
 // last accepted addition sets the TTL of its entire RRset. If the records
-// include the SOA and the changes do not already advance it, Apply does.
+// include the SOA and the changes do not already advance it, Apply does. Changes
+// that together leave every RRset and TTL as it was change nothing.
 func (r UpdateRequest) Apply(records []dns.RR) ([]dns.RR, bool, error) {
 	records, err := normalizedRecords(records)
 	if err != nil {
@@ -194,8 +195,15 @@ type UpdateConfig struct {
 
 // UpdateService answers complete UPDATE packets for a listener. UpdateHandler
 // implements it. Another implementation can relay the packet to a primary and
-// return its signed reply unchanged. ServeUpdate runs on the listener's worker
-// and must honor the context. An error means that the packet gets no reply.
+// return its signed reply unchanged. A listener calls it in one of the slots of
+// Limits.Services, beside its query workers, with a context that ends after
+// NetworkOptions.ServiceTimeout and must be honored. The packet is valid only
+// during the call. An error means that the packet gets no reply.
+//
+// Such a relay cannot check signatures. Client.Verified tells whether the source
+// address is genuine, so that it can restrict the others. A client that sends
+// updates over UDP without a cookie, as nsupdate does, then needs a stream
+// (nsupdate -v), because it does not accept an unsigned refusal.
 type UpdateService interface {
 	ServeUpdate(ctx context.Context, packet []byte, client Client) ([]byte, error)
 }
@@ -273,7 +281,7 @@ func (h *UpdateHandler) ServeUpdate(ctx context.Context, packet []byte, client C
 	}
 	sig := m.IsTsig()
 	if sig == nil {
-		key := policy.verifySIG0(m, packet)
+		key := policy.verifySIG0(m, packet, h.clock.Now())
 		if key == "" {
 			return nil, ErrPacket
 		}
@@ -497,6 +505,39 @@ func prerequisites(records, checks []dns.RR) int {
 type editSet struct {
 	ttl       uint32
 	positions map[string]int
+	// original holds the data before the first change of the RRset, and touched
+	// is set from then on.
+	original    map[string]bool
+	originalTTL uint32
+	touched     bool
+}
+
+// touch remembers the state before the first change.
+func (s *editSet) touch(records []dns.RR) {
+	if s.touched {
+		return
+	}
+	s.touched, s.originalTTL = true, s.ttl
+	s.original = make(map[string]bool, len(s.positions))
+	for _, i := range s.positions {
+		s.original[recordData(records[i])] = true
+	}
+}
+
+// changed compares the net result, ignoring the order of records.
+func (s *editSet) changed(records []dns.RR) bool {
+	if !s.touched || len(s.positions) == 0 && len(s.original) == 0 {
+		return false
+	}
+	if s.ttl != s.originalTTL || len(s.positions) != len(s.original) {
+		return true
+	}
+	for _, i := range s.positions {
+		if !s.original[recordData(records[i])] {
+			return true
+		}
+	}
+	return false
 }
 
 // RFC 2136 gives WKS a five-byte replacement key. Deletion by value and
@@ -512,100 +553,107 @@ func editKey(rr dns.RR) string {
 	return recordData(rr)
 }
 
+// applyEdits returns the records after ops in order, and whether their net result
+// differs. It returns the records themselves if it does not.
 func applyEdits(records []dns.RR, origin string, ops []dns.RR) ([]dns.RR, bool) {
 	if len(ops) == 0 {
 		return records, false
 	}
+	edited := slices.Clone(records)
+	// A set without positions does not exist, but keeps its original data.
 	names := make(map[string]map[uint16]*editSet)
-	insert := func(rr dns.RR, i int) {
+	at := func(name string, kind uint16) *editSet {
+		if names[name] == nil {
+			names[name] = make(map[uint16]*editSet)
+		}
+		set := names[name][kind]
+		if set == nil {
+			set = &editSet{positions: make(map[string]int)}
+			names[name][kind] = set
+		}
+		return set
+	}
+	for i, rr := range edited {
 		h := rr.Header()
-		if names[h.Name] == nil {
-			names[h.Name] = make(map[uint16]*editSet)
-		}
-		sets := names[h.Name]
-		if sets[h.Rrtype] == nil {
-			sets[h.Rrtype] = &editSet{ttl: h.Ttl, positions: make(map[string]int)}
-		}
-		sets[h.Rrtype].positions[editKey(rr)] = i
+		set := at(h.Name, h.Rrtype)
+		set.ttl = h.Ttl
+		set.positions[editKey(rr)] = i
 	}
-	for i, rr := range records {
-		insert(rr, i)
+	exists := func(name string, only func(uint16) bool) bool {
+		for kind, set := range names[name] {
+			if len(set.positions) != 0 && only(kind) {
+				return true
+			}
+		}
+		return false
 	}
-	changed, retime := false, false
 	for _, input := range ops {
 		op := dns.Copy(input)
 		h := op.Header()
 		name, kind, class := h.Name, h.Rrtype, h.Class
 		h.Class = dns.ClassINET
-		sets := names[name]
-		set := sets[kind]
 		if class != dns.ClassINET {
 			remove := func(k uint16, s *editSet) {
-				if s == nil || name == origin && (k == dns.TypeSOA || k == dns.TypeNS && (class == dns.ClassANY || len(s.positions) == 1)) {
+				if len(s.positions) == 0 || name == origin && (k == dns.TypeSOA || k == dns.TypeNS && (class == dns.ClassANY || len(s.positions) == 1)) {
 					return
 				}
-				if class == dns.ClassNONE {
-					key := editKey(op)
-					i, found := s.positions[key]
-					if !found || recordData(records[i]) != recordData(op) {
-						return
-					}
-					records[i] = nil
-					delete(s.positions, key)
-				} else {
+				if class == dns.ClassANY {
+					s.touch(edited)
 					for _, i := range s.positions {
-						records[i] = nil
+						edited[i] = nil
 					}
 					clear(s.positions)
+					return
 				}
-				changed = true
-				if len(s.positions) == 0 {
-					delete(sets, k)
+				key := editKey(op)
+				if i, found := s.positions[key]; found && recordData(edited[i]) == recordData(op) {
+					s.touch(edited)
+					edited[i] = nil
+					delete(s.positions, key)
 				}
 			}
-			if kind == dns.TypeANY {
-				for k, s := range sets {
-					remove(k, s)
-				}
-			} else {
-				remove(kind, set)
-			}
-			continue
-		}
-		if kind == dns.TypeSOA && name != origin || set == nil && (sets[dns.TypeCNAME] != nil || kind == dns.TypeCNAME && len(sets) > 0) {
-			continue
-		}
-		if set != nil {
-			if i, ok := set.positions[editKey(op)]; ok {
-				if kind == dns.TypeSOA && !transfer.SerialAfter(op.(*dns.SOA).Serial, records[i].(*dns.SOA).Serial) {
-					continue
-				}
-				if h.Ttl == set.ttl && recordData(records[i]) == recordData(op) {
-					continue
-				}
-				if set.ttl != h.Ttl {
-					set.ttl, retime = h.Ttl, true
-				}
-				records[i] = op
-				changed = true
+			if kind != dns.TypeANY {
+				remove(kind, at(name, kind))
 				continue
 			}
-			if set.ttl != h.Ttl {
-				set.ttl, retime = h.Ttl, true
+			for k, s := range names[name] {
+				remove(k, s)
+			}
+			continue
+		}
+		set := at(name, kind)
+		if kind == dns.TypeSOA && name != origin || len(set.positions) == 0 && exists(name, func(other uint16) bool { return other == dns.TypeCNAME || kind == dns.TypeCNAME }) {
+			continue
+		}
+		position, replaces := set.positions[editKey(op)]
+		if replaces && kind == dns.TypeSOA && !transfer.SerialAfter(op.(*dns.SOA).Serial, edited[position].(*dns.SOA).Serial) {
+			continue
+		}
+		set.touch(edited)
+		set.ttl = h.Ttl
+		if replaces {
+			edited[position] = op
+			continue
+		}
+		set.positions[editKey(op)] = len(edited)
+		edited = append(edited, op)
+	}
+	changed := false
+	for _, sets := range names {
+		for _, set := range sets {
+			if !set.changed(edited) {
+				continue
+			}
+			changed = true
+			// Apply the last accepted addition's TTL once per surviving record
+			// (RFC 2136 sections 3.4.2.2 and 7.12, RFC 2181 section 5.2).
+			for _, i := range set.positions {
+				edited[i].Header().Ttl = set.ttl
 			}
 		}
-		insert(op, len(records))
-		records = append(records, op)
-		changed = true
 	}
-	records = slices.DeleteFunc(records, func(rr dns.RR) bool { return rr == nil })
-	// Apply the last accepted addition's TTL once per surviving record
-	// (RFC 2136 sections 3.4.2.2 and 7.12, RFC 2181 section 5.2).
-	if retime {
-		for _, rr := range records {
-			h := rr.Header()
-			h.Ttl = names[h.Name][h.Rrtype].ttl
-		}
+	if !changed {
+		return records, false
 	}
-	return records, changed
+	return slices.DeleteFunc(edited, func(rr dns.RR) bool { return rr == nil }), true
 }

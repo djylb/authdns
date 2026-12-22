@@ -88,14 +88,15 @@ func TestSignedKeySet(t *testing.T) {
 		t.Fatal(at, e)
 	}
 	clock.AdvanceTo(until)
-	if _, err = server.Sign(server.KeyRecords()[:2]); !errors.Is(err, ErrInactive) {
-		t.Fatal("served expired signatures", err)
-	}
-	if _, err = server.Sign(data); err != nil {
-		t.Fatal("expired key set stopped data signing", err)
-	}
-	if _, err = New(config); !errors.Is(err, ErrRRset) {
-		t.Fatal("imported an expired key set", err)
+	// Any clock can load the set and learns the same lifetime.
+	for _, now := range []time.Time{until, until.Add(24 * time.Hour), until.Add(-31 * 24 * time.Hour)} {
+		config.Clock = timeshim.NewFake(now)
+		if server, err = New(config); err != nil {
+			t.Fatal(now, err)
+		}
+		if _, end := server.KeyLifetime(); !end.Equal(until) {
+			t.Fatal(now, end)
+		}
 	}
 }
 

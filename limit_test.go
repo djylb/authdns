@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -52,23 +53,34 @@ func TestFullBucketsRefuseNoSource(t *testing.T) {
 func TestSharedBucketKeepsRoomForCountedSources(t *testing.T) {
 	b := new(budget)
 	b.set(Limits{QueriesPerSecond: 10, PerPrefix: 4, Prefixes: 1, Slip: -1})
-	if !b.take(prefixAddress(0), 1) {
+	now := time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC)
+	take := func(source int, at time.Time) bool {
+		passed, _ := b.admit(prefixAddress(source), at, false)
+		return passed == verdictPass
+	}
+	if !take(0, now) {
 		t.Fatal("first source refused")
 	}
 	passed := 0
 	for i := 1; i <= 20; i++ {
-		if b.take(prefixAddress(i), 1) {
+		if take(i, now) {
 			passed++
 		}
 	}
 	if passed != 5 || b.overShared.Load() != 15 {
 		t.Fatalf("shared bucket passed %d, refused %d", passed, b.overShared.Load())
 	}
-	if !b.take(prefixAddress(0), 1) {
+	if !take(0, now) {
 		t.Fatal("counted source crowded out by the shared bucket")
 	}
-	if !b.take(prefixAddress(20), 2) {
+	if !take(20, now.Add(time.Second)) {
 		t.Fatal("shared bucket survived the second")
+	}
+	for range 10 {
+		take(20, now.Add(time.Second))
+	}
+	if take(20, now.Add(1500*time.Millisecond)) || !take(20, now.Add(-time.Hour)) {
+		t.Fatal("a clock that was set back kept the old second")
 	}
 }
 
@@ -92,7 +104,7 @@ func TestLimitReasons(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server := New(Config{Limits: test.limits})
 			for range 4 {
-				server.budget.admit(test.client, 1, true)
+				server.budget.admit(test.client, time.Unix(0, 0), true)
 			}
 			if got := server.Stats().Limited; got != test.want || got.Dropped() != got.Total()-got.Truncated {
 				t.Fatalf("got %+v, want %+v", got, test.want)
@@ -185,7 +197,7 @@ func TestByteReservationReturnsUnusedBytes(t *testing.T) {
 }
 
 func TestNegativeOptions(t *testing.T) {
-	for _, options := range []NetworkOptions{{UDPWorkers: -1}, {MaxTCPQueries: -1}, {WriteTimeout: -1}} {
+	for _, options := range []NetworkOptions{{UDPWorkers: -1}, {MaxTCPQueries: -1}, {WriteTimeout: -1}, {ServiceTimeout: -1}} {
 		if err := New(Config{}).Serve(t.Context(), nil, newMemoryListener(), options); !errors.Is(err, ErrConfig) {
 			t.Fatalf("%+v: %v", options, err)
 		}

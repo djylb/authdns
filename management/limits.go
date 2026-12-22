@@ -25,6 +25,11 @@ type QueryLimits struct {
 	Prefixes         int `json:"prefixes"`
 	Shared           int `json:"shared"`
 	Slip             int `json:"slip"`
+
+	Connections          int `json:"connections"`
+	ConnectionsPerPrefix int `json:"connectionsPerPrefix"`
+	Services             int `json:"services"`
+	ServicesPerPrefix    int `json:"servicesPerPrefix"`
 }
 
 // ResponseLimits is the JSON form of authdns.RRL.
@@ -43,6 +48,11 @@ type limited struct {
 	Shared    uint64 `json:"shared"`
 	Responses uint64 `json:"responses"`
 	Truncated uint64 `json:"truncated"`
+
+	Connections          uint64 `json:"connections"`
+	ConnectionsPerPrefix uint64 `json:"connectionsPerPrefix"`
+	Services             uint64 `json:"services"`
+	ServicesPerPrefix    uint64 `json:"servicesPerPrefix"`
 }
 
 const limitsKey = "limits"

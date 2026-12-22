@@ -439,7 +439,8 @@ type ZoneSigner interface {
 	KeyRecords() []dns.RR
 	MaximumTTL() uint32
 	// KeyLifetime reports when KeyRecords should be replaced and when their
-	// signatures expire if they were signed elsewhere. Zero means never.
+	// signatures expire if they were signed elsewhere, which ends the publication
+	// of the whole zone. Zero means never.
 	KeyLifetime() (refreshAt, validUntil time.Time)
 }
 
@@ -450,18 +451,14 @@ type Publisher interface {
 }
 
 // RefreshAt returns the earliest required re-signing or key change, including
-// the renewal of externally signed key records.
+// the renewal of externally signed key records. It is the current time for an
+// expired signature.
 func (s *Signer) RefreshAt(records []dns.RR) (time.Time, error) {
 	now := s.cfg.Clock.Now()
 	deadline := now.Add(s.cfg.Validity).Truncate(time.Second).Add(-s.cfg.RefreshBefore)
 	for _, rr := range records {
 		if signature, ok := rr.(*dns.RRSIG); ok {
-			remaining := signature.Expiration - dnsTime(now)
-			if remaining == 0 || remaining >= 1<<31 {
-				return time.Time{}, fmt.Errorf("%w: exported signature has expired", ErrRRset)
-			}
-			refresh := now.Truncate(time.Second).Add(time.Duration(remaining)*time.Second - s.cfg.RefreshBefore)
-			if refresh.Before(deadline) {
+			if refresh := signatureTime(signature.Expiration, now).Add(-s.cfg.RefreshBefore); refresh.Before(deadline) {
 				deadline = refresh
 			}
 		}

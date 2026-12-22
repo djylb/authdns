@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,12 +20,41 @@ import (
 // or to apply an application's outbound network policy.
 type DialFunc func(context.Context, string, string) (net.Conn, error)
 
-// FetchOptions configures AXFR and IXFR imports. Limits bounds data and
-// duration; no background refresh is scheduled.
+// FetchLimits bounds one Fetcher. Zero values choose 2 concurrent transfers, and
+// 1,000,000 records, 64 MiB of messages and 30 seconds per transfer. Messages of
+// every size that DNS permits are accepted.
+type FetchLimits struct {
+	Concurrent int
+	Records    int
+	Bytes      int64
+	Duration   time.Duration
+}
+
+func (l FetchLimits) normalized() (FetchLimits, error) {
+	if l.Concurrent == 0 {
+		l.Concurrent = 2
+	}
+	if l.Records == 0 {
+		l.Records = 1000000
+	}
+	if l.Bytes == 0 {
+		l.Bytes = 64 << 20
+	}
+	if l.Duration == 0 {
+		l.Duration = 30 * time.Second
+	}
+	if l.Concurrent < 1 || l.Records < 2 || l.Bytes < 1 || l.Duration <= 0 {
+		return FetchLimits{}, ErrConfig
+	}
+	return l, nil
+}
+
+// FetchOptions configures AXFR and IXFR imports. No background refresh is
+// scheduled.
 type FetchOptions struct {
 	Keys   []tsig.Key
 	Clock  timeshim.Clock
-	Limits Limits
+	Limits FetchLimits
 	Dial   DialFunc
 }
 
@@ -35,7 +65,7 @@ type Fetcher struct {
 	keys   transaction.Keyring
 	clock  timeshim.Clock
 	dial   DialFunc
-	limits Limits
+	limits FetchLimits
 	slots  chan struct{}
 }
 
@@ -45,7 +75,7 @@ func NewFetcher(options FetchOptions) (*Fetcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	limits, err := normalizeLimits(options.Limits)
+	limits, err := options.Limits.normalized()
 	if err != nil {
 		return nil, err
 	}
@@ -69,16 +99,27 @@ func (f *Fetcher) FetchAXFR(ctx context.Context, origin string, target Target) (
 
 // FetchIXFR asks a primary for changes since base. It returns base itself if
 // the SOA is current, or a new snapshot after a complete incremental or full
-// response. Older and unordered primary serials return ErrSerial. The caller
-// owns durable storage and publication of the result.
+// response. If the primary refuses the request or its changes cannot be applied
+// to base within the limits, it requests a full image once. Older and unordered
+// primary serials return ErrSerial, also from that image. The caller owns durable
+// storage and publication of the result.
 func (f *Fetcher) FetchIXFR(ctx context.Context, base *Snapshot, target Target) (*Snapshot, error) {
 	if base == nil || base.soa == nil {
 		return nil, ErrSnapshot
 	}
-	if len(base.body)+1 > f.limits.Records || base.bytes > f.limits.Bytes {
-		return nil, ErrLimit
+	snapshot, err := f.fetch(ctx, base.origin, base, target)
+	incremental := errors.Is(err, ErrResponse) || errors.Is(err, ErrSnapshot) || errors.Is(err, ErrLimit)
+	if !incremental || errors.Is(err, ErrAuthentication) || ctx.Err() != nil {
+		return snapshot, err
 	}
-	return f.fetch(ctx, base.origin, base, target)
+	snapshot, full := f.fetch(ctx, base.origin, nil, target)
+	if full == nil && !SerialAfter(snapshot.Serial(), base.Serial()) {
+		full = ErrSerial
+	}
+	if full != nil {
+		return nil, fmt.Errorf("%w; full transfer after: %w", full, err)
+	}
+	return snapshot, nil
 }
 
 func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, target Target) (*Snapshot, error) {
@@ -90,7 +131,7 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 	case f.slots <- struct{}{}:
 		defer func() { <-f.slots }()
 	default:
-		return nil, ErrLimit
+		return nil, exceeded("concurrent transfers")
 	}
 	bounded, cancel := timeshim.WithTimeout(ctx, f.clock, f.limits.Duration)
 	defer cancel()
@@ -120,6 +161,13 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 		return nil, err
 	}
 	stream := incoming{origin: origin, base: base, limits: f.limits}
+	// broken classifies a stream that ended or cannot be parsed.
+	broken := func(cause error) error {
+		if contextErr := bounded.Err(); contextErr != nil {
+			return contextErr
+		}
+		return fmt.Errorf("%w: %w", ErrResponse, cause)
+	}
 	var pending []byte
 	unsigned := 0
 	var signedAt uint64
@@ -129,53 +177,55 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 		}
 		var prefix [2]byte
 		if _, err = io.ReadFull(conn, prefix[:]); err != nil {
-			return nil, err
+			return nil, broken(err)
 		}
 		size := int(binary.BigEndian.Uint16(prefix[:]))
-		if size > stream.limits.MessageBytes || int64(size) > stream.limits.Bytes-stream.wireBytes {
-			return nil, ErrLimit
+		if int64(size) > stream.limits.Bytes-stream.wireBytes {
+			return nil, exceeded("bytes")
 		}
 		raw = make([]byte, size)
 		if _, err = io.ReadFull(conn, raw); err != nil {
-			return nil, err
+			return nil, broken(err)
 		}
 		var reply dns.Msg
 		if err = reply.Unpack(raw); err != nil {
-			return nil, err
+			return nil, broken(err)
 		}
 		sig := reply.IsTsig()
 		for i, rr := range reply.Extra {
 			if rr.Header().Rrtype == dns.TypeTSIG && i != len(reply.Extra)-1 {
-				return nil, ErrResponse
+				return nil, ErrAuthentication
 			}
 		}
 		switch {
 		case target.Unsigned:
 			if sig != nil {
-				return nil, ErrResponse
+				return nil, ErrAuthentication
 			}
 		case sig == nil:
 			unsigned++
 			// RFC 8945 section 5.3.1 permits up to 99 intervening frames.
 			if first || unsigned > 99 {
-				return nil, ErrResponse
+				return nil, fmt.Errorf("%w: unsigned %s", ErrAuthentication, dns.RcodeToString[reply.Rcode])
 			}
 			pending = append(pending, raw...)
 		default:
-			if sig.TimeSigned < signedAt || sig.Error != 0 || !sameName(sig.Hdr.Name, key) || dns.CanonicalName(sig.Algorithm) != credential.Algorithm || sig.Fudge == 0 || sig.Fudge > 300 || int(sig.MACSize) != credential.MACSize() {
-				return nil, ErrResponse
+			if err = transaction.VerifyReply(raw, sig, key, credential, f.clock.Now(), mac, pending, !first); err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrAuthentication, err)
 			}
-			if err = dns.TsigVerifyWithProvider(raw, transaction.Verifier{Secret: credential.Secret, Intervening: pending}, mac, !first); err != nil {
-				return nil, err
+			if sig.TimeSigned < signedAt {
+				return nil, fmt.Errorf("%w: time went backwards", ErrAuthentication)
 			}
 			signedAt = sig.TimeSigned
 			mac = sig.MAC
 			pending = pending[:0]
 			unsigned = 0
 		}
+		if reply.Response && reply.Id == request.Id && reply.Rcode != dns.RcodeSuccess {
+			return nil, RcodeError(reply.Rcode)
+		}
 		if !reply.Response || reply.Truncated || reply.Id != request.Id || reply.Opcode != dns.OpcodeQuery ||
-			reply.Rcode != dns.RcodeSuccess || len(reply.Answer) == 0 || len(reply.Question) > 1 ||
-			first && len(reply.Question) == 0 {
+			len(reply.Answer) == 0 || len(reply.Question) > 1 || first && len(reply.Question) == 0 {
 			return nil, ErrResponse
 		}
 		if len(reply.Question) == 1 {
@@ -190,7 +240,7 @@ func (f *Fetcher) fetch(ctx context.Context, origin string, base *Snapshot, targ
 		}
 		if snapshot != nil {
 			if sig == nil && !target.Unsigned {
-				return nil, ErrResponse
+				return nil, ErrAuthentication
 			}
 			if err = bounded.Err(); err != nil {
 				return nil, err

@@ -18,7 +18,9 @@ import (
 
 // Entry is one committed change. Wire contains concatenated uncompressed
 // records including proofs and signatures. A tombstone has Remove set. An entry
-// with Refused set has no content and replaces any zone of the same origin.
+// with Refused set has no content and replaces any zone of the same origin. An
+// entry with Replace set is a new start: it discards the previous image and its
+// transfer history, so its SOA serial may be lower.
 type Entry struct {
 	MaxAliasHops int `json:"maxAliasHops,omitempty"`
 	// Input is the editable primary image, excluding generated records.
@@ -35,6 +37,7 @@ type Entry struct {
 	Renew      bool      `json:"renew"`
 	Remove     bool      `json:"remove"`
 	Refused    bool      `json:"refused"`
+	Replace    bool      `json:"replace"`
 }
 
 // ZoneStore is an ordered durable log for one isolated view. Append must
@@ -54,7 +57,7 @@ type CheckpointStore interface {
 
 // RenewEntry materializes a lease change for a durable checkpoint.
 func RenewEntry(previous, renewal Entry) (Entry, error) {
-	if previous.Origin != renewal.Origin || previous.Remove || previous.Renew || previous.Refused || renewal.Refused || len(renewal.Wire) != 0 || !renewal.Renew || renewal.Remove || renewal.ValidUntil.IsZero() {
+	if previous.Origin != renewal.Origin || previous.Remove || previous.Renew || previous.Refused || renewal.Refused || renewal.Replace || len(renewal.Wire) != 0 || !renewal.Renew || renewal.Remove || renewal.ValidUntil.IsZero() {
 		return Entry{}, ErrRevision
 	}
 	previous.ValidUntil = renewal.ValidUntil
@@ -86,11 +89,11 @@ type DatabaseOptions struct {
 }
 
 type database struct {
-	wake    chan struct{}
-	flights map[string]*refreshCall
-	writing chan struct{}
-	options DatabaseOptions
-	mu      sync.Mutex
+	wake      chan struct{}
+	refreshes map[string]*refreshState
+	writing   chan struct{}
+	options   DatabaseOptions
+	mu        sync.Mutex
 }
 
 // Open replays a transactional catalog. Use Commit, Delete and Sync on this
@@ -100,7 +103,7 @@ func Open(ctx context.Context, config Config, options DatabaseOptions) (*Server,
 		return nil, ErrConfig
 	}
 	s := New(config)
-	s.db = &database{options: options, wake: make(chan struct{}), flights: make(map[string]*refreshCall)}
+	s.db = &database{options: options, wake: make(chan struct{}), refreshes: make(map[string]*refreshState)}
 	if err := s.Sync(ctx); err != nil {
 		return nil, err
 	}
@@ -320,7 +323,7 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 			next.revision = e.Revision
 		}
 		if e.Renew {
-			if _, ok := batch.Load(name); !ok || e.Remove || len(e.Wire) > 0 || e.ValidUntil.IsZero() {
+			if _, ok := batch.Load(name); !ok || e.Remove || e.Replace || len(e.Wire) > 0 || e.ValidUntil.IsZero() {
 				return ErrZone
 			}
 			if previous, found := latest[name]; found && !previous.Renew {
@@ -339,7 +342,7 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 		}
 		if e.Remove {
 			_, staged := latest[name]
-			if len(e.Wire) != 0 || e.Refused || !staged && next.zones[name] == nil {
+			if len(e.Wire) != 0 || e.Refused || e.Replace || !staged && next.zones[name] == nil {
 				return ErrZone
 			}
 			batch.Remove(name)
@@ -348,7 +351,7 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 			continue
 		}
 		if e.Refused {
-			if len(e.Wire)+len(e.Input) != 0 || e.MaxAliasHops != 0 || !e.ValidUntil.IsZero() || !e.RefreshAt.IsZero() {
+			if len(e.Wire)+len(e.Input) != 0 || e.Replace || e.MaxAliasHops != 0 || !e.ValidUntil.IsZero() || !e.RefreshAt.IsZero() {
 				return ErrZone
 			}
 			batch.Remove(name)
@@ -365,6 +368,9 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 			if err != nil {
 				return err
 			}
+		}
+		if e.Replace {
+			batch.Remove(name)
 		}
 		if err = batch.Publish(snap); err != nil {
 			return err
@@ -488,159 +494,6 @@ func (s *Server) apply(ctx context.Context, entries []Entry, write bool, pinned 
 	close(s.db.wake)
 	s.db.wake = make(chan struct{})
 	return nil
-}
-
-// Secondary pulls one explicitly configured zone. Use a separate database
-// from writable primaries. Notify can be passed to transfer.Config.OnNotify.
-type Secondary struct {
-	Server  *Server
-	Fetcher *transfer.Fetcher
-	Origin  string
-	Primary transfer.Target
-}
-
-// Notify treats an authenticated NOTIFY as a hint. The source and origin
-// must match the configured primary. The advertised serial is never trusted.
-func (r Secondary) Notify(ctx context.Context, n transfer.Notice) error {
-	name, err := Name(r.Origin)
-	if err != nil || name != n.Origin || r.Primary.Address.Addr().Unmap() != n.Peer.Unmap() {
-		return ErrZone
-	}
-	if r.Server == nil || r.Server.db == nil || r.Fetcher == nil {
-		return ErrConfig
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	call, start := r.begin(name)
-	if start {
-		go r.complete(ctx, name, call)
-	}
-	return nil
-}
-
-type refreshCall struct {
-	done chan struct{}
-	wait time.Duration
-	err  error
-}
-
-func (r Secondary) begin(name string) (*refreshCall, bool) {
-	d := r.Server.db
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if active := d.flights[name]; active != nil {
-		return active, false
-	}
-	call := &refreshCall{done: make(chan struct{})}
-	d.flights[name] = call
-	return call, true
-}
-
-func (r Secondary) complete(ctx context.Context, name string, call *refreshCall) {
-	call.wait, call.err = r.refresh(ctx, name)
-	d := r.Server.db
-	d.mu.Lock()
-	delete(d.flights, name)
-	close(call.done)
-	d.mu.Unlock()
-}
-
-// WaitRefresh waits for an in-flight notification or scheduled refresh.
-func (r Secondary) WaitRefresh(ctx context.Context) error {
-	name, err := Name(r.Origin)
-	if err != nil || r.Server == nil || r.Server.db == nil {
-		return ErrConfig
-	}
-	d := r.Server.db
-	d.mu.Lock()
-	call := d.flights[name]
-	d.mu.Unlock()
-	if call == nil {
-		return nil
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-call.done:
-		return call.err
-	}
-}
-
-// Refresh performs AXFR initially, then IXFR. On success it renews the lease
-// from SOA EXPIRE and returns the next refresh interval. On failure it keeps
-// the previous publication and returns SOA RETRY when available. It never
-// replaces a refused name.
-func (r Secondary) Refresh(ctx context.Context) (time.Duration, error) {
-	s := r.Server
-	name, err := Name(r.Origin)
-	if s == nil || s.db == nil || r.Fetcher == nil || err != nil {
-		return 0, ErrConfig
-	}
-	call, start := r.begin(name)
-	if start {
-		r.complete(ctx, name, call)
-	} else {
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-call.done:
-		}
-	}
-	return call.wait, call.err
-}
-
-func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, error) {
-	s := r.Server
-	var err error
-	old := s.view.Load()
-	initial := old.zones[name]
-	if initial != nil && initial.refused {
-		return 0, ErrZone
-	}
-	base, exists := old.journal.Load(name)
-	var snap *transfer.Snapshot
-	var retry time.Duration
-	if exists {
-		retry = time.Second * time.Duration(old.zones[name].soa.Retry)
-		// The transfer base survives lease expiry. An unchanged SOA can
-		// renew the lease only if the image still passes verification.
-		snap, err = r.Fetcher.FetchIXFR(ctx, base, r.Primary)
-	} else {
-		snap, err = r.Fetcher.FetchAXFR(ctx, name, r.Primary)
-	}
-	if err != nil {
-		return retry, err
-	}
-	records := snap.Records()
-	soa := records[0].(*dns.SOA)
-	if soa.Expire == 0 {
-		return retry, ErrZone
-	}
-	now := s.clock.Now()
-	until := now.Add(time.Second * time.Duration(soa.Expire))
-	for {
-		old = s.view.Load()
-		if current, _ := old.journal.Load(name); current != base || old.zones[name] != initial {
-			return retry, ErrRevision
-		}
-		e := Entry{Origin: name, Revision: old.revision + 1, Actor: r.Primary.KeyName, At: now, ValidUntil: until}
-		if snap == base {
-			e.Renew = true
-		} else {
-			e.Wire = snap.Wire()
-			e.snapshot = snap
-		}
-		err = s.apply(ctx, []Entry{e}, true, nil, 0)
-		if errors.Is(err, ErrRevision) && s.view.Load() != old && ctx.Err() == nil {
-			continue
-		}
-		if err != nil {
-			return retry, err
-		}
-		break
-	}
-	return time.Second * time.Duration(soa.Refresh), nil
 }
 
 // RefreshAt returns when a locally signed zone next needs a new publication, to

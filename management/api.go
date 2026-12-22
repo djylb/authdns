@@ -1,5 +1,8 @@
 // Package management provides an authenticated, versioned JSON control plane
 // for a single transactional authdns view. Mount one handler per tenant.
+//
+// A name in a path is one segment. Percent-encode what is special there, such
+// as the "/" of the reverse zones of RFC 2317 (0%2F26.2.0.192.in-addr.arpa).
 package management
 
 import (
@@ -8,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,7 +119,24 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, http.StatusForbidden)
 		return
 	}
-	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
+	parts := strings.Split(r.URL.EscapedPath(), "/")
+	for i, part := range parts {
+		plain, err := url.PathUnescape(part)
+		if err != nil {
+			failure(w, http.StatusBadRequest)
+			return
+		}
+		parts[i] = plain
+	}
+	if len(parts) < 3 || parts[0] != "" || parts[1] != "v1" {
+		failure(w, http.StatusNotFound)
+		return
+	}
+	resource := ""
+	if len(parts) == 3 {
+		resource = parts[2]
+	}
+	if resource == "status" && r.Method == http.MethodGet {
 		respond(w, struct {
 			Revision         uint64  `json:"revision"`
 			AlgorithmVersion int     `json:"algorithmVersion"`
@@ -123,7 +144,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}{a.Server.Revision(), smart.AlgorithmVersion, limited(a.Server.Stats().Limited)})
 		return
 	}
-	if r.URL.Path == "/v1/zones" && r.Method == http.MethodGet {
+	if resource == zones && r.Method == http.MethodGet {
 		published, rev := a.Server.Zones()
 		list := make([]Origin, len(published))
 		for i, zone := range published {
@@ -133,11 +154,11 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, list)
 		return
 	}
-	if a.Health != nil && r.URL.Path == "/v1/health" {
+	if a.Health != nil && resource == "health" {
 		a.health(w, r, actor)
 		return
 	}
-	if r.URL.Path == "/v1/limits" {
+	if resource == "limits" {
 		if !allow(w, r, http.MethodGet, http.MethodPut, http.MethodDelete) {
 			return
 		}
@@ -145,8 +166,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.limits(w, r)
 		return
 	}
-	parts := strings.Split(r.URL.Path, "/")
-	if len(parts) != 4 || parts[0] != "" || parts[1] != "v1" || parts[3] == "" {
+	if len(parts) != 4 || parts[3] == "" {
 		failure(w, http.StatusNotFound)
 		return
 	}

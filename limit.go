@@ -5,12 +5,14 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
-// Limits bounds UDP work and retained prefix keys. In every field zero selects
-// the default and a negative value removes that limit. Source prefixes are IPv4
-// /24 or IPv6 /56. One response reserves 1232 bytes before evaluation; unused
-// bytes are returned after packing. TCP has separate limits.
+// Limits bounds UDP work, retained prefix keys and concurrent use of the
+// listeners. In every field zero selects the default and a negative value
+// removes that limit. Source prefixes are IPv4 /24 or IPv6 /56. One response
+// reserves 1232 bytes before evaluation; unused bytes are returned after packing.
+// A second starts with the first query after the previous one ended.
 type Limits struct {
 	// QueriesPerSecond bounds the evaluated queries of all sources. Default 20,000.
 	QueriesPerSecond int
@@ -29,9 +31,21 @@ type Limits struct {
 	// retry over TCP. The default is 2; a negative value drops all of them.
 	// At most QueriesPerSecond such responses are sent in addition.
 	Slip int
+	// Connections bounds the open TCP and TLS connections of all listeners of
+	// Serve and ServeTLS together. Default 256.
+	Connections int
+	// ConnectionsPerPrefix bounds those of one source prefix. Default 32.
+	ConnectionsPerPrefix int
+	// Services bounds the updates, notifications and transfers in progress over
+	// UDP, TCP and TLS. Default 64. A datagram over the limit gets no answer, and
+	// a connection over it is closed.
+	Services int
+	// ServicesPerPrefix bounds those of one source prefix. Default 8.
+	ServicesPerPrefix int
 }
 
-// LimitStats counts queries over a limit, by the limit that stopped them.
+// LimitStats counts queries over a limit, by the limit that stopped them, and
+// separately the refused connections and services.
 type LimitStats struct {
 	// Queries and Bytes count the server-wide limits.
 	Queries uint64
@@ -46,9 +60,17 @@ type LimitStats struct {
 	// Truncated is how many of all these were allowed a truncated response.
 	// The remaining ones were dropped.
 	Truncated uint64
+	// Connections and ConnectionsPerPrefix count connections closed at once.
+	Connections          uint64
+	ConnectionsPerPrefix uint64
+	// Services and ServicesPerPrefix count updates, notifications and transfers
+	// that were not started.
+	Services          uint64
+	ServicesPerPrefix uint64
 }
 
-// Total returns the number of queries over any limit.
+// Total returns the number of queries over any limit. Connections and services
+// are not queries.
 func (s LimitStats) Total() uint64 {
 	return s.Queries + s.Bytes + s.Source + s.Shared + s.Responses
 }
@@ -57,13 +79,17 @@ func (s LimitStats) Total() uint64 {
 func (s LimitStats) Dropped() uint64 { return s.Total() - min(s.Total(), s.Truncated) }
 
 const (
-	unlimited       = math.MaxInt
-	defaultBuckets  = 4096
-	defaultSlip     = 2
-	reservedReply   = 1232
-	defaultQueries  = 20_000
-	defaultPrefix   = 200
-	defaultByteRate = 8 << 20
+	unlimited                = math.MaxInt
+	defaultBuckets           = 4096
+	defaultSlip              = 2
+	reservedReply            = 1232
+	defaultQueries           = 20_000
+	defaultPrefix            = 200
+	defaultByteRate          = 8 << 20
+	defaultConnections       = 256
+	defaultPrefixConnections = 32
+	defaultServices          = 64
+	defaultPrefixServices    = 8
 )
 
 // bound applies the shared meaning of a limit: zero is the default and a
@@ -92,8 +118,25 @@ func slips(excess, every int) bool { return every > 0 && excess%every == 0 }
 // buckets counts events per key within one second. Keys beyond the capacity
 // share one bucket, so a full table never refuses a new key by itself.
 type buckets[K comparable] struct {
+	start  time.Time
 	counts map[K]int
 	shared int
+	// window numbers the seconds, from one.
+	window uint64
+}
+
+// advance starts a new window if the current one is over. A clock that was set
+// back ends it too. Concurrent queries may read the clock in another order than
+// they arrive here, which is less than a second apart.
+func (b *buckets[K]) advance(now time.Time) bool {
+	elapsed := now.Sub(b.start)
+	if b.window != 0 && elapsed < time.Second && elapsed > -time.Second {
+		return false
+	}
+	b.reset()
+	b.start = now
+	b.window++
+	return true
 }
 
 func (b *buckets[K]) reset() {
@@ -128,7 +171,6 @@ type budget struct {
 	sources     buckets[netip.Prefix]
 	config      Limits // as set
 	limits      Limits // normalized
-	second      int64
 	queries     int
 	bytes       int
 	excess      int
@@ -139,7 +181,6 @@ type budget struct {
 	overSource  atomic.Uint64
 	overShared  atomic.Uint64
 	truncated   atomic.Uint64
-	initialized bool
 	// enabled is false without any limit, so that the query path takes no lock.
 	enabled atomic.Bool
 }
@@ -155,56 +196,61 @@ func (l Limits) normalized() Limits {
 	}
 	l.Shared = bound(l.Shared, shared)
 	l.Slip = slipEvery(l.Slip)
+	l.Connections = bound(l.Connections, defaultConnections)
+	l.ConnectionsPerPrefix = bound(l.ConnectionsPerPrefix, defaultPrefixConnections)
+	l.Services = bound(l.Services, defaultServices)
+	l.ServicesPerPrefix = bound(l.ServicesPerPrefix, defaultPrefixServices)
 	return l
 }
 
-// SetLimits replaces the UDP limits while the server is running. Queries already
-// counted in the current second still count. Nothing is counted while
-// QueriesPerSecond, PerPrefix and BytesPerSecond are all negative.
-func (s *Server) SetLimits(limits Limits) { s.budget.set(limits) }
+// SetLimits replaces the limits while the server is running. Queries already
+// counted in the current second still count, and connections and services in
+// progress continue. No query is counted while QueriesPerSecond, PerPrefix and
+// BytesPerSecond are all negative.
+func (s *Server) SetLimits(limits Limits) {
+	s.budget.mu.Lock()
+	defer s.budget.mu.Unlock()
+	s.budget.set(limits)
+	applied := &s.budget.limits
+	s.connections.set(applied.Connections, applied.ConnectionsPerPrefix)
+	s.services.set(applied.Services, applied.ServicesPerPrefix)
+}
 
-// Limits returns the UDP limits as they were set.
+// Limits returns the limits as they were set.
 func (s *Server) Limits() Limits {
 	s.budget.mu.Lock()
 	defer s.budget.mu.Unlock()
 	return s.budget.config
 }
 
+// set requires mu, or an unshared budget.
 func (b *budget) set(limits Limits) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.config, b.limits = limits, limits.normalized()
 	b.enabled.Store(limits.QueriesPerSecond >= 0 || limits.PerPrefix >= 0 || limits.BytesPerSecond >= 0)
 }
 
-// take admits a message that has no truncated form.
-func (b *budget) take(address netip.Addr, second int64) bool {
-	return b.admit(address, second, false) == verdictPass
-}
-
-// admit accounts for one message. Every passed message must be finished; a
-// truncated or dropped one must not. Callers skip both unless enabled is set.
-func (b *budget) admit(address netip.Addr, second int64, truncatable bool) verdict {
+// admit accounts for one message. Every passed message must be finished with the
+// returned window; a truncated or dropped one must not. Callers skip both unless
+// enabled is set.
+func (b *budget) admit(address netip.Addr, now time.Time, truncatable bool) (verdict, uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if second > b.second || !b.initialized {
-		b.second, b.queries, b.bytes, b.excess, b.slipped = second, 0, 0, 0, 0
-		b.initialized = true
-		b.sources.reset()
+	if b.sources.advance(now) {
+		b.queries, b.bytes, b.excess, b.slipped = 0, 0, 0, 0
 	}
 	reason, excess := b.check(address)
 	if reason == nil {
 		b.queries++
 		b.bytes += reservedReply
-		return verdictPass
+		return verdictPass, b.sources.window
 	}
 	reason.Add(1)
 	if !truncatable || !address.IsValid() || b.slipped >= b.limits.QueriesPerSecond || !slips(excess, b.limits.Slip) {
-		return verdictDrop
+		return verdictDrop, 0
 	}
 	b.slipped++
 	b.truncated.Add(1)
-	return verdictTruncate
+	return verdictTruncate, 0
 }
 
 // check returns the counter of the exceeded limit, or nil, and how far that
@@ -235,10 +281,10 @@ func (b *budget) check(address netip.Addr) (reason *atomic.Uint64, excess int) {
 	}
 }
 
-func (b *budget) finish(second int64, size int) {
+func (b *budget) finish(window uint64, size int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if second == b.second {
+	if window == b.sources.window {
 		b.bytes -= reservedReply - size
 	}
 }
@@ -249,6 +295,8 @@ func (s *Server) limitStats() LimitStats {
 		Queries: b.overQueries.Load(), Bytes: b.overBytes.Load(),
 		Source: b.overSource.Load(), Shared: b.overShared.Load(),
 		Responses: s.rrl.over.Load(), Truncated: b.truncated.Load() + s.rrl.truncated.Load(),
+		Connections: s.connections.overTotal.Load(), ConnectionsPerPrefix: s.connections.overPrefix.Load(),
+		Services: s.services.overTotal.Load(), ServicesPerPrefix: s.services.overPrefix.Load(),
 	}
 }
 

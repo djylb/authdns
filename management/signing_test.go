@@ -67,26 +67,35 @@ func TestSigning(t *testing.T) {
 		t.Fatalf("%+v", document)
 	}
 	post(SigningRequest{Change: []SigningKey{second}}, http.StatusConflict)
-	observe := func(applied uint64, parent [][]string, want string) {
+	observe := func(applied uint64, parent []SigningParent, want string) {
 		t.Helper()
 		post(SigningRequest{Observation: &SigningObservation{Applied: applied, Parent: parent}}, http.StatusOK)
 		if document.Wait == nil || document.Wait.For != want {
 			t.Fatalf("%+v %+v", document, document.Wait)
 		}
 	}
-	post(SigningRequest{Observation: &SigningObservation{Applied: document.Step + 1}}, http.StatusBadRequest)
+	observe(document.Step+1, nil, "adopt")
 	observe(document.Step, nil, "caches")
 	clock.Advance(300 * time.Second)
 	observe(document.Step, nil, "servers")
 	if document.Phase != "parent" || len(document.Parent) != 1 || len(document.Signals) != 2 {
 		t.Fatalf("%+v", document)
 	}
-	observe(document.Step, [][]string{document.Parent, {}}, "parent")
-	observe(document.Step, [][]string{document.Parent, document.Parent}, "nothing")
+	observe(document.Step, []SigningParent{{Known: true, DS: document.Parent}, {}}, "parent")
+	observe(document.Step, []SigningParent{{Known: true, DS: document.Parent}, {Known: true, DS: document.Parent}}, "nothing")
 
 	post(SigningRequest{Drop: []SigningDrop{{DNSKEY: first.DNSKEY, Successor: &second}}, Observation: &SigningObservation{Applied: document.Step}}, http.StatusOK)
 	if len(document.Keys) != 1 || document.Keys[0].DNSKEY != second.DNSKEY || document.Exposure == nil || document.Exposure.Parent != "first" || !document.Exposure.FailUntil.After(clock.Now()) {
 		t.Fatalf("%+v %+v", document, document.Exposure)
+	}
+	present := &SigningObservation{Latest: 40, Parent: []SigningParent{{Known: true, DS: document.Parent}}}
+	post(SigningRequest{Drop: []SigningDrop{{DNSKEY: second.DNSKEY}}, Observation: present}, http.StatusConflict)
+	post(SigningRequest{Adopt: []SigningKey{second}}, http.StatusBadRequest)
+	old := key("example.")
+	old.Role = "standby"
+	post(SigningRequest{Adopt: []SigningKey{second, old}, Observation: present}, http.StatusOK)
+	if document.Step != 41 || document.Phase != "stable" || len(document.Keys) != 2 || !document.Keys[1].Leaving || len(document.Parent) != 1 {
+		t.Fatalf("%+v", document)
 	}
 	call(http.MethodGet, "", "", http.StatusOK)
 	state, _, err := SigningState(t.Context(), registry, "EXAMPLE.")

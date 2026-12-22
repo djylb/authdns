@@ -14,27 +14,28 @@ import (
 
 	"github.com/djylb/authdns/internal/rrcheck"
 	"github.com/djylb/authdns/transfer"
-
+	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
 
 // NetworkOptions bounds listeners independently of DNS query semantics. Zero
-// values select 4 UDP workers, 256 TCP connections (32 per source prefix),
-// 128 requests per TCP connection, 2-second reads/writes and a 2-minute lifetime.
-// Negative values are an error.
+// values select 4 UDP workers, 128 requests per TCP connection, 2-second
+// reads/writes, a 2-minute lifetime and a 5-second service timeout. Negative
+// values are an error. Limits bounds connections and services.
 // Transfers, incoming NOTIFY and updates need an explicit handler. Replace the
 // policies of installed handlers with their SetPolicy methods while serving.
 type NetworkOptions struct {
-	secure             Transport
-	Transfers          *transfer.Handler
-	Updates            UpdateService
-	OnError            func(error)
+	secure    Transport
+	Transfers *transfer.Handler
+	Updates   UpdateService
+	OnError   func(error)
+	// ServiceTimeout ends the context of an update, a notification or a transfer
+	// request over UDP. Transfers over a stream have transfer.Limits.Duration.
+	ServiceTimeout     time.Duration
 	ReadTimeout        time.Duration
 	WriteTimeout       time.Duration
 	ConnectionLifetime time.Duration
 	UDPWorkers         int
-	MaxTCPConnections  int
-	MaxTCPPerPrefix    int
 	MaxTCPQueries      int
 }
 
@@ -44,12 +45,6 @@ func networkDefaults(options NetworkOptions) NetworkOptions {
 	}
 	if options.UDPWorkers == 0 {
 		options.UDPWorkers = 4
-	}
-	if options.MaxTCPConnections == 0 {
-		options.MaxTCPConnections = 256
-	}
-	if options.MaxTCPPerPrefix == 0 {
-		options.MaxTCPPerPrefix = 32
 	}
 	if options.MaxTCPQueries == 0 {
 		options.MaxTCPQueries = 128
@@ -63,12 +58,15 @@ func networkDefaults(options NetworkOptions) NetworkOptions {
 	if options.ConnectionLifetime == 0 {
 		options.ConnectionLifetime = 2 * time.Minute
 	}
+	if options.ServiceTimeout == 0 {
+		options.ServiceTimeout = 5 * time.Second
+	}
 	return options
 }
 
 func (o NetworkOptions) valid() bool {
-	return min(o.UDPWorkers, o.MaxTCPConnections, o.MaxTCPPerPrefix, o.MaxTCPQueries) >= 0 &&
-		min(o.ReadTimeout, o.WriteTimeout, o.ConnectionLifetime) >= 0
+	return min(o.UDPWorkers, o.MaxTCPQueries) >= 0 &&
+		min(o.ReadTimeout, o.WriteTimeout, o.ConnectionLifetime, o.ServiceTimeout) >= 0
 }
 
 // ListenAndServe binds a matching TCP/UDP address and serves until cancellation.
@@ -88,7 +86,10 @@ func (s *Server) ListenAndServe(ctx context.Context, address string, options Net
 }
 
 // Serve takes ownership of its non-nil sockets and closes them before returning.
-// UDP uses a fixed number of workers and the raw AppendReply path. TCP framing
+// UDP uses a fixed number of workers and the raw AppendReply path. Updates,
+// notifications and transfers run beside these workers in the slots of
+// Limits.Services, so that a slow one never delays queries. Serve waits for
+// them. TCP framing
 // uses the mature DNS library, with bounded connections and explicit write
 // deadlines added here. Kernel deadlines use wall time. The engine and each
 // handler use their configured injectable Clock.
@@ -132,7 +133,7 @@ func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener
 	var tcpDone chan error
 	var listener *boundedListener
 	if tcp != nil {
-		listener = newBoundedListener(tcp, options)
+		listener = newBoundedListener(tcp, options, &s.connections)
 		tcpServer = &dns.Server{
 			Listener: listener, ReadTimeout: options.ReadTimeout,
 			IdleTimeout:   func() time.Duration { return options.ReadTimeout },
@@ -167,7 +168,7 @@ func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener
 	if udp != nil {
 		for range options.UDPWorkers {
 			workers.Go(func() {
-				if err := s.servePackets(runCtx, udp, options); err != nil {
+				if err := s.servePackets(runCtx, udp, options, &workers); err != nil {
 					select {
 					case failures <- err:
 					default:
@@ -216,7 +217,7 @@ func joinClose(cause, err error) error {
 	return errors.Join(cause, err)
 }
 
-func (s *Server) servePackets(ctx context.Context, conn net.PacketConn, options NetworkOptions) error {
+func (s *Server) servePackets(ctx context.Context, conn net.PacketConn, options NetworkOptions, group *sync.WaitGroup) error {
 	packet := make([]byte, dns.MaxMsgSize)
 	buffer := make([]byte, 0, 1232)
 	for {
@@ -228,83 +229,139 @@ func (s *Server) servePackets(ctx context.Context, conn net.PacketConn, options 
 			return err
 		}
 		client := Client{Address: peerAddress(peer)}
-		buffer, err = s.packetReply(ctx, buffer[:0], packet[:n], client, options)
+		if serve, timeout := options.service(packet[:n], client.Transport); serve != nil {
+			s.startService(ctx, group, service{serve: serve, timeout: timeout, packet: packet[:n], client: client, send: func(reply []byte) error {
+				return options.sendPacket(conn, reply, peer)
+			}})
+			continue
+		}
+		buffer, err = s.AppendReply(ctx, buffer[:0], packet[:n], client)
 		if err != nil {
 			continue
 		}
-		if err = conn.SetWriteDeadline(time.Now().Add(options.WriteTimeout)); err == nil {
-			_, err = conn.WriteTo(buffer, peer)
-		}
-		if err != nil && options.OnError != nil {
+		if err = options.sendPacket(conn, buffer, peer); err != nil && options.OnError != nil {
 			options.OnError(err)
 		}
 	}
 }
 
-func (s *Server) packetReply(ctx context.Context, buffer, packet []byte, client Client, options NetworkOptions) ([]byte, error) {
-	service := options.service(packet)
-	if service == nil {
-		return s.AppendReply(ctx, buffer, packet, client)
+func (o NetworkOptions) sendPacket(conn net.PacketConn, packet []byte, peer net.Addr) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(o.WriteTimeout)); err != nil {
+		return err
 	}
-	second := s.clock.Now().Unix()
-	counted := s.budget.enabled.Load()
-	if counted && !s.budget.take(client.Address, second) {
-		return buffer, ErrLimited
-	}
-	var reply []byte
-	err := service(ctx, packet, client, func(message []byte) error {
-		reply = message
-		return nil
-	})
-	if counted {
-		s.budget.finish(second, len(reply))
-	}
-	if err != nil {
-		return buffer, err
-	}
-	return append(buffer, reply...), nil
+	_, err := conn.WriteTo(packet, peer)
+	return err
+}
+
+type serviceFunc func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error
+
+// service is one request that a handler answers instead of the query engine.
+type service struct {
+	serve   serviceFunc
+	send    func([]byte) error
+	packet  []byte
+	client  Client
+	timeout time.Duration
 }
 
 // service selects the handler of a request that is not an ordinary query, or
-// nil. Datagram and stream listeners share this dispatch.
-func (o NetworkOptions) service(packet []byte) func(context.Context, []byte, Client, func([]byte) error) error {
+// nil, and its deadline, or zero if the handler has its own. Datagram and stream
+// listeners share this dispatch. Responses are never dispatched.
+func (o NetworkOptions) service(packet []byte, transport Transport) (serviceFunc, time.Duration) {
+	if len(packet) < 12 || packet[2]&0x80 != 0 {
+		return nil, 0
+	}
+	opcode := int(packet[2]>>3) & 15
 	switch {
-	case len(packet) < 12:
-		return nil
-	case o.Updates != nil && int(packet[2]>>3)&15 == dns.OpcodeUpdate:
+	case o.Updates != nil && opcode == dns.OpcodeUpdate:
 		return func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error {
 			reply, err := o.Updates.ServeUpdate(ctx, packet, client)
 			if err != nil {
 				return err
 			}
 			return send(reply)
-		}
-	case o.Transfers != nil && transfer.Accepts(packet):
+		}, o.ServiceTimeout
+	case o.Transfers == nil || !transfer.Accepts(packet):
+		return nil, 0
+	case !transport.IsStream():
 		return func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error {
-			if client.Transport.IsStream() {
-				return o.Transfers.Stream(ctx, packet, client.Address, send)
-			}
 			reply, err := o.Transfers.Packet(ctx, packet, client.Address)
 			if err != nil {
 				return err
 			}
 			return send(reply)
+		}, o.ServiceTimeout
+	}
+	stream := func(ctx context.Context, packet []byte, client Client, send func([]byte) error) error {
+		return o.Transfers.Stream(ctx, packet, client.Address, send)
+	}
+	if opcode == dns.OpcodeNotify {
+		return stream, o.ServiceTimeout
+	}
+	return stream, 0
+}
+
+// startService answers one datagram outside the workers of ordinary queries. A
+// datagram over a limit gets no reply: its sender could not authenticate one.
+func (s *Server) startService(ctx context.Context, group *sync.WaitGroup, request service) {
+	var window uint64
+	counted := s.budget.enabled.Load()
+	if counted {
+		admitted, current := s.budget.admit(request.client.Address, s.clock.Now(), false)
+		if admitted != verdictPass {
+			return
+		}
+		window = current
+	}
+	finish := func(size int) {
+		if counted {
+			s.budget.finish(window, size)
 		}
 	}
-	return nil
+	prefix, ok := s.services.acquire(request.client.Address)
+	if !ok {
+		finish(0)
+		return
+	}
+	request.packet = slices.Clone(request.packet)
+	group.Go(func() {
+		defer s.services.release(prefix)
+		size := 0
+		defer func() { finish(size) }()
+		send := request.send
+		request.send = func(reply []byte) error {
+			size = len(reply)
+			return send(reply)
+		}
+		request.client.Verified = s.cookies.verifies(request.packet, request.client.Address, s.clock.Now())
+		_ = s.runService(ctx, request)
+	})
+}
+
+// runService calls the handler with its deadline. The caller holds a slot.
+func (s *Server) runService(ctx context.Context, request service) error {
+	if request.timeout > 0 {
+		bounded, cancel := timeshim.WithTimeout(ctx, s.clock, request.timeout)
+		defer cancel()
+		ctx = bounded
+	}
+	return request.serve(ctx, request.packet, request.client, request.send)
 }
 
 // serveStream handles one framed message. Requests with a transaction
 // signature are processed from their original bytes.
 func (s *Server) serveStream(ctx context.Context, writer dns.ResponseWriter, request *dns.Msg, options NetworkOptions) {
-	addr, ok := writer.RemoteAddr().(*wireAddr)
-	if ok {
-		if service := options.service(addr.packet); service != nil {
-			client := Client{Address: peerAddress(addr.Addr), Transport: options.secure}
-			err := service(ctx, addr.packet, client, func(message []byte) error {
-				_, writeErr := writer.Write(message)
-				return writeErr
-			})
+	if addr, ok := writer.RemoteAddr().(*wireAddr); ok {
+		if serve, timeout := options.service(addr.packet, options.secure); serve != nil {
+			client := Client{Address: peerAddress(addr.Addr), Transport: options.secure, Verified: true}
+			err := ErrLimited
+			if prefix, free := s.services.acquire(client.Address); free {
+				err = s.runService(ctx, service{serve: serve, timeout: timeout, packet: addr.packet, client: client, send: func(message []byte) error {
+					_, writeErr := writer.Write(message)
+					return writeErr
+				}})
+				s.services.release(prefix)
+			}
 			if err != nil {
 				// A partial transfer must not look complete.
 				err = joinClose(err, writer.Close())
@@ -363,15 +420,15 @@ func peerAddress(address net.Addr) netip.Addr {
 type boundedListener struct {
 	net.Listener
 
-	options  NetworkOptions
-	mu       sync.Mutex
-	conns    map[*deadlineConn]netip.Prefix
-	prefixes map[netip.Prefix]int
-	closed   bool
+	slots   *slots
+	options NetworkOptions
+	mu      sync.Mutex
+	conns   map[*deadlineConn]struct{}
+	closed  bool
 }
 
-func newBoundedListener(listener net.Listener, options NetworkOptions) *boundedListener {
-	return &boundedListener{Listener: listener, options: options, conns: make(map[*deadlineConn]netip.Prefix), prefixes: make(map[netip.Prefix]int)}
+func newBoundedListener(listener net.Listener, options NetworkOptions, connections *slots) *boundedListener {
+	return &boundedListener{Listener: listener, slots: connections, options: options, conns: make(map[*deadlineConn]struct{})}
 }
 
 func (l *boundedListener) Accept() (net.Conn, error) {
@@ -380,27 +437,25 @@ func (l *boundedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		address := peerAddress(conn.RemoteAddr())
-		prefix := sourcePrefix(address)
-		l.mu.Lock()
-		if l.closed || len(l.conns) >= l.options.MaxTCPConnections || !address.IsValid() || l.prefixes[prefix] >= l.options.MaxTCPPerPrefix {
-			l.mu.Unlock()
+		prefix, ok := l.slots.acquire(peerAddress(conn.RemoteAddr()))
+		if !ok {
 			_ = conn.Close()
 			continue
 		}
 		now := time.Now()
-		wrapped := &deadlineConn{Conn: conn, owner: l, expires: now.Add(l.options.ConnectionLifetime)}
+		wrapped := &deadlineConn{Conn: conn, owner: l, prefix: prefix, expires: now.Add(l.options.ConnectionLifetime)}
+		l.mu.Lock()
+		l.conns[wrapped] = struct{}{}
+		closed := l.closed
+		l.mu.Unlock()
 		if l.options.secure == DoT {
 			// A TLS read can write handshake data before the first DNS frame.
-			if err = conn.SetDeadline(now.Add(min(l.options.ReadTimeout, l.options.ConnectionLifetime))); err != nil {
-				l.mu.Unlock()
-				_ = conn.Close()
-				continue
-			}
+			err = conn.SetDeadline(now.Add(min(l.options.ReadTimeout, l.options.ConnectionLifetime)))
 		}
-		l.conns[wrapped] = prefix
-		l.prefixes[prefix]++
-		l.mu.Unlock()
+		if closed || err != nil {
+			_ = wrapped.Close()
+			continue
+		}
 		return wrapped, nil
 	}
 }
@@ -448,6 +503,7 @@ type deadlineConn struct {
 
 	frame    atomic.Pointer[wireAddr]
 	owner    *boundedListener
+	prefix   netip.Prefix
 	expires  time.Time
 	once     sync.Once
 	closeErr error
@@ -482,19 +538,15 @@ func (c *deadlineConn) Close() error {
 	c.once.Do(func() {
 		c.closeErr = c.Conn.Close()
 		c.owner.mu.Lock()
-		prefix := c.owner.conns[c]
 		delete(c.owner.conns, c)
-		c.owner.prefixes[prefix]--
-		if c.owner.prefixes[prefix] == 0 {
-			delete(c.owner.prefixes, prefix)
-		}
 		c.owner.mu.Unlock()
+		c.owner.slots.release(c.prefix)
 	})
 	return c.closeErr
 }
 
-// ServeTLS serves DNS over TLS with the same deadlines, transfer permissions
-// and connection budgets as Serve. It takes ownership of the listener.
+// ServeTLS serves DNS over TLS with the same deadlines and transfer permissions
+// as Serve, and shares its Limits. It takes ownership of the listener.
 // Port 53 is reserved for plaintext. Custom listeners with opaque addresses
 // must enforce the same restriction before calling ServeTLS.
 func (s *Server) ServeTLS(ctx context.Context, listener net.Listener, config *tls.Config, options NetworkOptions) error {

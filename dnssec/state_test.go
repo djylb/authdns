@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -51,12 +53,17 @@ type zoneModel struct {
 	drops    dropModel
 	// lagging delays the last server by this many ticks.
 	lagging int
+	// silent lets one in this many parent servers give no answer.
+	silent int
 }
 
 type modelNode struct {
-	ds    []dns.DS
-	step  uint64
-	delay int
+	// expires is when a server that gets no more steps stops to answer, because
+	// its signed key set expires. It is zero for a connected server.
+	expires time.Time
+	ds      []dns.DS
+	step    uint64
+	delay   int
 }
 
 type cachedDS struct {
@@ -139,11 +146,16 @@ func (m *zoneModel) tick() Wait {
 	observation := Observation{Now: now, Applied: m.state.Step}
 	for i := range m.servers {
 		n := &m.servers[i]
+		if !n.expires.IsZero() && !now.Before(n.expires) {
+			continue
+		}
 		extra := 0
 		if i == len(m.servers)-1 {
 			extra = m.lagging
 		}
-		m.node(n, extra, func() { n.step = m.state.Step })
+		if n.expires.IsZero() {
+			m.node(n, extra, func() { n.step = m.state.Step })
+		}
 		m.keyCache[n.step] = now.Add(modelKeyTTL * time.Second)
 		if len(m.contents[n.step]) == 0 {
 			// The negative DNSKEY answer has the TTL of ordinary data.
@@ -151,8 +163,9 @@ func (m *zoneModel) tick() Wait {
 		}
 		m.data[n.step] = now.Add(modelMaxTTL * time.Second)
 		observation.Applied = min(observation.Applied, n.step)
+		observation.Latest = max(observation.Latest, n.step)
 	}
-	observation.Parent = make([][]dns.DS, len(m.parents))
+	observation.Parent = make([]ParentServer, len(m.parents))
 	for i := range m.parents {
 		n := &m.parents[i]
 		m.node(n, 0, func() {
@@ -167,7 +180,9 @@ func (m *zoneModel) tick() Wait {
 			}
 		})
 		m.dsCache[fmt.Sprint(n.ds)] = cachedDS{records: n.ds, expires: now.Add(modelDSTTL * time.Second)}
-		observation.Parent[i] = n.ds
+		if m.silent == 0 || m.random.IntN(m.silent) != 0 {
+			observation.Parent[i] = ParentServer{Known: true, DS: n.ds}
+		}
 	}
 	m.observed = observation
 	m.validate(now)
@@ -245,6 +260,14 @@ func (m *zoneModel) run(ticks int) {
 	for range ticks {
 		m.tick()
 	}
+}
+
+// modelSeeds returns how many random histories a test tries.
+func modelSeeds(usual uint64) uint64 {
+	if n, err := strconv.ParseUint(os.Getenv("DNSSEC_MODEL_SEEDS"), 10, 64); err == nil {
+		return n
+	}
+	return usual
 }
 
 func TestStateWithoutValidationGap(t *testing.T) {
@@ -339,8 +362,9 @@ func TestStateWithoutValidationGap(t *testing.T) {
 // Disabling can interrupt any change at any moment, and signing can resume at
 // any moment of disabling.
 func TestStateInterruption(t *testing.T) {
-	for seed := range uint64(30) {
+	for seed := range modelSeeds(30) {
 		m := newZoneModel(t, seed, Timing{MaxTTL: modelMaxTTL, DSTTL: modelDSTTL})
+		m.silent = 2 * m.random.IntN(3)
 		algorithms := []uint8{dns.ED25519, dns.ECDSAP256SHA256}
 		pick := func() []Key {
 			algorithm := algorithms[m.random.IntN(2)]
@@ -388,7 +412,7 @@ func TestStateWaits(t *testing.T) {
 	zsk := testKey(t, ZoneSigning)
 	stable := State{Step: 7, Keys: []StateKey{
 		{DNSKEY: first.DNSKEY, Role: KeySigning, Active: KeySigning, Target: true, Anchored: true, HeldFrom: now},
-		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true},
+		{DNSKEY: zsk.DNSKEY, Role: ZoneSigning, Active: ZoneSigning, Target: true, Cached: CachedAll},
 	}}
 	same, err := stable.Change([]Key{first, zsk})
 	if err != nil || same.Step != stable.Step || same.Phase != Stable {
@@ -401,14 +425,15 @@ func TestStateWaits(t *testing.T) {
 	if _, err = state.Change([]Key{first, zsk}); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}
-	advance := func(applied uint64, parent [][]dns.DS, want Wait, phase Phase) {
+	advance := func(applied uint64, parent []ParentServer, want Wait, phase Phase) {
 		t.Helper()
 		var wait Wait
 		if state, wait = state.Advance(Observation{Now: now, Applied: applied, Parent: parent}, timing); wait != want || state.Phase != phase {
 			t.Fatalf("got %+v in phase %d, want %+v in phase %d", wait, state.Phase, want, phase)
 		}
 	}
-	held := func(servers ...[]dns.DS) [][]dns.DS { return servers }
+	held := heldBy
+	silent := func(servers ...[]dns.DS) []ParentServer { return append(held(servers...), ParentServer{}) }
 	old, next := []dns.DS{*first.DNSKEY.ToDS(dns.SHA256)}, []dns.DS{*second.DNSKEY.ToDS(dns.SHA384)}
 	old[0].Hdr.Ttl, next[0].Hdr.Ttl = 600, 700
 	advance(7, nil, Wait{For: WaitServers}, Introduced)
@@ -422,8 +447,12 @@ func TestStateWaits(t *testing.T) {
 	advance(9, held(old, old), Wait{For: WaitParent}, Parent)
 	advance(9, held(old, next), Wait{For: WaitParent}, Parent)
 	advance(9, held(nil, next), Wait{For: WaitParent}, Parent)
+	advance(9, silent(next, next), Wait{For: WaitParent}, Parent)
+	advance(9, held(), Wait{For: WaitParent}, Parent)
 	advance(9, held(next, next), Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
 	now = now.Add(time.Minute)
+	advance(9, silent(next), Wait{For: WaitCaches, Until: now.Add(640 * time.Second)}, Parent)
+	advance(9, silent(append(slices.Clone(old), next...)), Wait{For: WaitParent}, Parent)
 	advance(9, held(append(slices.Clone(old), next...), next), Wait{For: WaitParent}, Parent)
 	advance(9, held(next, next), Wait{For: WaitCaches, Until: now.Add(700 * time.Second)}, Parent)
 	now = now.Add(700 * time.Second)
@@ -434,6 +463,14 @@ func TestStateWaits(t *testing.T) {
 	if off := state.Disable(); !off.Disabling() || off.Disable().Step != off.Step || off.Phase != Parent {
 		t.Fatal("disable")
 	}
+}
+
+func heldBy(servers ...[]dns.DS) []ParentServer {
+	parent := make([]ParentServer, len(servers))
+	for i, ds := range servers {
+		parent[i] = ParentServer{Known: true, DS: ds}
+	}
+	return parent
 }
 
 func testKey(t *testing.T, role Role) Key {

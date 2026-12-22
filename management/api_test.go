@@ -73,6 +73,12 @@ func TestControlPlane(t *testing.T) {
 	first := call(http.MethodPut, path, zero, doc, 204)
 	call(http.MethodPut, path, zero, doc, 412)
 	call(http.MethodGet, path, "", "", 200)
+	// Only a known kind of resource with one name has a revision.
+	for escaped, resource := range map[string]bool{"zones/0%2F26.2.0.192.in-addr.arpa.": true, "zones/0/26.2.0.192.in-addr.arpa.": false, "zones%2Fexample.": false} {
+		if revision := call(http.MethodGet, escaped, "", "", 404); (revision != "") != resource {
+			t.Error(escaped, revision)
+		}
+	}
 	const rr = "records/example.?name=www.example.&type=A"
 	call(http.MethodPut, rr, first, `{"records":["other 60 IN A 192.0.2.3"]}`, 400)
 	second := call(http.MethodPut, rr, first, `{"records":["www 60 IN A 192.0.2.3"]}`, 204)

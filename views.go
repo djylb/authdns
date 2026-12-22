@@ -78,11 +78,6 @@ func (s *Server) Ready(minRevision uint64, margin time.Duration, origins ...stri
 		if err != nil || zone == nil || zone.refused || zone.expired(at) {
 			return false
 		}
-		if zone.signer != nil {
-			if _, until := zone.signer.KeyLifetime(); !until.IsZero() && !at.Before(until) {
-				return false
-			}
-		}
 	}
 	return true
 }

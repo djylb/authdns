@@ -23,7 +23,7 @@ func TestFetchIXFR(t *testing.T) {
 	for _, mode := range []string{"incremental", "current", "full", "wrap"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				handler, clock := testHandler(t, 150, time.Now())
+				handler, clock := testHandler(t, 150, time.Now().AddDate(9, 0, 0))
 				store := handler.config.Store
 				base, ok := store.Load("example.test.")
 				if !ok {
@@ -31,7 +31,7 @@ func TestFetchIXFR(t *testing.T) {
 				}
 				switch mode {
 				case "incremental":
-					for _, next := range []*Snapshot{testSnapshot(t, 11, 1), testSnapshot(t, 12, 85)} {
+					for _, next := range []*Snapshot{testSnapshot(t, 11, 140), testSnapshot(t, 12, 145)} {
 						if err := store.Publish(next); err != nil {
 							t.Fatal(err)
 						}
@@ -104,7 +104,7 @@ func TestIncomingIXFRBoundaries(t *testing.T) {
 	base := testSnapshot(t, 3, 1)
 	next := testSnapshot(t, 4, 2)
 	final := testSnapshot(t, 5, 3)
-	limits, err := normalizeLimits(Limits{})
+	limits, err := FetchLimits{}.normalized()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestIncomingIXFRBoundaries(t *testing.T) {
 			}
 		})
 	}
-	for _, limit := range []Limits{{Records: 7, Bytes: limits.Bytes}, {Records: 8, Bytes: 511}} {
+	for _, limit := range []FetchLimits{{Records: 7, Bytes: limits.Bytes}, {Records: 8, Bytes: 511}} {
 		input := incoming{origin: base.origin, base: base, limits: limit}
 		if got, receiveErr := input.receive(valid, 512); got != nil || !errors.Is(receiveErr, ErrLimit) {
 			t.Fatalf("expected enforced limits, got %v, %v", got, receiveErr)
@@ -213,10 +213,73 @@ func TestFetchIXFRRejectsIncompleteOrUnauthenticatedStream(t *testing.T) {
 	}
 }
 
-func TestReceiveMessageBudget(t *testing.T) {
-	in := incoming{origin: "example.test.", limits: Limits{Records: 4, Bytes: 4096, MessageBytes: 2048}}
-	if _, err := in.receive([]dns.RR{testSnapshot(t, 10, 0).soa}, 2049); !errors.Is(err, ErrLimit) {
-		t.Fatal(err)
+// One request that the primary cannot answer with changes gets a full image, but
+// a failed authentication gets no second try.
+func TestFetchFallsBackOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		serial  uint32
+		answer  func(request *dns.Msg, reply *dns.Msg)
+		secret  string
+		dials   int
+		want    error
+		records int
+	}{
+		{name: "refused", serial: 12, dials: 2, records: 5, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeRefused }},
+		{name: "foreign history", serial: 12, dials: 2, records: 5, answer: func(_, reply *dns.Msg) {
+			next, other := testSnapshot(t, 12, 2), testSnapshot(t, 10, 9)
+			reply.Answer = []dns.RR{next.soa, other.soa, other.body[len(other.body)-1], next.soa, next.soa}
+		}},
+		{name: "older image", serial: 9, dials: 2, want: ErrSerial, answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeServerFailure }},
+		{name: "wrong key", serial: 12, dials: 1, want: ErrAuthentication, secret: base64.StdEncoding.EncodeToString(make([]byte, 32)), answer: func(_, reply *dns.Msg) { reply.Rcode = dns.RcodeRefused }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := testSnapshot(t, 10, 1)
+				dials := 0
+				serve := func(peer net.Conn) {
+					defer closeConnection(peer)
+					secret := tc.secret
+					if secret == "" {
+						secret = testSecret()
+					}
+					conn := &dns.Conn{Conn: peer, TsigSecret: map[string]string{testKey: testSecret()}}
+					request, err := conn.ReadMsg()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					reply := new(dns.Msg).SetReply(request)
+					if request.Question[0].Qtype == dns.TypeIXFR {
+						tc.answer(request, reply)
+					} else {
+						full := testSnapshot(t, tc.serial, 2)
+						reply.Answer = append(full.Records(), full.soa)
+					}
+					reply.SetTsig(testKey, dns.HmacSHA256, 300, time.Now().Unix())
+					raw, _, err := dns.TsigGenerate(reply, secret, request.IsTsig().MAC, false)
+					if err == nil {
+						_, err = conn.Write(raw)
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}
+				fetcher, err := NewFetcher(FetchOptions{Keys: testKeys(), Dial: func(context.Context, string, string) (net.Conn, error) {
+					client, peer := net.Pipe()
+					dials++
+					go serve(peer)
+					return client, nil
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := fetcher.FetchIXFR(t.Context(), base, Target{Address: netip.MustParseAddrPort("192.0.2.53:53"), KeyName: testKey})
+				if !errors.Is(err, tc.want) || dials != tc.dials || err == nil && len(got.Records()) != tc.records {
+					t.Fatal(got, err, dials)
+				}
+			})
+		})
 	}
 }
 

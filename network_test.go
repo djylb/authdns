@@ -171,7 +171,7 @@ func TestTCPWriteDeadline(t *testing.T) {
 				t.Error(err)
 			}
 		}()
-		owner := newBoundedListener(newMemoryListener(), networkDefaults(NetworkOptions{WriteTimeout: time.Second}))
+		owner := newBoundedListener(newMemoryListener(), networkDefaults(NetworkOptions{WriteTimeout: time.Second}), new(slots))
 		conn := &deadlineConn{Conn: server, owner: owner, expires: time.Now().Add(time.Minute)}
 		done := make(chan error, 1)
 		go func() { _, err := conn.Write([]byte{1}); done <- err }()
@@ -188,7 +188,8 @@ func TestTCPWriteDeadline(t *testing.T) {
 func TestTCPConnectionLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		listener := newMemoryListener()
-		bounded := newBoundedListener(listener, networkDefaults(NetworkOptions{MaxTCPConnections: 1}))
+		server := New(Config{Limits: Limits{Connections: 1}})
+		bounded := newBoundedListener(listener, networkDefaults(NetworkOptions{}), &server.connections)
 		client1, backend1 := net.Pipe()
 		client2, backend2 := net.Pipe()
 		defer func() {
@@ -212,6 +213,17 @@ func TestTCPConnectionLimit(t *testing.T) {
 		var buffer [1]byte
 		if _, err = client2.Read(buffer[:]); !errors.Is(err, io.EOF) {
 			t.Fatalf("limit: %v", err)
+		}
+		if stats := server.Stats().Limited; stats != (LimitStats{Connections: 1}) {
+			t.Fatalf("%+v", stats)
+		}
+		// A new limit applies to a running listener.
+		server.SetLimits(Limits{ConnectionsPerPrefix: 1})
+		client3, backend3 := net.Pipe()
+		defer func() { _ = client3.Close() }()
+		listener.in <- addressedConn{Conn: backend3}
+		if _, err = client3.Read(buffer[:]); !errors.Is(err, io.EOF) || server.Stats().Limited.ConnectionsPerPrefix != 1 {
+			t.Fatalf("limit per prefix: %v", err)
 		}
 		if err = accepted.Close(); err != nil {
 			t.Fatal(err)

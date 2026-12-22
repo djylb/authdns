@@ -2,11 +2,13 @@ package authdns
 
 import (
 	"crypto"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/djylb/authdns/dnssec"
+	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
 )
 
@@ -32,7 +34,8 @@ func TestZoneSigningKeyOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := dnssec.New(dnssec.Config{Clock: clock, Keys: []dnssec.Key{zsk}, SignedKeys: set.Records})
+	signing := dnssec.Config{Clock: clock, Keys: []dnssec.Key{zsk}, SignedKeys: set.Records}
+	signer, err := dnssec.New(signing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,9 +82,64 @@ func TestZoneSigningKeyOnly(t *testing.T) {
 	if server.TransferView(zone.origin) != nil {
 		t.Fatal("offered expired signatures")
 	}
+	// The end of the key set ends the zone, before and after a restart.
 	clock.AdvanceTo(until)
-	if reply := signedWireReply(t, server, question(zone.origin, dns.TypeDNSKEY, true)); reply.Rcode != dns.RcodeServerFailure {
-		t.Fatal("served expired key signatures")
+	restarted, err := dnssec.New(signing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Compile(ZoneConfig{Origin: zone.origin, Records: fixtureRecords(t), Signer: restarted, Transfer: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := New(Config{Clock: clock, Limits: noLimits})
+	if err = second.Publish(again); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Server{server, second} {
+		for _, kind := range []uint16{dns.TypeDNSKEY, dns.TypeSOA} {
+			if reply := signedWireReply(t, s, question(zone.origin, kind, true)); reply.Rcode != dns.RcodeServerFailure {
+				t.Fatal("served an expired zone", reply)
+			}
+		}
+		if s.TransferView(zone.origin) != nil || s.Ready(0, 0, zone.origin) {
+			t.Fatal("offered an expired zone")
+		}
+	}
+}
+
+// Secondaries keep the image of a serial, so other signing keys need a new one.
+func TestSigningKeysNeedSerial(t *testing.T) {
+	server, _, clock := fixtureServer(t, false)
+	first, err := dnssec.Generate("example.test.", dns.ED25519, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := dnssec.Generate("example.test.", dns.ED25519, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(active, idle dnssec.Key) error {
+		idle.Role = dnssec.Standby
+		signer, signerErr := dnssec.New(dnssec.Config{Clock: clock, Keys: []dnssec.Key{active, idle}})
+		if signerErr != nil {
+			t.Fatal(signerErr)
+		}
+		zone, compileErr := Compile(ZoneConfig{Origin: "example.test.", Records: fixtureRecords(t), Signer: signer, Transfer: true})
+		if compileErr != nil {
+			t.Fatal(compileErr)
+		}
+		return server.Publish(zone)
+	}
+	if err = publish(first, second); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	if err = publish(first, second); err != nil {
+		t.Fatal("renewed signatures", err)
+	}
+	if err = publish(second, first); !errors.Is(err, transfer.ErrSerial) {
+		t.Fatal("other signing key", err)
 	}
 }
 
@@ -149,7 +207,7 @@ func TestKeyChangeEndToEnd(t *testing.T) {
 				observed[i] = *ds
 			}
 			var wait dnssec.Wait
-			state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: step, Parent: [][]dns.DS{observed}}, dnssec.Timing{})
+			state, wait = state.Advance(dnssec.Observation{Now: clock.Now(), Applied: step, Parent: []dnssec.ParentServer{{Known: true, DS: observed}}}, dnssec.Timing{})
 			if state.Step != step {
 				publish()
 			}

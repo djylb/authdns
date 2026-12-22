@@ -37,7 +37,7 @@ type DroppedKey struct {
 	DSTTL uint32 `json:"dsTtl"`
 	// Signed reports that cached data may depend on a signature by the key.
 	Signed bool `json:"signed"`
-	// Delegated reports that the parent may hold or have held its DS record.
+	// Delegated reports that the parent may have held its DS record.
 	Delegated bool `json:"delegated"`
 	// Severed reports that a cached delegation may depend on the key alone.
 	Severed bool `json:"severed"`
@@ -99,11 +99,18 @@ type Exposure struct {
 // Validation can fail until Exposure.FailUntil. Use Change instead if the old
 // key is not in danger. Leave a server that an attacker controls out of
 // Observation.Applied. Dropped keys stay in State.Dropped until Advance sees
-// that they can no longer be misused.
+// that they can no longer be misused. ErrOutdated means that a server publishes a
+// later step than this State.
 func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, Exposure, error) {
 	if len(compromised) == 0 {
 		return s, Exposure{}, fmt.Errorf("%w: no key to drop", ErrConfig)
 	}
+	if o.latest() > s.Step {
+		return s, Exposure{}, ErrOutdated
+	}
+	t = t.withDefaults()
+	original := s
+	s = s.corrected(o.Now, t)
 	next := s
 	next.Dropped = slices.Clone(s.Dropped)
 	var kept, successors []StateKey
@@ -116,14 +123,14 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	for _, c := range compromised {
 		i := slices.IndexFunc(s.Keys, func(k StateKey) bool { return samePublicKey(&k.DNSKEY, &c.Key) })
 		if i < 0 || next.dropped(&c.Key) {
-			return s, Exposure{}, fmt.Errorf("%w: dropped key is not published", ErrKey)
+			return original, Exposure{}, fmt.Errorf("%w: dropped key is not published", ErrKey)
 		}
 		next.Dropped = append(next.Dropped, s.drop(s.Keys[i], kept, c.KeySetsUntil, o.Now))
 		signerDropped = signerDropped || s.Keys[i].Role.signsKeys()
 		if c.Successor != nil {
 			successor, err := succeed(s.Keys[i], *c.Successor)
 			if err != nil {
-				return s, Exposure{}, err
+				return original, Exposure{}, err
 			}
 			successors = append(successors, successor)
 		}
@@ -131,34 +138,39 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	for i := range successors {
 		same := func(k StateKey) bool { return k.DNSKEY.PublicKey == successors[i].DNSKEY.PublicKey }
 		if slices.ContainsFunc(s.Keys, same) || slices.ContainsFunc(successors[:i], same) || next.dropped(&successors[i].DNSKEY) {
-			return s, Exposure{}, fmt.Errorf("%w: successor was already published", ErrKey)
+			return original, Exposure{}, fmt.Errorf("%w: successor was already published", ErrKey)
 		}
 	}
 	next.Keys = slices.Concat(kept, successors)
 	next.promote()
 	if err := next.covered(s.Disabling()); err != nil {
-		return s, Exposure{}, err
-	}
-	unanchored := !slices.ContainsFunc(next.Keys, func(k StateKey) bool { return k.Anchored })
-	if s.Phase == Introduced || s.Phase == Switched {
-		next.Severed = s.Severed || unanchored && slices.ContainsFunc(next.Dropped[len(s.Dropped):], func(d DroppedKey) bool { return d.Delegated })
-		if next.Severed && !s.Severed && s.Phase == Introduced && s.Full {
-			// The parent gets the new algorithm before caches have its signatures.
-			next.Dropped[len(next.Dropped)-1].Signed = true
-		}
+		return original, Exposure{}, err
 	}
 	phase := s.Phase
-	if phase == Stable && next.awaitsParent() {
-		phase = Parent
-	}
-	next = next.enter(phase)
-	if s.Phase == Parent {
-		next.DSTTL = s.DSTTL
-		if !signerDropped {
-			next.ConfirmedAt = s.ConfirmedAt
+	severed := s.delegated() && !next.delegated()
+	if phase == Stable && signerDropped && s.delegated() && next.awaitsParent() {
+		recent := next.Dropped[len(s.Dropped):]
+		if slices.ContainsFunc(recent, func(d DroppedKey) bool { return d.Delegated }) {
+			phase, severed = Parent, true
+			for i, c := range compromised {
+				// The parent gets every successor before caches have its key set.
+				recent[i].Severed = c.Key.Flags&dns.SEP != 0 && !backed(&c.Key, kept, o.Now)
+			}
+		} else {
+			// Nothing trusted the dropped keys, so their successors can wait.
+			phase = Introduced
+			next.Full = slices.ContainsFunc(next.Keys, func(k StateKey) bool { return k.Cached != k.expected() })
 		}
 	}
-	next = next.track(o, t.withDefaults())
+	if severed && !next.anchor() {
+		// The parent gets an algorithm before caches have its signatures.
+		next.Dropped[len(next.Dropped)-1].Signed = true
+	}
+	next = next.enter(phase)
+	if s.Phase == Parent && !signerDropped {
+		next.ConfirmedAt = s.ConfirmedAt
+	}
+	next = next.track(o, t)
 	return next, next.Exposure(o.Now, t), nil
 }
 
@@ -169,21 +181,44 @@ func (s State) drop(k StateKey, kept []StateKey, setsUntil, now time.Time) Dropp
 			return other.DNSKEY.Algorithm == k.DNSKEY.Algorithm && member(other)
 		})
 	}
-	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, DSTTL: s.DSTTL, Delegated: s.delegated(k)}
+	d := DroppedKey{DNSKEY: k.DNSKEY, Step: s.Step + 1, SetsUntil: setsUntil, DSTTL: s.DSTTL, Delegated: s.trusted(k, now)}
 	// Data fails if it is cached with a signature by this key only and a cached
 	// DS record demands its algorithm.
-	d.Signed = (k.Active.signsData() || k.Cached != CachedNone) && among(s.Keys, s.delegated) &&
+	d.Signed = (k.Active.signsData() || k.Cached != CachedNone) && among(s.Keys, func(other StateKey) bool { return s.trusted(other, now) }) &&
 		!among(kept, func(other StateKey) bool { return other.Active.signsData() && other.Cached == CachedAll })
-	// Every DS RRset in caches needs another key of the algorithm.
-	d.Severed = d.Delegated && !among(kept, func(other StateKey) bool {
-		return !other.HeldFrom.IsZero() && !now.Before(other.HeldFrom)
-	})
+	d.Severed = d.Delegated && !backed(&k.DNSKEY, kept, now)
 	return d
 }
 
-// delegated reports that the parent may hold a DS record for a published key.
-func (s State) delegated(k StateKey) bool {
-	return k.Role.signsKeys() && (k.Anchored || s.Phase == Parent || s.Severed)
+// backed reports that every cached DS RRset names a kept key of the algorithm.
+func backed(dropped *dns.DNSKEY, kept []StateKey, now time.Time) bool {
+	return slices.ContainsFunc(kept, func(k StateKey) bool {
+		return k.DNSKEY.Algorithm == dropped.Algorithm && !k.HeldFrom.IsZero() && !now.Before(k.HeldFrom)
+	})
+}
+
+// trusted reports that a DS record for a published key may be at the parent or in
+// caches.
+func (s State) trusted(k StateKey, now time.Time) bool {
+	return k.Anchored || k.DNSKEY.Flags&dns.SEP != 0 && now.Before(s.AdoptedUntil)
+}
+
+// anchor passes the delegation on to the remaining keys, after the last key with
+// a DS record was dropped. It reports whether all data in caches has a signature
+// for each of them.
+func (s State) anchor() bool {
+	ready := true
+	for i := range s.Keys {
+		k := &s.Keys[i]
+		if !k.Role.signsKeys() || !k.Target && !s.Disabling() {
+			continue
+		}
+		k.Anchored = true
+		ready = ready && slices.ContainsFunc(s.Keys, func(other StateKey) bool {
+			return other.DNSKEY.Algorithm == k.DNSKEY.Algorithm && other.Active.signsData() && other.Cached == CachedAll
+		})
+	}
+	return ready
 }
 
 func succeed(old StateKey, key Key) (StateKey, error) {
@@ -249,18 +284,13 @@ func (s State) track(o Observation, t Timing) State {
 		case d.ReplacedAt.IsZero():
 			d.ReplacedAt = o.Now
 		}
-		if len(o.Parent) != 0 && d.DNSKEY.Flags&dns.SEP != 0 {
-			present := false
-			for _, records := range o.Parent {
-				present = present || delegates(records, &d.DNSKEY)
-				for i := range records {
-					d.DSTTL = max(d.DSTTL, records[i].Hdr.Ttl)
-				}
-			}
+		if d.DNSKEY.Flags&dns.SEP != 0 {
+			d.DSTTL = o.dsTTL(d.DSTTL)
+			absent, present := o.parent(func(ds []dns.DS) bool { return !delegates(ds, &d.DNSKEY) })
 			switch {
 			case present:
 				d.Delegated, d.GoneAt = true, time.Time{}
-			case d.GoneAt.IsZero():
+			case absent && d.GoneAt.IsZero():
 				d.GoneAt = o.Now
 			}
 		}

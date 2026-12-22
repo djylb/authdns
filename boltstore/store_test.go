@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -222,11 +223,22 @@ func TestPrimaryAndSecondary(t *testing.T) {
 			t.Error(serveErr)
 		}
 	})
+	following := make(chan error, 1)
+	go func() { following <- replica.Run(ctx, time.Minute, nil) }()
+	t.Cleanup(func() {
+		cancel()
+		if runErr := <-following; !errors.Is(runErr, context.Canceled) {
+			t.Error(runErr)
+		}
+	})
+	for errors.Is(replica.Notify(ctx, transfer.Notice{Origin: origin, Peer: addr.Addr()}), authdns.ErrUnavailable) {
+		runtime.Gosched()
+	}
 	receiver := transfer.Target{Address: netip.MustParseAddrPort(sock.LocalAddr().String()), KeyName: keyName}
 	if err = primary.Notify(ctx, origin, notifier, receiver); err != nil {
 		t.Fatal(err)
 	}
-	if err = replica.WaitRefresh(ctx); err != nil || secondary.Revision() != 2 {
+	if err = replica.WaitRefresh(ctx); err != nil || secondary.Revision() < 2 {
 		t.Fatal(err, secondary.Revision())
 	}
 	query := new(dns.Msg).SetQuestion("app.example.", dns.TypeA)
@@ -243,6 +255,9 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	remove.Remove(rr())
 	if got := exchange("udp", remove); got != 0 || primary.Revision() != 3 {
 		t.Fatal(got)
+	}
+	if err = replica.WaitRefresh(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = replica.Refresh(ctx); err != nil {
 		t.Fatal(err)
@@ -267,7 +282,7 @@ func TestSigningSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Anchored: true}}}
+	stable := dnssec.State{Keys: []dnssec.StateKey{{DNSKEY: old.DNSKEY, Target: true, Anchored: true, HeldFrom: clock.Now(), Cached: dnssec.CachedAll}}}
 	state, err := stable.Change([]dnssec.Key{next})
 	if err != nil {
 		t.Fatal(err)

@@ -21,6 +21,9 @@ type exchange struct {
 	credential transaction.Credential
 	mac        string
 	peer       netip.Addr
+	// target is the size at which image starts another message, and limit is the
+	// largest one the transport accepts.
+	target     int
 	limit      int
 	stream     bool
 	pad        bool
@@ -41,8 +44,9 @@ func (h *Handler) serve(ctx context.Context, raw []byte, peer netip.Addr, x exch
 	}
 	x.handler, x.request, x.peer = h, request, peer.Unmap()
 	x.limit = transaction.Limit(request)
+	x.target = x.limit
 	if x.stream {
-		x.limit = h.config.Limits.MessageBytes
+		x.limit, x.target = dns.MaxMsgSize, h.config.Limits.MessageBytes
 	}
 	policy := h.policy.Load()
 	var key string
@@ -95,7 +99,7 @@ func (x *exchange) reject(response *dns.Msg) error {
 
 func (x *exchange) write(message *dns.Msg) error {
 	if x.stream && message.Len()+x.credential.MACSize() > x.limit {
-		return ErrLimit
+		return exceeded("message size")
 	}
 	raw, mac, err := transaction.Encode(message, x.credential.Secret, x.mac, x.timersOnly, x.limit)
 	if err != nil {
@@ -103,6 +107,15 @@ func (x *exchange) write(message *dns.Msg) error {
 	}
 	x.mac = mac
 	return x.send(raw)
+}
+
+// room returns the space for records in a message without a question.
+func (x *exchange) room() int {
+	size := 12 + x.credential.MACSize()
+	if sig := x.reply(dns.RcodeSuccess).IsTsig(); sig != nil {
+		size += dns.Len(sig)
+	}
+	return dns.MaxMsgSize - size
 }
 
 // image sends a complete transfer. Every message carries its own TSIG.
@@ -126,7 +139,7 @@ func (x *exchange) image(ctx context.Context, plan transferPlan) error {
 	}
 	response := frame()
 	budget := func() int {
-		limit := x.limit
+		limit := x.target
 		if x.pad {
 			limit = limit/paddingBlock*paddingBlock - 4
 			if response.IsEdns0() == nil {
@@ -144,7 +157,7 @@ func (x *exchange) image(ctx context.Context, plan transferPlan) error {
 		}
 		now := config.Clock.Now()
 		if !now.Before(deadline) {
-			return ErrLimit
+			return exceeded("duration")
 		}
 		response.Answer = chunk
 		if sig := response.IsTsig(); sig != nil {
@@ -158,7 +171,7 @@ func (x *exchange) image(ctx context.Context, plan transferPlan) error {
 		}
 		length := int64(response.Len() + macSize)
 		if written+length > config.Limits.Bytes {
-			return ErrLimit
+			return exceeded("bytes")
 		}
 		if err := x.write(response); err != nil {
 			return err
@@ -181,7 +194,7 @@ func (x *exchange) image(ctx context.Context, plan transferPlan) error {
 		}
 		// A datagram that is too small gets a truncated reply instead.
 		if x.stream && length > x.limit-response.Len()-macSize {
-			return ErrLimit
+			return exceeded("message size")
 		}
 		chunk = append(chunk, dns.Copy(rr))
 		chunkBytes += length
