@@ -12,7 +12,7 @@ require (
 require (
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
-	github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 // indirect
+	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577 // indirect
 	github.com/farsightsec/golang-framestream v0.3.0 // indirect
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/net v0.65.0 // indirect

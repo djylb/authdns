@@ -8,8 +8,8 @@ github.com/djylb/authdns/management v0.0.0-20261222122524-0fc7fb57d6a7 h1:YO3Bos
 github.com/djylb/authdns/management v0.0.0-20261222122524-0fc7fb57d6a7/go.mod h1:0pigCVboIe9rmKiD2BAk5/dNbMVahStFYYclvdGLt58=
 github.com/djylb/authdns/sqlite v0.0.0-20261222122524-0fc7fb57d6a7 h1:3WaWTWFs1LQD8pn1frYhrXqr9f/5MqH58JaZDBc2tHk=
 github.com/djylb/authdns/sqlite v0.0.0-20261222122524-0fc7fb57d6a7/go.mod h1:8oTDYlnWgsOIZBNVhlyYvbJ0vyOTw52pdM9cUiUXEp8=
-github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 h1:y+H0cF+IiOpbTedOh9hi22HRVXmqa3sqBdChwgFkISE=
-github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
+github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577 h1:d6bs0fTMbEg8wnBOWvhViaz+yAz7bPb4A0zYLgoSOsk=
+github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=

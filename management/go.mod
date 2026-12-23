@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/djylb/authdns v0.0.0-20261222105800-da458c01bf03
-	github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1
+	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577
 	github.com/miekg/dns v1.1.74
 )
 
