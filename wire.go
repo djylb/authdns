@@ -41,6 +41,9 @@ func (s *Server) AppendReply(ctx context.Context, dst, packet []byte, client Cli
 			dst = out
 			s.stats.fast.Add(1)
 			s.stats.responses.Add(1)
+			if s.wire != nil {
+				s.reportWire(client, dst[start:])
+			}
 			if s.metrics != nil {
 				s.report(now, client, len(dst)-start, nil)
 			}

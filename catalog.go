@@ -82,7 +82,7 @@ type Server struct {
 
 // New creates an authoritative engine with an empty catalog.
 func New(config Config) *Server {
-	s := &Server{metrics: config.Metrics, observer: config.Observer, wire: config.Wire, cookies: config.Cookies, clock: timeshim.Or(config.Clock), journal: config.Journal, fastOff: config.DisableFast || config.Observer != nil || config.Wire != nil, capture: config.Capture}
+	s := &Server{metrics: config.Metrics, observer: config.Observer, wire: config.Wire, cookies: config.Cookies, clock: timeshim.Or(config.Clock), journal: config.Journal, fastOff: config.DisableFast || config.Observer != nil, capture: config.Capture}
 	s.maxDynamic = config.MaxDynamicRecords
 	if s.maxDynamic <= 0 {
 		s.maxDynamic = dns.MaxMsgSize

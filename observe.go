@@ -76,8 +76,9 @@ func (s *Server) report(at time.Time, c Client, size int, m *dns.Msg) {
 	}
 }
 
-// WireObserver receives encoded responses on the serving goroutine, only when
-// explicitly enabled. Copy packet before returning. Never block on a consumer.
+// WireObserver receives every encoded response once, before it is sent, on the
+// serving goroutine. Unlike a QueryObserver it keeps the fast path in use.
+// Copy packet before returning. Never block on a consumer.
 // Wire data may contain client identifiers and sensitive names.
 type WireObserver interface {
 	ObserveWire(at time.Time, peer netip.Addr, transport Transport, packet []byte)
