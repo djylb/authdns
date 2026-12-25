@@ -141,12 +141,13 @@ func TestMemoryUpdatesAndTransfers(t *testing.T) {
 			}
 		}
 	})
-	t.Cleanup(func() {
+	shutdown := sync.OnceFunc(func() {
 		cancel()
 		if serveErr := <-done; !errors.Is(serveErr, context.Canceled) {
 			t.Error(serveErr)
 		}
 	})
+	t.Cleanup(shutdown)
 	fetcher, err := transfer.NewFetcher(transfer.FetchOptions{Keys: keys})
 	if err != nil {
 		t.Fatal(err)
@@ -176,9 +177,6 @@ func TestMemoryUpdatesAndTransfers(t *testing.T) {
 	}
 	close(stop)
 	background.Wait()
-	if stats := transfers.Stats(); stats.Completed != 9 || stats.Refused != 0 {
-		t.Fatalf("%+v", stats)
-	}
 	if reply := owner.server.Answer(ctx, question("app.example.test.", dns.TypeA, false), Client{}); len(reply.Answer) != 8 {
 		t.Fatal(reply)
 	}
@@ -187,6 +185,12 @@ func TestMemoryUpdatesAndTransfers(t *testing.T) {
 	}
 	if _, err = fetcher.FetchAXFR(ctx, "example.test.", target); err == nil {
 		t.Fatal("revoked key still transfers")
+	}
+	// A transfer counts once its handler ends, which can be after the peer has
+	// the last message. Serve returns when all handlers have ended.
+	shutdown()
+	if stats := transfers.Stats(); stats.Completed != 9 || stats.Refused != 1 || stats.Failed != 0 {
+		t.Fatalf("%+v", stats)
 	}
 }
 
