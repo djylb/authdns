@@ -1,8 +1,11 @@
 package transaction
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -62,5 +65,32 @@ func TestSignedCookieTruncation(t *testing.T) {
 				t.Fatal(err, m)
 			}
 		})
+	}
+}
+
+// A server signs NOTAUTH for a zone that is not its own; the code is part of
+// what the MAC covers.
+func TestVerifyReplyNotAuth(t *testing.T) {
+	credential := Credential{Algorithm: dns.HmacSHA256, Secret: "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U="}
+	for _, request := range []string{"", strings.Repeat("ab", 32)} {
+		m := &dns.Msg{Response: true, Opcode: dns.OpcodeUpdate, Rcode: dns.RcodeNotAuth}
+		m.SetTsig("key.", dns.HmacSHA256, 300, 1)
+		raw, _, err := Pack(m, credential.Secret, request, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = m.Unpack(raw); err != nil {
+			t.Fatal(err)
+		}
+		verify := func(raw []byte) error {
+			return VerifyReply(raw, m.IsTsig(), "key.", credential, time.Unix(1, 0), request, nil, false)
+		}
+		if err = verify(slices.Clone(raw)); err != nil {
+			t.Fatal(err)
+		}
+		raw[3] ^= dns.RcodeRefused ^ dns.RcodeNotAuth
+		if err = verify(raw); !errors.Is(err, dns.ErrSig) {
+			t.Fatalf("another code: %v", err)
+		}
 	}
 }

@@ -47,6 +47,7 @@ func Size(alg string) int {
 type Verifier struct {
 	Secret      string
 	Intervening []byte
+	restore     func(data []byte)
 }
 
 // Generate implements dns.TsigProvider.
@@ -78,6 +79,9 @@ func (v Verifier) Generate(data []byte, sig *dns.TSIG) ([]byte, error) {
 
 // Verify authenticates the transmitted prefix before applying truncation policy.
 func (v Verifier) Verify(data []byte, sig *dns.TSIG) error {
+	if v.restore != nil {
+		v.restore(data)
+	}
 	mac, err := v.Generate(data, sig)
 	if err != nil {
 		return err
@@ -261,7 +265,20 @@ func VerifyReply(raw []byte, sig *dns.TSIG, key string, credential Credential, n
 	if err := CheckReply(sig, key, credential, now); err != nil {
 		return err
 	}
-	return IgnoreSystemClock(dns.TsigVerifyWithProvider(raw, Verifier{Secret: credential.Secret, Intervening: intervening}, previous, timers))
+	verifier := Verifier{Secret: credential.Secret, Intervening: intervening}
+	if len(raw) > 3 && raw[3]&0xf == dns.RcodeNotAuth {
+		// The codec refuses NOTAUTH unread, but a server also signs it for a
+		// zone that is not its own (RFC 2136 section 3.1.1). It gets the message
+		// without the code, which the MAC input has again.
+		header := 0
+		if previous != "" {
+			header = 2 + len(previous)/2
+		}
+		raw = slices.Clone(raw)
+		raw[3] &^= 0xf
+		verifier.restore = func(data []byte) { data[header+3] |= dns.RcodeNotAuth }
+	}
+	return IgnoreSystemClock(dns.TsigVerifyWithProvider(raw, verifier, previous, timers))
 }
 
 // IgnoreSystemClock drops the time error of the DNS codec, which reads the system
