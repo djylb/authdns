@@ -177,30 +177,40 @@ type evaluation struct {
 	captured bool
 }
 
-// resolve returns the validated records of one dynamic RRset, with TTLs no
+// resolve returns the validated records of one dynamic RRset of z, with TTLs no
 // longer than limit, and widens the ECS scope of the response accordingly.
-func (e *evaluation) resolve(ctx context.Context, resolver Resolver, query Query, limit uint32) ([]dns.RR, error) {
+// Without records the asker has none, which may be kept no longer than the
+// returned TTL.
+func (e *evaluation) resolve(ctx context.Context, z *Zone, resolver Resolver, query Query, limit uint32) ([]dns.RR, uint32, error) {
 	if !e.captured && e.server.capture != nil {
 		data, err := e.server.capture(ctx, query)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		e.data, e.captured = data, true
 	}
 	query.Data = e.data
 	answer, err := resolver.Resolve(ctx, query)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if len(answer.Records) == 0 || len(answer.Records) > e.server.maxDynamic || query.Subnet.IsValid() && int(answer.Scope) > query.Subnet.Addr().BitLen() {
-		return nil, ErrUnavailable
+	// The proofs of a signed zone say that the declared type exists.
+	if answer.NoData != (len(answer.Records) == 0) || answer.NoData && z.proofs != nil ||
+		len(answer.Records) > e.server.maxDynamic || query.Subnet.IsValid() && int(answer.Scope) > query.Subnet.Addr().BitLen() {
+		return nil, 0, ErrUnavailable
 	}
-	records, err := dynamicRecords(answer, query, limit)
+	if !answer.ValidUntil.IsZero() {
+		if !query.Now.Before(answer.ValidUntil) {
+			return nil, 0, ErrUnavailable
+		}
+		limit = min(limit, ttlRemaining(query.Now, answer.ValidUntil))
+	}
+	records, err := dynamicRecords(answer.Records, query, limit)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	e.scope = max(e.scope, answer.Scope)
-	return records, nil
+	return records, limit, nil
 }
 
 // respond answers from z and continues in the authoritative zone of each alias
@@ -294,23 +304,18 @@ func (e *evaluation) respond(ctx context.Context, z *Zone, response *dns.Msg, qu
 			query.Name, display = alias.Target, alias.Target
 			continue
 		}
-		typeID := query.Type
-		if typeID == dns.TypeANY {
-			typeID = minimalType(sets)
+		set, ttl, err := e.terminal(ctx, z, query, matched, sets)
+		if err != nil {
+			return "", err
 		}
-		set := sets[typeID]
 		if len(set) == 0 {
-			return "nodata", z.negative(response, query, do)
-		}
-		query.Owner, query.Type = matched, typeID
-		if resolver := z.dynamic[rrkey{name: matched, typeID: typeID}]; resolver != nil {
-			var err error
-			set, err = e.resolve(ctx, resolver, query, set[0].Header().Ttl)
-			if err != nil {
+			if err = z.negative(response, query, do); err != nil {
 				return "", err
 			}
-		} else {
-			set = cloneRecords(set)
+			for _, record := range response.Ns {
+				record.Header().Ttl = min(record.Header().Ttl, ttl)
+			}
+			return "nodata", nil
 		}
 		for _, record := range set {
 			record.Header().Name = display
@@ -326,29 +331,51 @@ func (e *evaluation) respond(ctx context.Context, z *Zone, response *dns.Msg, qu
 	return "", ErrUnavailable
 }
 
+// terminal returns the RRset that answers query at matched. Without records
+// there is no data, which may be kept no longer than the returned TTL. ANY takes
+// the first type that has records for this asker.
+func (e *evaluation) terminal(ctx context.Context, z *Zone, query Query, matched string, sets rrsets) ([]dns.RR, uint32, error) {
+	typeID, all := query.Type, query.Type == dns.TypeANY
+	if all {
+		typeID = nextType(sets, 0)
+	}
+	ttl := uint32(math.MaxUint32)
+	for len(sets[typeID]) != 0 {
+		resolver := z.dynamic[rrkey{name: matched, typeID: typeID}]
+		if resolver == nil {
+			return cloneRecords(sets[typeID]), 0, nil
+		}
+		query.Owner, query.Type = matched, typeID
+		set, limit, err := e.resolve(ctx, z, resolver, query, sets[typeID][0].Header().Ttl)
+		if err != nil || len(set) != 0 {
+			return set, 0, err
+		}
+		ttl = min(ttl, limit)
+		if !all {
+			break
+		}
+		typeID = nextType(sets, typeID)
+	}
+	return nil, ttl, nil
+}
+
 func dnameTarget(name string, dname *dns.DNAME) (string, bool) {
 	target, err := Name(strings.TrimSuffix(name, dname.Hdr.Name) + strings.TrimPrefix(dname.Target, "."))
 	return target, err == nil
 }
 
-func minimalType(sets rrsets) uint16 {
+// nextType returns the lowest type above after that has records, or zero.
+func nextType(sets rrsets, after uint16) uint16 {
 	var chosen uint16
 	for typeID, set := range sets {
-		if len(set) != 0 && (chosen == 0 || typeID < chosen) {
+		if len(set) != 0 && typeID > after && (chosen == 0 || typeID < chosen) {
 			chosen = typeID
 		}
 	}
 	return chosen
 }
 
-func dynamicRecords(answer DynamicAnswer, query Query, limit uint32) ([]dns.RR, error) {
-	records := answer.Records
-	if !answer.ValidUntil.IsZero() {
-		if !query.Now.Before(answer.ValidUntil) {
-			return nil, ErrUnavailable
-		}
-		limit = min(limit, ttlRemaining(query.Now, answer.ValidUntil))
-	}
+func dynamicRecords(records []dns.RR, query Query, limit uint32) ([]dns.RR, error) {
 	if len(records) > dns.MaxMsgSize/11 {
 		return nil, ErrUnavailable
 	}
@@ -462,7 +489,7 @@ func (e *evaluation) signatures(ctx context.Context, z *Zone, response *dns.Msg,
 		if resolver := z.dynamic[rrkey{name: matched, typeID: typeID}]; resolver != nil {
 			query.Owner, query.Type = matched, typeID
 			var err error
-			set, err = e.resolve(ctx, resolver, query, records[0].Header().Ttl)
+			set, _, err = e.resolve(ctx, z, resolver, query, records[0].Header().Ttl)
 			if err != nil {
 				return err
 			}

@@ -157,7 +157,10 @@ after a change. A server created with `New` offers the zones compiled with
 `ZoneConfig.Transfer` and keeps a bounded IXFR history in memory. Advance the
 SOA serial whenever the records or the signing keys change. Otherwise the
 publication fails with `transfer.ErrSerial`. A dynamic RRset needs a static default of
-the same name and type. Secondaries receive that default. Capture a single
+the same name and type. Secondaries receive that default. For an asker without
+records of the type, set `DynamicAnswer.NoData` and `Scope`. An unsigned zone
+then answers NODATA. A signed zone cannot deny a declared type and answers
+SERVFAIL, as every zone does for an empty answer without `NoData`. Capture a single
 immutable view with `Config.Capture` to keep dynamic answers consistent
 through a CNAME chain.
 

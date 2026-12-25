@@ -28,14 +28,20 @@ type Query struct {
 // that the answer is globally reusable, so source-dependent answers must set it.
 // The engine copies records and caps their TTL at the declared default TTL.
 type DynamicAnswer struct {
-	// ValidUntil optionally caps every record's TTL and forbids expired use.
+	// ValidUntil optionally caps every record's TTL, or that of the negative
+	// answer for NoData, and forbids expired use.
 	ValidUntil time.Time
 	Records    []dns.RR
 	Scope      uint8
+	// NoData reports that this asker has no record of the type, which is
+	// answered as NODATA. It excludes Records, and needs a Scope like any other
+	// source-dependent answer. A signed zone cannot deny a declared type, so
+	// the query fails there as for an empty answer.
+	NoData bool
 }
 
-// Resolver obtains a complete RRset from local state. An empty answer is a
-// temporary failure, never an authenticated denial of a declared record type.
+// Resolver obtains a complete RRset from local state. An empty answer without
+// NoData is a temporary failure, never a denial of a declared record type.
 type Resolver interface {
 	Resolve(ctx context.Context, query Query) (DynamicAnswer, error)
 }
