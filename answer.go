@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -194,8 +195,7 @@ func (e *evaluation) resolve(ctx context.Context, z *Zone, resolver Resolver, qu
 	if err != nil {
 		return nil, 0, err
 	}
-	// The proofs of a signed zone say that the declared type exists.
-	if answer.NoData != (len(answer.Records) == 0) || answer.NoData && z.proofs != nil ||
+	if answer.NoData != (len(answer.Records) == 0) ||
 		len(answer.Records) > e.server.maxDynamic || query.Subnet.IsValid() && int(answer.Scope) > query.Subnet.Addr().BitLen() {
 		return nil, 0, ErrUnavailable
 	}
@@ -461,7 +461,28 @@ func (z *Zone) negative(response *dns.Msg, query Query, do bool) error {
 }
 
 func (z *Zone) appendProofs(response *dns.Msg, name string, typeID uint16) error {
-	return z.appendProofRecords(response, z.proofs.Denial(name, typeID))
+	// A declared type is denied only to an asker who has no records of it.
+	proofs, made := z.proofs.DenialWithout(name, typeID)
+	if made == nil {
+		return z.appendProofRecords(response, z.proofs.Denial(name, typeID))
+	}
+	if err := z.appendProofRecords(response, proofs); err != nil {
+		return err
+	}
+	signatures, err := z.signer.SignAtOwner([]dns.RR{made}, made.Header().Name)
+	if err != nil {
+		return err
+	}
+	// The expansion of a wildcard may have added the published record already.
+	response.Ns = slices.DeleteFunc(response.Ns, func(rr dns.RR) bool {
+		kind := rr.Header().Rrtype
+		if signature, ok := rr.(*dns.RRSIG); ok {
+			kind = signature.TypeCovered
+		}
+		return kind == made.Header().Rrtype && strings.EqualFold(rr.Header().Name, made.Header().Name)
+	})
+	response.Ns = append(append(response.Ns, made), signatures...)
+	return nil
 }
 
 func (z *Zone) appendProofRecords(response *dns.Msg, proofs []dns.RR) error {
@@ -492,6 +513,9 @@ func (e *evaluation) signatures(ctx context.Context, z *Zone, response *dns.Msg,
 			set, _, err = e.resolve(ctx, z, resolver, query, records[0].Header().Ttl)
 			if err != nil {
 				return err
+			}
+			if len(set) == 0 {
+				continue
 			}
 		}
 		for _, record := range set {

@@ -372,6 +372,44 @@ func (z *Zone) Denial(name string, kind uint16) []dns.RR {
 	return mergeProofs(proof, z.proofName(wildcard, false))
 }
 
+// DenialWithout denies a declared type to one asker who has no records of it.
+// The bitmap in made lacks the type, so made is not in the published chain and
+// has to be signed for this answer. It replaces the record of the same owner in
+// proof, which is what Denial would add for the name itself. Without such a
+// declaration made is nil.
+func (z *Zone) DenialWithout(name string, kind uint16) (proof []dns.RR, made dns.RR) {
+	canonical, err := canonicalName(name)
+	if err != nil || z.empty[canonical] {
+		return nil, nil
+	}
+	owner := canonical
+	if _, exists := z.index[canonical]; !exists {
+		owner = "*." + strings.TrimPrefix(z.closest(canonical), ".")
+		proof = z.proofName(canonical, false)
+	}
+	i, exists := z.index[owner]
+	if !exists || !slices.Contains(z.names[i].types, kind) {
+		return nil, nil
+	}
+	without := func(types []uint16) []uint16 {
+		return slices.DeleteFunc(slices.Clone(types), func(t uint16) bool { return t == kind })
+	}
+	if len(z.hashed) == 0 {
+		record := *z.names[i].nsec
+		record.TypeBitMap = without(record.TypeBitMap)
+		made = &record
+	} else if found, exact := z.hashRecord(owner); exact {
+		if record, ok := found.(*dns.NSEC3); ok {
+			record.TypeBitMap = without(record.TypeBitMap)
+			made = record
+		}
+	}
+	if made == nil {
+		return nil, nil
+	}
+	return slices.DeleteFunc(proof, func(rr dns.RR) bool { return rr.Header().Name == made.Header().Name }), made
+}
+
 func mergeProofs(a, b []dns.RR) []dns.RR {
 	for _, rr := range b {
 		duplicate := false

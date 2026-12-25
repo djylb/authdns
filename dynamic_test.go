@@ -4,9 +4,11 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/djylb/authdns/dnssec"
 	"github.com/miekg/dns"
 )
 
@@ -136,19 +138,15 @@ func TestDynamicUnavailable(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		answer DynamicAnswer
-		signed bool
 		typeID uint16
 	}{
 		{name: "empty", typeID: dns.TypeA},
 		{name: "records and no data", answer: DynamicAnswer{NoData: true, Records: records}, typeID: dns.TypeA},
 		{name: "expired", answer: DynamicAnswer{NoData: true, ValidUntil: time.Unix(1, 0)}, typeID: dns.TypeA},
 		{name: "scope", answer: DynamicAnswer{NoData: true, Scope: 33}, typeID: dns.TypeA},
-		{name: "signed", answer: DynamicAnswer{NoData: true}, signed: true, typeID: dns.TypeA},
-		{name: "signed ANY", answer: DynamicAnswer{NoData: true}, signed: true, typeID: dns.TypeANY},
-		{name: "signatures", answer: DynamicAnswer{NoData: true}, signed: true, typeID: dns.TypeRRSIG},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := dynamicServer(t, test.signed, map[uint16]ResolverFunc{dns.TypeA: answers(test.answer)})
+			server := dynamicServer(t, false, map[uint16]ResolverFunc{dns.TypeA: answers(test.answer)})
 			reply, scope := askFrom(t, server, "www.example.test.", test.typeID, "203.0.113.0/24")
 			if reply.Rcode != dns.RcodeServerFailure || len(reply.Answer)+len(reply.Ns) != 0 || scope != 0 {
 				t.Fatalf("scope %d, %s", scope, reply)
@@ -166,4 +164,55 @@ func TestDynamicNoDataTransfer(t *testing.T) {
 		}
 	}
 	t.Fatal("the declared default is missing")
+}
+
+// The denial made for one asker is signed and lacks only the denied type.
+func TestDynamicNoDataSigned(t *testing.T) {
+	for _, denial := range []dnssec.DenialMode{dnssec.NSEC, dnssec.NSEC3, dnssec.NSEC3OptOut} {
+		server, zone, _ := fixtureServer(t, true)
+		none := answers(DynamicAnswer{NoData: true})
+		dynamic, err := Compile(ZoneConfig{Origin: zone.Origin(), Signer: zone.signer, Denial: denial,
+			Records: append(fixtureRecords(t), recordsFor(t, "*.any 60 IN A 192.0.2.1\n*.any 60 IN TXT text")...),
+			Dynamic: []DynamicRRSet{{Name: "www", Type: dns.TypeA, Resolver: none}, {Name: "*.any", Type: dns.TypeA, Resolver: none}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = server.Publish(dynamic); err != nil {
+			t.Fatal(err)
+		}
+		var keys []*dns.DNSKEY
+		for _, rr := range zone.signer.KeyRecords() {
+			if key, ok := rr.(*dns.DNSKEY); ok {
+				keys = append(keys, key)
+			}
+		}
+		for name, other := range map[string]uint16{"www.example.test.": dns.TypeAAAA, "x.any.example.test.": dns.TypeTXT} {
+			reply := server.Answer(t.Context(), question(name, dns.TypeA, true), Client{})
+			if reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 0 {
+				t.Fatalf("%s", reply)
+			}
+			verifySignedRecords(t, reply.Ns, keys, zone.signer.Now(), nil)
+			proven := false
+			for _, rr := range reply.Ns {
+				var types []uint16
+				switch rr := rr.(type) {
+				case *dns.NSEC:
+					types = rr.TypeBitMap
+				case *dns.NSEC3:
+					types = rr.TypeBitMap
+				default:
+				}
+				if slices.Contains(types, dns.TypeA) {
+					t.Fatalf("a proof has the denied type: %s", reply)
+				}
+				proven = proven || slices.Contains(types, other)
+			}
+			if !proven {
+				t.Fatalf("no proof with the other type: %s", reply)
+			}
+		}
+		if reply := server.Answer(t.Context(), question("www.example.test.", dns.TypeRRSIG, true), Client{}); reply.Rcode != dns.RcodeSuccess {
+			t.Fatalf("signatures: %s", reply)
+		}
+	}
 }

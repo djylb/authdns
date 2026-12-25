@@ -35,8 +35,8 @@ type DynamicAnswer struct {
 	Scope      uint8
 	// NoData reports that this asker has no record of the type, which is
 	// answered as NODATA. It excludes Records, and needs a Scope like any other
-	// source-dependent answer. A signed zone cannot deny a declared type, so
-	// the query fails there as for an empty answer.
+	// source-dependent answer. A signed zone proves it with a denial record
+	// made for this answer.
 	NoData bool
 }
 
