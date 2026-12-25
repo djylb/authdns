@@ -238,6 +238,9 @@ update and transfer handlers. Requests in progress finish under the policy
 they started with. For a secondary that cannot sign, set `Peer.SourceOnly`
 and a narrow prefix. For a primary that cannot, set `Target.Unsigned`.
 
+To send updates to another server, use `transfer.Requester`. It signs a
+`dns.Msg`, exchanges it over TCP and verifies the answer.
+
 The last accepted addition sets the TTL for its entire RRset. Automatic SOA
 increments skip zero on wraparound.
 

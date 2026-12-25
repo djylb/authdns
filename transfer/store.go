@@ -1,7 +1,7 @@
-// Package transfer serves and retrieves AXFR and IXFR images and exchanges
-// NOTIFY messages between explicitly authorized peers. Only a caller-supplied
-// default snapshot is exported; geographic or request-specific answers never
-// enter the transfer store implicitly.
+// Package transfer serves and retrieves AXFR and IXFR images, exchanges NOTIFY
+// messages between explicitly authorized peers and sends dynamic updates. Only
+// a caller-supplied default snapshot is exported; geographic or
+// request-specific answers never enter the transfer store implicitly.
 package transfer
 
 import (
