@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/cloudflare/circl v1.6.5
 	github.com/dchest/siphash v1.2.3
-	github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610
+	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f
 	github.com/miekg/dns v1.1.74
 	github.com/quic-go/quic-go v0.67.0
 	go.etcd.io/bbolt v1.5.1
