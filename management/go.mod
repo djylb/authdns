@@ -3,8 +3,8 @@ module github.com/djylb/authdns/management
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261223124800-d7d20cb5a353
-	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577
+	github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b
+	github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610
 	github.com/miekg/dns v1.1.74
 )
 
