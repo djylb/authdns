@@ -178,11 +178,11 @@ type evaluation struct {
 	captured bool
 }
 
-// resolve returns the validated records of one dynamic RRset of z, with TTLs no
+// resolve returns the validated records of one dynamic RRset, with TTLs no
 // longer than limit, and widens the ECS scope of the response accordingly.
 // Without records the asker has none, which may be kept no longer than the
 // returned TTL.
-func (e *evaluation) resolve(ctx context.Context, z *Zone, resolver Resolver, query Query, limit uint32) ([]dns.RR, uint32, error) {
+func (e *evaluation) resolve(ctx context.Context, resolver Resolver, query Query, limit uint32) ([]dns.RR, uint32, error) {
 	if !e.captured && e.server.capture != nil {
 		data, err := e.server.capture(ctx, query)
 		if err != nil {
@@ -346,7 +346,7 @@ func (e *evaluation) terminal(ctx context.Context, z *Zone, query Query, matched
 			return cloneRecords(sets[typeID]), 0, nil
 		}
 		query.Owner, query.Type = matched, typeID
-		set, limit, err := e.resolve(ctx, z, resolver, query, sets[typeID][0].Header().Ttl)
+		set, limit, err := e.resolve(ctx, resolver, query, sets[typeID][0].Header().Ttl)
 		if err != nil || len(set) != 0 {
 			return set, 0, err
 		}
@@ -510,7 +510,7 @@ func (e *evaluation) signatures(ctx context.Context, z *Zone, response *dns.Msg,
 		if resolver := z.dynamic[rrkey{name: matched, typeID: typeID}]; resolver != nil {
 			query.Owner, query.Type = matched, typeID
 			var err error
-			set, _, err = e.resolve(ctx, z, resolver, query, records[0].Header().Ttl)
+			set, _, err = e.resolve(ctx, resolver, query, records[0].Header().Ttl)
 			if err != nil {
 				return err
 			}
