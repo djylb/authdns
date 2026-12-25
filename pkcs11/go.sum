@@ -2,10 +2,10 @@ github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQ
 github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b h1:YENfZTejhoQ0EDRX/6yU8xOjjfi3/zGZPvHGEkyLK/A=
-github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b/go.mod h1:1ubtKSBy2mgAFGt3+JaZjsZjwLAYhkfcXP2g0XQepUQ=
-github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577 h1:d6bs0fTMbEg8wnBOWvhViaz+yAz7bPb4A0zYLgoSOsk=
-github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
+github.com/djylb/authdns v0.0.0-20261225172119-9b82c40530c2 h1:9jUQ9mZIqyWMPWt7KHlN+E6WID3EWt0MpKRKaVzPkkM=
+github.com/djylb/authdns v0.0.0-20261225172119-9b82c40530c2/go.mod h1:mqkCh7iqDHo6bBAw7qAoUNqvJc6M9aLozlFO4U1QXvo=
+github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610 h1:1VLZIc6y4NYvpFD4BA1C5Dy4mI7yxRnNj1Z8HNOzgLo=
+github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
 github.com/eclipse-keypont/crypto11 v1.6.8 h1:4OE1GSUYFWbZb27S2+Glj6bQpiPND5BfnPIFxOCIkKU=
 github.com/eclipse-keypont/crypto11 v1.6.8/go.mod h1:NIBgfiTuqvCyaktz22yE33PB4Aa0dU0M2Uf6QUTfDFk=
 github.com/miekg/dns v1.1.74 h1:L8cDl5Wp6b/17P0GWzWj1kikjJZ1iGhoqSwcxpM1Vok=

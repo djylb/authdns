@@ -3,7 +3,7 @@ module github.com/djylb/authdns/prometheus
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b
+	github.com/djylb/authdns v0.0.0-20261225172119-9b82c40530c2
 	github.com/prometheus/client_golang v1.25.0
 )
 

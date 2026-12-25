@@ -2,8 +2,8 @@ github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQ
 github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
 github.com/dchest/siphash v1.2.3 h1:QXwFc8cFOR2dSa/gE6o/HokBMWtLUaNDVd+22aKHeEA=
 github.com/dchest/siphash v1.2.3/go.mod h1:0NvQU092bT0ipiFN++/rXm69QG9tVxLAlQHIXMPAkHc=
-github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b h1:YENfZTejhoQ0EDRX/6yU8xOjjfi3/zGZPvHGEkyLK/A=
-github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b/go.mod h1:1ubtKSBy2mgAFGt3+JaZjsZjwLAYhkfcXP2g0XQepUQ=
+github.com/djylb/authdns v0.0.0-20261225172119-9b82c40530c2 h1:9jUQ9mZIqyWMPWt7KHlN+E6WID3EWt0MpKRKaVzPkkM=
+github.com/djylb/authdns v0.0.0-20261225172119-9b82c40530c2/go.mod h1:mqkCh7iqDHo6bBAw7qAoUNqvJc6M9aLozlFO4U1QXvo=
 github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610 h1:1VLZIc6y4NYvpFD4BA1C5Dy4mI7yxRnNj1Z8HNOzgLo=
 github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
 github.com/dnstap/golang-dnstap v0.4.0 h1:KRHBoURygdGtBjDI2w4HifJfMAhhOqDuktAokaSa234=

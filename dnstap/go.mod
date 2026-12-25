@@ -3,7 +3,7 @@ module github.com/djylb/authdns/dnstap
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261225133327-fa4a7de9eb4b
+	github.com/djylb/authdns v0.0.0-20261225172119-9b82c40530c2
 	github.com/dnstap/golang-dnstap v0.4.0
 	github.com/miekg/dns v1.1.74
 	google.golang.org/protobuf v1.36.12
