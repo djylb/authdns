@@ -3,7 +3,7 @@ module github.com/djylb/authdns/prometheus
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261225174125-40cc219893b9
+	github.com/djylb/authdns v0.0.0-20261225174645-4f2a18d1c282
 	github.com/prometheus/client_golang v1.25.0
 )
 
@@ -12,7 +12,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
-	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f // indirect
+	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86 // indirect
 	github.com/miekg/dns v1.1.74 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/pandatix/go-abnf v0.6.0 // indirect

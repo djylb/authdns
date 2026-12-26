@@ -3,16 +3,16 @@ module github.com/djylb/authdns/cmd/authdnsd
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261225174125-40cc219893b9
-	github.com/djylb/authdns/management v0.0.0-20261225174125-40cc219893b9
-	github.com/djylb/authdns/sqlite v0.0.0-20261225174125-40cc219893b9
+	github.com/djylb/authdns v0.0.0-20261225174645-4f2a18d1c282
+	github.com/djylb/authdns/management v0.0.0-20261225174645-4f2a18d1c282
+	github.com/djylb/authdns/sqlite v0.0.0-20261225174645-4f2a18d1c282
 	github.com/miekg/dns v1.1.74
 )
 
 require (
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
-	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f // indirect
+	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

@@ -3,7 +3,7 @@ module github.com/djylb/authdns/dnstap
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261225174125-40cc219893b9
+	github.com/djylb/authdns v0.0.0-20261225174645-4f2a18d1c282
 	github.com/dnstap/golang-dnstap v0.4.0
 	github.com/miekg/dns v1.1.74
 	google.golang.org/protobuf v1.36.12
@@ -12,7 +12,7 @@ require (
 require (
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/dchest/siphash v1.2.3 // indirect
-	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f // indirect
+	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86 // indirect
 	github.com/farsightsec/golang-framestream v0.3.0 // indirect
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
