@@ -141,7 +141,7 @@ func SigningState(ctx context.Context, registry Registry, origin string) (dnssec
 	if err != nil || raw == nil {
 		return state, revision, err
 	}
-	err = json.Unmarshal(raw, &state)
+	state, err = dnssec.DecodeState(raw)
 	return state, revision, err
 }
 

@@ -3,7 +3,7 @@ module github.com/djylb/authdns/sqlite
 go 1.27.0
 
 require (
-	github.com/djylb/authdns v0.0.0-20261226215009-d0063a9b42a5
+	github.com/djylb/authdns v0.0.0-20261226221113-fc7495e000a4
 	modernc.org/sqlite v1.64.0
 )
 

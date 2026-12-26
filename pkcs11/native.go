@@ -2,16 +2,17 @@
 
 package pkcs11
 
+// crypto11 stays at v1 for now: the binding behind v2 does not build on Windows.
+
 import (
 	"crypto"
 
 	"github.com/djylb/authdns/dnssec"
-	"github.com/eclipse-keypont/crypto11/v2"
+	"github.com/eclipse-keypont/crypto11"
 )
 
 // Open starts a token session pool. Supply the library path, token selector
-// and authentication via crypto11.Config. The path must be absolute. No private
-// key material is read.
+// and authentication via crypto11.Config. No private key material is read.
 func Open(config crypto11.Config) (*Store, error) {
 	sessions, err := crypto11.Configure(&config)
 	if err != nil {
