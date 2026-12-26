@@ -514,7 +514,7 @@ Static queries skip it.
 | [cmd/authdnsd](cmd/authdnsd) | Standalone server with a persistent zone store |
 | [management](management) | HTTP API for zones, refused names, RRsets, catalogs, limits, key changes, key references and health |
 | [sqlite](sqlite) | SQLite storage for zones, registry entries and health |
-| [pkcs11](pkcs11) | External signing keys through PKCS#11 |
+| [pkcs11](pkcs11) | External signing keys through PKCS#11, except on Windows |
 | [prometheus](prometheus) | Metrics collector |
 | [dnstap](dnstap) | Authoritative response events over Frame Streams |
 | [benchcmp](benchcmp) | DNS message codec benchmarks and wire equivalence tests |

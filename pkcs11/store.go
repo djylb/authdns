@@ -1,5 +1,6 @@
 // Package pkcs11 binds DNSSEC key references to opaque token handles.
 // Build with cgo to use Open with a native Cryptoki module.
+// Open is not available on Windows: the Cryptoki binding does not build there.
 package pkcs11
 
 import (
