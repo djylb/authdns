@@ -218,23 +218,23 @@ func (w *world) save(s State) {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	var text strings.Builder
+	var lines []string
 	for _, k := range p.keys {
-		fmt.Fprintf(&text, "%s %d\n", k.DNSKEY.String(), k.Role)
+		lines = append(lines, fmt.Sprintf("%s %d", k.DNSKEY.String(), k.Role))
 	}
 	for _, record := range ds {
 		copied := *record
 		copied.Hdr.Ttl = w.cfg.dsTTL
 		p.ds = append(p.ds, copied)
-		fmt.Fprintln(&text, record.String())
+		lines = append(lines, record.String())
 	}
 	for _, record := range signals {
-		fmt.Fprintln(&text, record.String())
+		lines = append(lines, record.String())
 	}
 	if len(p.keys) == 0 {
-		text.WriteString("unsigned")
+		lines = append(lines, "unsigned")
 	}
-	p.identity = text.String()
+	p.identity = strings.Join(lines, "\n")
 	if known, ok := w.steps[s.Step]; ok {
 		if known.identity != p.identity {
 			w.t.Fatalf("step %d stands for two publications:\n%s\nand\n%s", s.Step, known.identity, p.identity)
@@ -725,7 +725,7 @@ func (w *world) adopt(backup []byte) (uint64, error) {
 		}
 	}
 	o := w.sample()
-	next, behind, err := adoptState(s, keys, o, timing)
+	next, takeover, err := s.Adopt(keys, o, timing)
 	if err != nil {
 		return 0, err
 	}
@@ -734,7 +734,7 @@ func (w *world) adopt(backup []byte) (uint64, error) {
 	// The servers publish at most the keys that stay.
 	w.wanted = slices.DeleteFunc(slices.Clone(keys), func(k Key) bool { return k.Role == Standby })
 	w.save(next)
-	return behind, nil
+	return takeover.Behind, nil
 }
 
 // correct sets the coordinator's clock by d.

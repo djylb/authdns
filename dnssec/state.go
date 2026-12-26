@@ -383,12 +383,11 @@ func (s State) Disable() State {
 	if len(s.Keys) == 0 || s.Disabling() {
 		return s
 	}
-	old := s
-	s = s.prepare()
-	for i := range s.Keys {
-		s.Keys[i].Target = false
+	next := s.prepare()
+	for i := range next.Keys {
+		next.Keys[i].Target = false
 	}
-	return old.publish(s.enter(Parent))
+	return s.publish(next.enter(Parent))
 }
 
 // Advance records an observation and moves at most one step forward. Store the

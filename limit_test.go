@@ -135,8 +135,8 @@ func TestSlipAsksForTCPWithoutEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Resolvers discard a reply that lacks the cookie they sent.
-	if !message.Truncated || message.Id != request.Id || len(message.Answer) != 0 || message.Question[0] != request.Question[0] ||
-		message.IsEdns0() == nil || len(message.IsEdns0().Option) != 1 {
+	if opt := message.IsEdns0(); !message.Truncated || message.Id != request.Id || len(message.Answer) != 0 || message.Question[0] != request.Question[0] ||
+		opt == nil || len(opt.Option) != 1 {
 		t.Fatal(message)
 	}
 	client.Transport = TCP

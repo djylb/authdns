@@ -561,19 +561,19 @@ func (c *deadlineConn) RemoteAddr() net.Addr {
 	return c.Conn.RemoteAddr()
 }
 
-func (c *deadlineConn) SetReadDeadline(deadline time.Time) error {
-	if deadline.IsZero() || deadline.After(c.expires) {
-		deadline = c.expires
+func (c *deadlineConn) SetReadDeadline(until time.Time) error {
+	if until.IsZero() || until.After(c.expires) {
+		until = c.expires
 	}
-	return c.Conn.SetReadDeadline(deadline)
+	return c.Conn.SetReadDeadline(until)
 }
 
 func (c *deadlineConn) Write(packet []byte) (int, error) {
-	deadline := time.Now().Add(c.owner.options.WriteTimeout)
-	if deadline.After(c.expires) {
-		deadline = c.expires
+	until := time.Now().Add(c.owner.options.WriteTimeout)
+	if until.After(c.expires) {
+		until = c.expires
 	}
-	if err := c.SetWriteDeadline(deadline); err != nil {
+	if err := c.SetWriteDeadline(until); err != nil {
 		return 0, err
 	}
 	return c.Conn.Write(packet)

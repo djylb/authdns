@@ -157,11 +157,11 @@ func (a *api) signing(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	now := a.Clock.Now()
-	if unreadable && r.Method == http.MethodGet {
-		explain(w, http.StatusConflict, err)
-		return
-	}
 	if r.Method == http.MethodGet {
+		if err != nil {
+			explain(w, http.StatusConflict, err)
+			return
+		}
 		if revision == 0 {
 			failure(w, http.StatusNotFound)
 			return

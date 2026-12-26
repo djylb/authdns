@@ -49,10 +49,11 @@ func TestEncryptedTransports(t *testing.T) {
 	notice.Ns = records
 	notice.Extra = append(notice.Extra, records...)
 	checkNotice := func(m *dns.Msg) {
-		if m.Opcode != dns.OpcodeNotify || m.Rcode != 0 || !m.Authoritative || m.IsEdns0() == nil || len(m.IsEdns0().Option) == 0 {
+		opt := m.IsEdns0()
+		if m.Opcode != dns.OpcodeNotify || m.Rcode != 0 || !m.Authoritative || opt == nil || len(opt.Option) == 0 {
 			t.Fatal(m)
 		}
-		if c, ok := m.IsEdns0().Option[0].(*dns.EDNS0_COOKIE); !ok || len(c.Cookie) != 48 {
+		if c, ok := opt.Option[0].(*dns.EDNS0_COOKIE); !ok || len(c.Cookie) != 48 {
 			t.Fatal(m)
 		}
 	}

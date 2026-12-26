@@ -2,7 +2,6 @@ package authdns
 
 import (
 	"context"
-	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -42,7 +41,7 @@ func askFrom(t *testing.T, server *Server, name string, typeID uint16, subnet st
 	request := question(name, typeID, false)
 	request.SetEdns0(1232, false)
 	prefix := netip.MustParsePrefix(subnet)
-	request.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: uint8(prefix.Bits()), Address: net.IP(prefix.Addr().AsSlice())}}
+	request.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: uint8(prefix.Bits()), Address: prefix.Addr().AsSlice()}}
 	reply := server.Answer(t.Context(), request, Client{Address: netip.MustParseAddr("192.0.2.80")})
 	opt := reply.IsEdns0()
 	if opt == nil || len(opt.Option) == 0 {

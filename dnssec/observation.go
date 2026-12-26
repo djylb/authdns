@@ -25,40 +25,39 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 			ttl = max(ttl, server.DS[i].Hdr.Ttl)
 		}
 	}
-	previous := s
-	s, late := s.corrected(o, t, ttl)
+	next, late := s.corrected(o, t, ttl)
 	// now is the present. at places the observation among the starts of the
 	// confirmations: one of another clock has no place and is taken as new.
-	now, at := s.ObservedAt, o.Now
-	if o.Epoch != s.Epoch {
+	now, at := next.ObservedAt, o.Now
+	if o.Epoch != next.Epoch {
 		at = now
 	}
-	applied := !late && o.Applied >= s.Step
+	applied := !late && o.Applied >= next.Step
 	recent := !late && o.complete()
 	if recent {
-		s.ParentAt = now
+		next.ParentAt = now
 	}
 	// A lagging server still lets us see the parent, but it can lead
 	// the parent back to an older request before withdrawal completes.
 	complete := applied && recent
 	if complete {
-		s.ParentThrough = latest(s.ParentThrough, cacheDeadlines(time.Time{}, now, 0, 0, s.DSTTL).through)
+		next.ParentThrough = latest(next.ParentThrough, cacheDeadlines(time.Time{}, now, 0, 0, next.DSTTL).through)
 	}
 	if adopting {
-		s.AdoptedAt = now
-	} else if elapsed(now, s.adoptionDeadline()) {
-		s.AdoptedAt = time.Time{}
+		next.AdoptedAt = now
+	} else if elapsed(now, next.adoptionDeadline()) {
+		next.AdoptedAt = time.Time{}
 	}
-	restarting := s.AppliedAt.IsZero()
-	confirm(&s.AppliedAt, at, applied, o.Applied < s.Step)
-	if !previous.AppliedAt.IsZero() && (restarting || s.AppliedAt.IsZero()) {
+	restarting := next.AppliedAt.IsZero()
+	confirm(&next.AppliedAt, at, applied, o.Applied < next.Step)
+	if !s.AppliedAt.IsZero() && (restarting || next.AppliedAt.IsZero()) {
 		// Restart only outstanding waits. Answers that had already expired
 		// before the interruption cannot reappear in caches.
-		s.inherit(previous.ObservedAt, previous.deadlines())
+		next.inherit(s.ObservedAt, s.deadlines())
 	}
 	matching, clean := true, true
-	for i := range s.Keys {
-		k := &s.Keys[i]
+	for i := range next.Keys {
+		k := &next.Keys[i]
 		present, absent, seen := true, true, false
 		for _, server := range o.Parent {
 			if !server.Known {
@@ -77,7 +76,7 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		if adopting {
 			k.Requested = seen
 		}
-		requested := s.requests(*k)
+		requested := next.requests(*k)
 		confirm(&k.PresentAt, at, complete, !present)
 		// A denial can precede fulfillment of an outstanding request.
 		// It cannot start the cache or replay wait for its withdrawal.
@@ -95,24 +94,24 @@ func (s State) observe(o Observation, t Timing, adopting bool) State {
 		}
 		for j := range server.DS {
 			ds := &server.DS[j]
-			i := slices.IndexFunc(s.Keys, func(k StateKey) bool { return k.eligible() && identifies(ds, &k.DNSKEY) })
+			i := slices.IndexFunc(next.Keys, func(k StateKey) bool { return k.eligible() && identifies(ds, &k.DNSKEY) })
 			if i < 0 {
 				clean = false
 				matching = false
-			} else if !s.requests(s.Keys[i]) {
+			} else if !next.requests(next.Keys[i]) {
 				matching = false
 			}
 		}
 	}
-	if adopting && !clean && !s.requested() {
-		s.anchor()
+	if adopting && !clean && !next.requested() {
+		next.anchor()
 	}
-	s.UnknownDS = s.UnknownDS || !clean
-	if s.UnknownDS {
-		confirm(&s.CleanAt, at, complete, !clean)
+	next.UnknownDS = next.UnknownDS || !clean
+	if next.UnknownDS {
+		confirm(&next.CleanAt, at, complete, !clean)
 	}
-	confirm(&s.ConfirmedAt, at, complete, !matching || s.unverified())
-	return s.track(o, t, previous.ObservedAt, at, late, complete)
+	confirm(&next.ConfirmedAt, at, complete, !matching || next.unverified())
+	return next.track(o, t, s.ObservedAt, at, late, complete)
 }
 
 // confirm starts a continuous run only on current and complete evidence.

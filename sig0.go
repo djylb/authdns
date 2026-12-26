@@ -162,8 +162,9 @@ func sig0Verifies(sig *dns.SIG, key *dns.KEY, request, raw []byte, now time.Time
 			ecdsa.Verify(point, data, new(big.Int).SetBytes(signature[:size]), new(big.Int).SetBytes(signature[size:]))
 	case dns.ED25519:
 		return len(public) == ed25519.PublicKeySize && ed25519.Verify(public, data, signature)
+	default:
+		return false
 	}
-	return false
 }
 
 // rsaPublic decodes RFC 3110 key data, or returns nil.

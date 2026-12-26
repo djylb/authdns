@@ -453,8 +453,11 @@ func TestStateWaits(t *testing.T) {
 		t.Fatal("identical keys started a change", err)
 	}
 	state, err := stable.Change([]Key{second, zsk})
-	if err != nil || state.Phase != Introduced || state.Step != 8 {
-		t.Fatal(state.Phase, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase != Introduced || state.Step != 8 {
+		t.Fatal(state.Phase, state.Step)
 	}
 	if _, err = state.Change([]Key{first, zsk}); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)

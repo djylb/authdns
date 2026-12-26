@@ -185,10 +185,13 @@ func TestFamiliesRefreshIndependently(t *testing.T) {
 	clock.Advance(5 * time.Second)
 	fail[dns.TypeAAAA], address = true, 2
 	update, err := cache.Refresh(t.Context())
+	if err != nil {
+		t.Fatal("partial refresh", err)
+	}
 	view := update.Snapshot
-	if err != nil || !update.Changed || view.A.Records[0].(*dns.A).A[3] != 2 || view.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 1 ||
+	if !update.Changed || view.A.Records[0].(*dns.A).A[3] != 2 || view.AAAA.Records[0].(*dns.AAAA).AAAA[15] != 1 ||
 		!view.A.RefreshedAt.Equal(clock.Now()) || !view.AAAA.ValidUntil.Equal(first.Snapshot.A.ValidUntil) {
-		t.Fatalf("partial refresh: %+v %v", update, err)
+		t.Fatalf("partial refresh: %+v", update)
 	}
 	fail[dns.TypeA] = true
 	failed, err := cache.Refresh(t.Context())

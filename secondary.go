@@ -206,17 +206,19 @@ func (r Secondary) refresh(ctx context.Context, name string) (time.Duration, err
 		return 0, ErrZone
 	}
 	base, exists := old.journal.Load(name)
-	// Only SOA EXPIRE ends serial comparison (RFC 1034 section 4.3.5).
-	// Signatures can stop service earlier without invalidating the serial.
 	now := s.clock.Now()
-	leaseExpired := exists && !initial.lease.IsZero() && !now.Before(initial.lease)
 	var retry time.Duration
+	var leaseExpired, incremental bool
+	if initial != nil && exists {
+		retry = time.Second * time.Duration(initial.soa.Retry)
+		// Only SOA EXPIRE ends serial comparison (RFC 1034 section 4.3.5).
+		// Signatures can stop service earlier without invalidating the serial.
+		leaseExpired = !initial.lease.IsZero() && !now.Before(initial.lease)
+		incremental = !leaseExpired && !initial.expired(now)
+	}
 	var snap *transfer.Snapshot
 	var err error
-	if exists {
-		retry = time.Second * time.Duration(initial.soa.Retry)
-	}
-	if exists && !leaseExpired && !initial.expired(now) {
+	if incremental {
 		snap, err = r.Fetcher.FetchIXFR(ctx, base, r.Primary)
 	} else {
 		snap, err = r.Fetcher.FetchAXFR(ctx, name, r.Primary)

@@ -100,12 +100,20 @@ func (c *catalog) advance(zones map[string]*Zone, revision uint64, changed ...st
 	var batch *transfer.Batch
 	for _, origin := range changed {
 		before, after := c.zones[origin], zones[origin]
-		offered := before != nil && before.image != nil
-		offers := after != nil && after.image != nil
-		if before == after || !offered && !offers {
+		if before == after {
 			continue
 		}
-		if offered && offers && after.image.Serial() == before.image.Serial() && sameRecords(after.records, before.records) {
+		offered := before != nil && before.image != nil
+		if after == nil || after.image == nil {
+			if offered {
+				if batch == nil {
+					batch = c.journal.Batch()
+				}
+				batch.Remove(origin)
+			}
+			continue
+		}
+		if offered && after.image.Serial() == before.image.Serial() && sameRecords(after.records, before.records) {
 			if !maps.Equal(signers(after.image), signers(before.image)) {
 				return nil, fmt.Errorf("transfer image of %s: %w: other signing keys", origin, transfer.ErrSerial)
 			}
@@ -119,10 +127,6 @@ func (c *catalog) advance(zones map[string]*Zone, revision uint64, changed ...st
 		}
 		if batch == nil {
 			batch = c.journal.Batch()
-		}
-		if !offers {
-			batch.Remove(origin)
-			continue
 		}
 		if err := batch.Publish(after.image); err != nil {
 			return nil, fmt.Errorf("transfer image of %s: %w", origin, err)

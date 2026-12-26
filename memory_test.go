@@ -324,11 +324,15 @@ func TestUpdatePolicyIsPinned(t *testing.T) {
 	if err = sent.Unpack(raw); err != nil {
 		t.Fatal(err)
 	}
+	sig := sent.IsTsig()
+	if sig == nil {
+		t.Fatal("unsigned request")
+	}
 	reply, err := h.ServeUpdate(t.Context(), raw, Client{Address: netip.IPv6Loopback()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = dns.TsigVerify(reply, keys[0].Secret, sent.IsTsig().MAC, false); err != nil {
+	if err = dns.TsigVerify(reply, keys[0].Secret, sig.MAC, false); err != nil {
 		t.Fatal("reply changed keys", err)
 	}
 	if got := updateRcode(t, h, raw); got != dns.RcodeNotAuth {

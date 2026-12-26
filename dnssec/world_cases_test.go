@@ -16,11 +16,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-func adoptState(s State, keys []Key, o Observation, t Timing) (State, uint64, error) {
-	next, takeover, err := s.Adopt(keys, o, t)
-	return next, takeover.Behind, err
-}
-
 func caseConfig(tick time.Duration, dsTTL uint32) worldConfig {
 	return worldConfig{tick: tick, keyTTL: 100, dataTTL: 300, dsTTL: dsTTL, keySets: 500 * time.Second, dsValid: 1400 * time.Second}
 }
@@ -347,7 +342,7 @@ func TestWorldStepRange(t *testing.T) {
 	w.settle()
 	o := w.sample()
 	o.Latest = math.MaxUint64
-	next, _, err := adoptState(w.state(), w.published(), o, w.timing())
+	next, _, err := w.state().Adopt(w.published(), o, w.timing())
 	if err == nil {
 		w.save(next)
 		t.Fatal("accepted a step that none can follow", next.Step)
@@ -488,7 +483,7 @@ func TestWorldShorterDNSKEYTTL(t *testing.T) {
 			w.settle()
 			if source == "backup" {
 				// The backup still has the DNSKEY TTL of the last signed zone.
-				next, _, err := adoptState(backup, w.published(), w.sample(), w.timing())
+				next, _, err := backup.Adopt(w.published(), w.sample(), w.timing())
 				if err != nil {
 					t.Fatal(err)
 				}

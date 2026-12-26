@@ -107,15 +107,14 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	if err != nil {
 		return s, Exposure{}, err
 	}
-	original := s
-	s = s.observe(o, t, false)
+	observed := s.observe(o, t, false)
 	if len(compromised) == 0 {
-		return original, Exposure{}, fmt.Errorf("%w: no key to drop", ErrConfig)
+		return s, Exposure{}, fmt.Errorf("%w: no key to drop", ErrConfig)
 	}
-	if o.latest() > s.Step {
-		return original, Exposure{}, ErrOutdated
+	if o.latest() > observed.Step {
+		return s, Exposure{}, ErrOutdated
 	}
-	next := s.prepare()
+	next := observed.prepare()
 	var kept, successors []StateKey
 	for _, k := range next.Keys {
 		if !slices.ContainsFunc(compromised, func(c Compromise) bool { return samePublicKey(&c.Key, &k.DNSKEY) }) {
@@ -124,35 +123,35 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 	}
 	signerDropped, anchored := false, false
 	for _, c := range compromised {
-		i := slices.IndexFunc(s.Keys, func(k StateKey) bool { return samePublicKey(&k.DNSKEY, &c.Key) })
+		i := slices.IndexFunc(observed.Keys, func(k StateKey) bool { return samePublicKey(&k.DNSKEY, &c.Key) })
 		if i < 0 || next.dropped(&c.Key) {
-			return original, Exposure{}, fmt.Errorf("%w: dropped key is not published", ErrKey)
+			return s, Exposure{}, fmt.Errorf("%w: dropped key is not published", ErrKey)
 		}
-		next.Dropped = append(next.Dropped, s.drop(next.Keys[i], kept, c.KeySetsUntil))
-		signerDropped = signerDropped || s.Keys[i].Role.signsKeys()
-		anchored = anchored || s.trusted(s.Keys[i], s.ObservedAt)
+		next.Dropped = append(next.Dropped, observed.drop(next.Keys[i], kept, c.KeySetsUntil))
+		signerDropped = signerDropped || observed.Keys[i].Role.signsKeys()
+		anchored = anchored || observed.trusted(observed.Keys[i], observed.ObservedAt)
 		if c.Successor != nil {
-			successor, err := succeed(s.Keys[i], *c.Successor)
+			successor, err := succeed(observed.Keys[i], *c.Successor)
 			if err != nil {
-				return original, Exposure{}, err
+				return s, Exposure{}, err
 			}
 			successors = append(successors, successor)
 		}
 	}
 	for i := range successors {
 		same := func(k StateKey) bool { return k.DNSKEY.PublicKey == successors[i].DNSKEY.PublicKey }
-		if slices.ContainsFunc(s.Keys, same) || slices.ContainsFunc(successors[:i], same) || next.dropped(&successors[i].DNSKEY) {
-			return original, Exposure{}, fmt.Errorf("%w: successor was already published", ErrKey)
+		if slices.ContainsFunc(observed.Keys, same) || slices.ContainsFunc(successors[:i], same) || next.dropped(&successors[i].DNSKEY) {
+			return s, Exposure{}, fmt.Errorf("%w: successor was already published", ErrKey)
 		}
 	}
 	next.Keys = slices.Concat(kept, successors)
 	next.promote()
-	if err := next.covered(s.Disabling()); err != nil {
-		return original, Exposure{}, err
+	if err := next.covered(observed.Disabling()); err != nil {
+		return s, Exposure{}, err
 	}
-	phase := s.Phase
-	severed := s.requested() && !next.requested()
-	if phase == Stable && signerDropped && s.requested() && next.awaitsParent() {
+	phase := observed.Phase
+	severed := observed.requested() && !next.requested()
+	if phase == Stable && signerDropped && observed.requested() && next.awaitsParent() {
 		if anchored {
 			phase, severed = Parent, true
 		} else {
@@ -169,7 +168,7 @@ func (s State) Drop(compromised []Compromise, o Observation, t Timing) (State, E
 		// The parent gets an algorithm before caches have its signatures.
 		next.Dropped[len(next.Dropped)-1].Signed = true
 	}
-	next = s.publish(next.enter(phase))
+	next = observed.publish(next.enter(phase))
 	if signerDropped {
 		next.ConfirmedAt = time.Time{}
 	}

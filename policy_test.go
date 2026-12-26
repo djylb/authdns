@@ -56,8 +56,11 @@ func TestCookieVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := new(dns.Msg)
-	if err = msg.Unpack(reply); err != nil || msg.Rcode != dns.RcodeBadCookie || len(msg.Answer) != 0 || len(msg.IsEdns0().Option) != 1 {
-		t.Fatal(msg, err)
+	if err = msg.Unpack(reply); err != nil {
+		t.Fatal(err)
+	}
+	if opt := msg.IsEdns0(); msg.Rcode != dns.RcodeBadCookie || len(msg.Answer) != 0 || opt == nil || len(opt.Option) != 1 {
+		t.Fatal(msg)
 	}
 }
 

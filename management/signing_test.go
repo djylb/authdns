@@ -104,8 +104,11 @@ func TestSigning(t *testing.T) {
 	post(SigningRequest{Observation: ahead}, http.StatusOK)
 	call(http.MethodGet, "", "", http.StatusOK)
 	state, _, err := SigningState(t.Context(), registry, "EXAMPLE.")
-	if err != nil || state.Step != document.Step || published[len(published)-1] != state.Step {
-		t.Fatal(state.Step, published, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Step != document.Step || published[len(published)-1] != state.Step {
+		t.Fatal(state.Step, published)
 	}
 }
 

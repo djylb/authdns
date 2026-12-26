@@ -92,8 +92,8 @@ func TestWhiteBoxStateHistory(t *testing.T) {
 		parentChange
 		clockJump
 		replay
-		operations
 	)
+	const operations = replay + 1
 	var done [operations]atomic.Bool
 	run := func(t *testing.T, seed uint64) {
 		t.Helper()
@@ -271,16 +271,22 @@ func TestAdopt(t *testing.T) {
 		{"unknown key", heldBy(foreign), 1, false},
 	} {
 		state, _, err := State{Step: 3}.Adopt(keys, Observation{Now: now, Latest: 12, Parent: tc.parent}, timing)
-		if err != nil || state.Step != 13 || state.Phase != Stable {
-			t.Fatal(tc.name, state.Phase, err)
+		if err != nil {
+			t.Fatal(tc.name, err)
+		}
+		if state.Step != 13 || state.Phase != Stable {
+			t.Fatal(tc.name, state.Step, state.Phase)
 		}
 		if requested, dsErr := state.ParentDS(0); dsErr != nil || len(requested) != tc.requested || !state.Keys[0].PresentAt.IsZero() {
 			t.Error(tc.name, requested, dsErr)
 		}
 		// The standby key can have signed data that is still cached.
 		next, err := state.Change([]Key{ksk, zsk})
-		if err != nil || next.Phase != Introduced || !next.Full {
-			t.Error(tc.name, next.Phase, err)
+		if err != nil {
+			t.Fatal(tc.name, err)
+		}
+		if next.Phase != Introduced || !next.Full {
+			t.Error(tc.name, next.Phase)
 		}
 		// The parent counts once the servers publish the adopted step.
 		state, wait := advanceState(t, state, Observation{Now: now, Applied: 13, Parent: tc.parent}, timing)
@@ -298,8 +304,11 @@ func TestAdopt(t *testing.T) {
 		if state, wait = advanceState(t, state, later, timing); wait.For != WaitParent || state.Keys[1].cached(later.Now, state.deadlines()) != CachedAll || state.Keys[2].cached(later.Now, state.deadlines()) != CachedNone {
 			t.Error(tc.name, wait, state.Keys)
 		}
-		if next, err = state.Change(keys[:2]); err != nil || next.Phase == Stable || len(next.Keys) != 3 {
-			t.Error(tc.name, next.Phase, err)
+		if next, err = state.Change(keys[:2]); err != nil {
+			t.Fatal(tc.name, err)
+		}
+		if next.Phase == Stable || len(next.Keys) != 3 {
+			t.Error(tc.name, next.Phase, len(next.Keys))
 		}
 	}
 }
@@ -353,8 +362,11 @@ func TestDropBeforeDelegation(t *testing.T) {
 	now = now.Add(time.Hour)
 	adopted, _ = advanceState(t, adopted, Observation{Now: now, Applied: adopted.Step, Parent: parent}, timing)
 	state, exposure, err := adopted.Drop([]Compromise{{Key: idle.DNSKEY, Successor: &next}}, Observation{Now: now, Parent: parent}, timing)
-	if err != nil || state.Phase != Introduced || !exposure.FailUntil.IsZero() {
-		t.Fatal(state.Phase, exposure, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase != Introduced || !exposure.FailUntil.IsZero() {
+		t.Fatal(state.Phase, exposure)
 	}
 	if ds, dsErr := state.ParentDS(0); dsErr != nil || len(ds) != 1 || !identifies(ds[0], &ksk.DNSKEY) {
 		t.Error("premature DS record", ds, dsErr)
@@ -376,8 +388,11 @@ func TestDropKeepsDelegation(t *testing.T) {
 	}
 	for _, state := range []State{dropped, dropped.Disable()} {
 		state, err = state.Change([]Key{successor, testKey(t, ZoneSigning)})
-		if err != nil || state.Phase != Introduced {
-			t.Fatal(state.Phase, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.Phase != Introduced {
+			t.Fatal(state.Phase)
 		}
 		ds, dsErr := state.ParentDS(0)
 		signals, signalErr := state.Signals(0)

@@ -95,7 +95,8 @@ func TestAuthorization(t *testing.T) {
 	}
 	forged := slices.Clone(raw)
 	forged[13] ^= 0x20
-	if got := collect(t, handler, forged, testPeer())[0]; got.Rcode != dns.RcodeNotAuth || got.IsTsig() == nil || got.IsTsig().Error != dns.RcodeBadSig || got.IsTsig().TimeSigned == 0 || got.IsTsig().MAC != "" {
+	got := collect(t, handler, forged, testPeer())[0]
+	if sig := got.IsTsig(); got.Rcode != dns.RcodeNotAuth || sig == nil || sig.Error != dns.RcodeBadSig || sig.TimeSigned == 0 || sig.MAC != "" {
 		t.Fatal("failed authentication accepted")
 	}
 	request.Extra = nil
@@ -103,13 +104,14 @@ func TestAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := collect(t, handler, unsigned, testPeer())[0]; got.Rcode != dns.RcodeRefused || got.IsTsig() != nil {
+	if got = collect(t, handler, unsigned, testPeer())[0]; got.Rcode != dns.RcodeRefused || got.IsTsig() != nil {
 		t.Fatal("unsigned request accepted")
 	}
 	if err = handler.SetPolicy(Policy{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := collect(t, handler, raw, testPeer())[0]; got.Rcode != dns.RcodeNotAuth || got.IsTsig().Error != dns.RcodeBadKey {
+	got = collect(t, handler, raw, testPeer())[0]
+	if sig := got.IsTsig(); got.Rcode != dns.RcodeNotAuth || sig == nil || sig.Error != dns.RcodeBadKey {
 		t.Fatal("removed key accepted")
 	}
 }
