@@ -13,13 +13,23 @@ func TestOpaqueHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &Store{find: func(label string) (crypto.Signer, error) {
-		if label != "primary" {
-			return nil, dnssec.ErrKey
-		}
-		return k.Private, nil
-	}}
+	store := &Store{token: memoryToken{"primary": k.Private}}
 	checkToken(t, store, k.DNSKEY)
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type memoryToken map[string]crypto.Signer
+
+func (memoryToken) Close() error { return nil }
+
+func (m memoryToken) find(label string) (crypto.Signer, error) {
+	key, ok := m[label]
+	if !ok {
+		return nil, dnssec.ErrKey
+	}
+	return key, nil
 }
 
 func checkToken(t *testing.T, s *Store, pub dns.DNSKEY) {
