@@ -183,9 +183,7 @@ func (w *world) key(algorithm uint8, role Role) Key {
 
 // load reads the stored state, as a coordinator does before every operation.
 func (w *world) load() (State, error) {
-	var s State
-	err := json.Unmarshal(w.stored, &s)
-	return s, err
+	return DecodeState(w.stored)
 }
 
 func (w *world) state() State {
@@ -204,8 +202,8 @@ func (w *world) save(s State) {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	var back State
-	if err = json.Unmarshal(raw, &back); err != nil || !reflect.DeepEqual(back, s) {
+	back, err := DecodeState(raw)
+	if err != nil || !reflect.DeepEqual(back, s) {
 		w.t.Fatalf("state does not survive storage: %v\n%s", err, raw)
 	}
 	w.stored = raw
@@ -704,10 +702,8 @@ func (w *world) adopt(backup []byte) (uint64, error) {
 	w.head = highest
 	var s State
 	if backup != nil {
-		if err := json.Unmarshal(backup, &s); err != nil {
-			// A coordinator that cannot read its backup starts without one.
-			s = State{}
-		}
+		// A coordinator that cannot read its backup starts without one.
+		s, _ = DecodeState(backup)
 	}
 	keys := w.published()
 	// The backup can predate a TTL change. Supply bounds for answers

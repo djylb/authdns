@@ -300,8 +300,14 @@ func TestWorldStateOfOtherFormat(t *testing.T) {
 	w.settle()
 	old := string(w.stored)
 	old = strings.Replace(old, `"format":3`, `"format":2`, 1)
-	if err := json.Unmarshal([]byte(old), new(State)); !errors.Is(err, ErrFormat) {
+	if _, err := DecodeState([]byte(old)); !errors.Is(err, ErrFormat) {
 		t.Fatal("accepted a different state format", err)
+	}
+	if _, err := DecodeState([]byte("{}")); !errors.Is(err, ErrFormat) {
+		t.Fatal("accepted a state without a format", err)
+	}
+	if err := json.Unmarshal(w.stored, new(State)); !errors.Is(err, ErrFormat) {
+		t.Fatal("read a state past the check of its format", err)
 	}
 	w.manual = true
 	w.hold(nil)

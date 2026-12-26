@@ -103,8 +103,8 @@ type StateKey struct {
 // A State restored from a backup can be older than what the servers publish. It
 // must go through Adopt before anything else: a step number alone does not show
 // that two histories have parted. A State is stored as JSON with its format
-// number. One of another format cannot be read, and its zone is taken over
-// with Adopt on the zero State.
+// number and read with DecodeState. One of another format cannot be read, and
+// its zone is taken over with Adopt on the zero State.
 //
 // Invariants for a single history, with complete server lists, synchronized
 // observations and TTL bounds covering all answers still in circulation:
@@ -121,6 +121,9 @@ type StateKey struct {
 //     finishes if complete parent observations recur within one DS TTL,
 //     even with missing answers between them.
 type State struct {
+	// Format has no content. It keeps json.Unmarshal from reading a stored State
+	// without the check of DecodeState.
+	Format formatMark `json:"format"`
 	// ObservedAt is the latest Observation.Now of the clock epoch. It is the
 	// present for all waits. ParentAt is the latest complete parent
 	// observation in this epoch, even while a server lags.
@@ -419,7 +422,15 @@ const stateFormat = 3
 
 type storedState State
 
-// MarshalJSON stores the State with its format number.
+// formatMark stands where the stored form has its format number.
+type formatMark struct{}
+
+// UnmarshalJSON refuses to read a State past the check of its format.
+func (*formatMark) UnmarshalJSON([]byte) error {
+	return fmt.Errorf("%w: read it with DecodeState", ErrFormat)
+}
+
+// MarshalJSON stores the State with its format number. DecodeState reads it.
 func (s State) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Format int `json:"format"`
@@ -427,21 +438,20 @@ func (s State) MarshalJSON() ([]byte, error) {
 	}{stateFormat, storedState(s)})
 }
 
-// UnmarshalJSON reads a stored State. It returns ErrFormat for another format.
-func (s *State) UnmarshalJSON(data []byte) error {
+// DecodeState reads a State stored as JSON. It returns ErrFormat and the zero
+// State for another format.
+func DecodeState(data []byte) (State, error) {
 	stored := struct {
 		Format int `json:"format"`
 		storedState
 	}{}
 	if err := json.Unmarshal(data, &stored); err != nil {
-		return err
+		return State{}, err
 	}
 	if stored.Format != stateFormat {
-		*s = State{}
-		return ErrFormat
+		return State{}, ErrFormat
 	}
-	*s = State(stored.storedState)
-	return nil
+	return State(stored.storedState), nil
 }
 
 const (

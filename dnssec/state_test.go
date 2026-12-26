@@ -129,8 +129,7 @@ func (m *whiteBox) adopt(state State) {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	m.state = State{}
-	if err = json.Unmarshal(encoded, &m.state); err != nil || !reflect.DeepEqual(m.state, state) {
+	if m.state, err = DecodeState(encoded); err != nil || !reflect.DeepEqual(m.state, state) {
 		m.t.Fatal("state does not survive storage", err)
 	}
 	m.contents[state.Step], m.parentDS[state.Step], m.signals[state.Step] = keys, parent, signals
