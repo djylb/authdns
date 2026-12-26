@@ -18,6 +18,8 @@ import (
 // Store owns one connection pool and one view in the selected database.
 type Store struct {
 	// Retention is the number of recent revisions to keep. Zero selects 64.
+	// Set it before use. A reader that is further behind loads the checkpoint,
+	// and a secondary of an older version gets a full transfer.
 	Retention uint64
 	db        *sql.DB
 	view      string

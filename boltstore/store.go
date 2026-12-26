@@ -15,6 +15,8 @@ import (
 // Store uses a dedicated bucket in an application-owned database.
 type Store struct {
 	// Retention is the number of recent revisions to keep. Zero selects 64.
+	// Set it before use. A reader that is further behind loads the checkpoint,
+	// and a secondary of an older version gets a full transfer.
 	Retention uint64
 	db        *bbolt.DB
 	bucket    []byte

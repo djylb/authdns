@@ -3,6 +3,31 @@
 //
 // A name in a path is one segment. Percent-encode what is special there, such
 // as the "/" of the reverse zones of RFC 2317 (0%2F26.2.0.192.in-addr.arpa).
+//
+// # Resources
+//
+//   - /v1/zones: GET lists the origins, including refused names.
+//   - /v1/zones/{origin}: GET, PUT and DELETE a [Zone]. A PUT replaces the whole
+//     document: keep maxAliasHops and validUntil to keep their policy.
+//   - /v1/records/{origin}?name=...&type=...: GET, PUT and DELETE one RRset, as
+//     {"records": [...]}. A change advances the SOA serial by itself.
+//   - /v1/catalogs/{origin}: GET, PUT and DELETE a catalog zone, a [Zone] with
+//     Members. The Groups of a member have one array for each TXT record:
+//     [["blue"], ["west", "edge"]] is two groups, the second of two strings.
+//   - /v1/limits: GET, PUT and DELETE [TrafficLimits], for example
+//     {"queries": {"perPrefix": 500}, "responses": {"responses": 20}}. They
+//     apply at once and after a restart, until a DELETE.
+//   - /v1/signing/{origin}: GET a [Signing], POST a [SigningRequest]. See
+//     [SigningOptions].
+//   - /v1/keys/{name} and /v1/tsig/{name}: GET, PUT and DELETE a [Reference].
+//   - /v1/health: GET the health image, PUT a [Report]. See [HealthOptions]. A
+//     report with another algorithmVersion is answered with 409.
+//   - /v1/status: GET the revision, the algorithmVersion of the routing and
+//     the queries over each limit. Compare the first two across nodes.
+//
+// A change without If-Match is answered with 428, and one with an ETag that is
+// no longer current with 412: read the resource and review the change again.
+// Status 409 also reports a zone whose SOA serial did not advance.
 package management
 
 import (

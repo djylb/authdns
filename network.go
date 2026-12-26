@@ -90,7 +90,8 @@ func (s *Server) ListenAndServe(ctx context.Context, address string, options Net
 // UDP uses a fixed number of workers and the raw AppendReply path. Updates,
 // notifications and transfers run beside these workers in the slots of
 // Limits.Services, so that a slow one never delays queries. Serve waits for
-// them. TCP framing
+// them. A UDP socket bound to a wildcard address must be a *net.UDPConn, so that
+// replies can leave from the address that was queried. TCP framing
 // uses the mature DNS library, with bounded connections and explicit write
 // deadlines added here. Kernel deadlines use wall time. The engine and each
 // handler use their configured injectable Clock.

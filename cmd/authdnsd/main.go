@@ -1,4 +1,40 @@
-// Command authdnsd runs a single-view SQLite authoritative server.
+// Command authdnsd is an authoritative DNS server that keeps its zones in a
+// SQLite database and is managed over HTTP.
+//
+//	export AUTHDNS_ADMIN_TOKEN="$(openssl rand -hex 32)"
+//	authdnsd -config authdns.json
+//
+// AUTHDNS_ADMIN_TOKEN is the bearer token of the management API and needs at
+// least 32 bytes.
+//
+// # Configuration
+//
+// The configuration is one JSON object. Unknown fields are an error. Relative
+// paths start at the working directory.
+//
+//   - dns: the address for UDP and TCP. Required.
+//   - admin: the address of the management API, an IP address and a port. Only
+//     a loopback address is accepted. Required.
+//   - database: the SQLite file, on a local disk.
+//   - view: the name of this set of zones in the database.
+//   - origin and zoneFile: a zone to import, both or neither. They are used only
+//     while the database has no zones yet; later starts read the database.
+//   - dot, doh, doq: addresses for DNS over TLS, HTTPS (at /dns-query) and QUIC.
+//   - certificate and privateKeyFile: PEM files for these listeners, which need
+//     TLS 1.3.
+//   - limits: query limits, as in management.TrafficLimits. Limits stored over
+//     the API replace them, also after a restart, until they are deleted.
+//
+// # Management
+//
+// The API is that of the management package, with the header "Authorization:
+// Bearer" and the token. To change a zone, GET /v1/zones/{origin}, edit the
+// records, advance the SOA serial and PUT the document with the ETag of the
+// answer in If-Match. PUT /v1/zones/{origin} also adds a zone, and
+// {"refused": true} refuses a name and everything below it.
+//
+// The command does not sign zones and has no dynamic updates, transfers,
+// notifications or answers per client. Embed the authdns package for these.
 package main
 
 import (
