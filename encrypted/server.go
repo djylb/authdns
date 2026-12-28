@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/djylb/authdns"
@@ -19,6 +20,13 @@ type HTTPSOptions struct {
 	Timeout     time.Duration
 	IdleTimeout time.Duration
 }
+
+type httpsListener struct {
+	net.Listener
+	closeOnce func() error
+}
+
+func (l httpsListener) Close() error { return l.closeOnce() }
 
 // ServeHTTPS mounts a DNS handler at /dns-query on a dedicated TLS listener.
 // Pass HTTPS(server) or a handler that selects an authenticated view.
@@ -57,14 +65,19 @@ func ServeHTTPS(ctx context.Context, listener net.Listener, config *tls.Config, 
 		handler.ServeHTTP(w, r.WithContext(requestCtx))
 	})
 	srv := &http.Server{TLSConfig: cfg, Handler: mux, ReadHeaderTimeout: options.Timeout, ReadTimeout: options.Timeout, WriteTimeout: options.Timeout, IdleTimeout: options.IdleTimeout, BaseContext: func(net.Listener) context.Context { return ctx }}
-	finished := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { _ = srv.Close(); close(finished) })
-	err := srv.ServeTLS(listener, "", "")
-	if !stop() {
-		<-finished
-	}
+	// A failed Accept ends ServeTLS while earlier connections are still active.
+	shutdown := sync.OnceFunc(func() { _ = srv.Close() })
+	stop := context.AfterFunc(ctx, shutdown)
+	// ServeTLS takes ownership only after TLS setup succeeds.
+	owned := httpsListener{listener, sync.OnceValue(listener.Close)}
+	err := srv.ServeTLS(owned, "", "")
+	stop()
+	shutdown()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		err = ctx.Err()
+	}
+	if closeErr := owned.Close(); closeErr != nil {
+		return errors.Join(err, closeErr)
 	}
 	return err
 }

@@ -246,3 +246,43 @@ func TestHTTPValidation(t *testing.T) {
 		}
 	}
 }
+
+type startupListener struct {
+	conn   net.Conn
+	closed int
+}
+
+func (l *startupListener) Accept() (net.Conn, error) {
+	if l.conn == nil {
+		return nil, net.ErrClosed
+	}
+	conn := l.conn
+	l.conn = nil
+	return conn, nil
+}
+
+func (*startupListener) Addr() net.Addr { return new(net.TCPAddr) }
+
+func (l *startupListener) Close() error { l.closed++; return nil }
+
+func TestHTTPSClosesOnTLSSetupFailure(t *testing.T) {
+	l := new(startupListener)
+	err := ServeHTTPS(t.Context(), l, &tls.Config{}, http.NotFoundHandler(), HTTPSOptions{})
+	if err == nil || l.closed != 1 {
+		t.Fatalf("missing certificate: error %v, closes %d", err, l.closed)
+	}
+}
+
+func TestHTTPSClosesAcceptedConnectionsOnFailure(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	l := &startupListener{conn: conn}
+	cfg := &tls.Config{Certificates: []tls.Certificate{{}}}
+	err := ServeHTTPS(t.Context(), l, cfg, http.NotFoundHandler(), HTTPSOptions{})
+	if !errors.Is(err, net.ErrClosed) || l.closed != 1 {
+		t.Fatalf("accept failure: error %v, closes %d", err, l.closed)
+	}
+	if err = peer.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("accepted connection still open: %v", err)
+	}
+}
