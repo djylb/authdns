@@ -18,7 +18,10 @@ import (
 	"time"
 
 	"github.com/djylb/authdns"
+	"github.com/djylb/authdns/internal/transaction"
 	"github.com/djylb/authdns/transfer"
+	"github.com/djylb/authdns/tsig"
+	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
 )
@@ -223,6 +226,35 @@ func TestEncryptedTransports(t *testing.T) {
 		t.Fatal(e, res.Proto)
 	}
 	check(data)
+}
+
+func TestHTTPSQueryTSIG(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1700000000, 0))
+	server := authdns.New(authdns.Config{Clock: clock})
+	key := tsig.Key{Name: "key.", Secret: base64.StdEncoding.EncodeToString(make([]byte, 32))}
+	transfers, err := transfer.New(transfer.Config{Policy: transfer.Policy{Keys: []tsig.Key{key}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := new(dns.Msg).SetQuestion(".", dns.TypeNS).SetEdns0(1232, false)
+	q.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_PADDING{}}
+	q.SetTsig(key.Name, dns.HmacSHA256, 300, clock.Now().Unix())
+	wire, mac, err := dns.TsigGenerate(q, key.Secret, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/dns-query", bytes.NewReader(wire))
+	request.Header.Set("Content-Type", mediaType)
+	w := httptest.NewRecorder()
+	HTTPSWithOptions(server, authdns.NetworkOptions{Transfers: transfers}).ServeHTTP(w, request)
+	reply := w.Body.Bytes()
+	var m dns.Msg
+	if w.Code != http.StatusOK || m.Unpack(reply) != nil || m.Rcode != dns.RcodeRefused || len(reply)%transaction.PaddingBlock != 0 {
+		t.Fatal(w.Code, &m)
+	}
+	if err = transaction.IgnoreSystemClock(dns.TsigVerify(reply, key.Secret, mac, false)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestHTTPValidation(t *testing.T) {

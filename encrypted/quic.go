@@ -25,6 +25,8 @@ type QUICOptions struct {
 	Streams     int64
 	Timeout     time.Duration
 	Transfers   *transfer.Handler
+	// Updates supplies local keys for ordinary queries only.
+	Updates *authdns.UpdateHandler
 }
 
 // ServeQUIC accepts DNS over QUIC without early data. It closes the socket on
@@ -159,13 +161,16 @@ func (o QUICOptions) exchange(parent context.Context, s *authdns.Server, stream 
 		return writeErr
 	}
 	client := authdns.Client{Address: peer, Transport: authdns.DoQ}
+	options := authdns.NetworkOptions{Transfers: o.Transfers, ServiceTimeout: o.Timeout}
 	if o.Transfers != nil {
-		options := authdns.NetworkOptions{Transfers: o.Transfers, ServiceTimeout: o.Timeout}
 		if handled, serviceErr := s.ServeStreamService(ctx, packet, client, options, send); handled || serviceErr != nil {
 			return serviceErr
 		}
 	}
-	reply, err := s.AppendReply(ctx, nil, packet, client)
+	if o.Updates != nil {
+		options.Updates = o.Updates
+	}
+	reply, err := s.AppendReplyWithOptions(ctx, nil, packet, client, options)
 	if err != nil {
 		return err
 	}

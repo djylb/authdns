@@ -113,6 +113,20 @@ func TestServiceSectionsAndCookies(t *testing.T) {
 					}
 					return &r
 				}
+				zone, err := Compile(ZoneConfig{Origin: origin, Records: records})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = server.Publish(zone); err != nil {
+					t.Fatal(err)
+				}
+				for _, kind := range []uint16{dns.TypeSOA, dns.TypeA} {
+					r := send(withCookie(question(origin, kind, false), clientCookie), 0)
+					replyCookie(t, r)
+					if !r.Authoritative || len(r.Answer) != 1 || r.Answer[0].Header().Rrtype != kind {
+						t.Fatal(r)
+					}
+				}
 				ordinary := records[1:4]
 				for _, test := range []struct {
 					name      string
@@ -182,8 +196,21 @@ func TestServiceSectionsAndCookies(t *testing.T) {
 					}
 				}
 				send(withCookie(new(dns.Msg).SetUpdate(origin), "0102"), dns.RcodeFormatError)
+				// A transfer key takes precedence over a local update key
+				// of the same name. Removing it exposes the update policy.
+				if err = update.SetPolicy(UpdatePolicy{Keys: memoryKeys(2)}); err != nil {
+					t.Fatal(err)
+				}
+				send(question(origin, dns.TypeSOA, false), 0)
+				if err = handler.SetPolicy(transfer.Policy{}); err != nil {
+					t.Fatal(err)
+				}
+				if err = update.SetPolicy(UpdatePolicy{Keys: keys}); err != nil {
+					t.Fatal(err)
+				}
+				send(question(origin, dns.TypeSOA, false), 0)
 				if len(updates)+len(notices) != 0 {
-					t.Fatal("invalid request reached a callback")
+					t.Fatal("unexpected service callback")
 				}
 			})
 		})

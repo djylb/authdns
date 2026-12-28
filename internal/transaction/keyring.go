@@ -25,6 +25,19 @@ func (c Credential) MACSize() int { return Size(c.Algorithm) }
 // Keyring is an immutable index of credentials by canonical key name.
 type Keyring map[string]Credential
 
+// Source permits transaction checks without exposing the policy's map or secrets.
+type Source struct {
+	lookup func(string) (Credential, bool)
+}
+
+// Source pins this keyring for a request.
+func (k Keyring) Source() Source {
+	return Source{lookup: func(name string) (Credential, bool) {
+		c, ok := k[name]
+		return c, ok
+	}}
+}
+
 // NewKeyring validates and indexes keys.
 func NewKeyring(keys []tsig.Key) (Keyring, error) {
 	ring := make(Keyring, len(keys))

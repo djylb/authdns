@@ -36,7 +36,11 @@ func (s *Server) Explain(ctx context.Context, request *dns.Msg, client Client) E
 }
 
 func (s *Server) answer(ctx context.Context, view *catalog, request *dns.Msg, client Client, now time.Time) (*dns.Msg, string) {
-	return s.answerWire(ctx, view, request, client, now, true)
+	response, match := s.answerWire(ctx, view, request, client, now, true)
+	if request != nil {
+		padReply(request, response, client.Transport)
+	}
+	return response, match
 }
 
 // answerWire evaluates request against view. Without a view it only validates
@@ -63,9 +67,6 @@ func (s *Server) answerWire(ctx context.Context, view *catalog, request *dns.Msg
 	state := evaluation{server: s, view: view}
 	defer func() {
 		ext.attach(response, state.scope)
-		if client.Transport == DoQ && response.IsEdns0() == nil {
-			response.SetEdns0(1232, false)
-		}
 		if oversized(response) {
 			dropOptional(response)
 			if response.Len() > dns.MaxMsgSize {
@@ -76,14 +77,6 @@ func (s *Server) answerWire(ctx context.Context, view *catalog, request *dns.Msg
 				if opt := response.IsEdns0(); opt != nil {
 					opt.Option = append(opt.Option, &dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeOther, ExtraText: "response exceeds DNS message size"})
 				}
-			}
-		}
-		if (client.Transport == DoQ || ext.padding && client.Transport.IsEncrypted()) && response.IsEdns0() != nil {
-			opt := response.IsEdns0()
-			n := response.Len() + 4
-			size := (468 - n%468) % 468
-			if n+size <= dns.MaxMsgSize {
-				opt.Option = append(opt.Option, &dns.EDNS0_PADDING{Padding: make([]byte, size)})
 			}
 		}
 	}()

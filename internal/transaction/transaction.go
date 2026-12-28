@@ -186,8 +186,9 @@ func (m Request) Reply(code int) *dns.Msg {
 
 // Check authenticates the original bytes of a signed request. It returns the
 // key that signed it, or a complete protocol error message. The caller handles
-// requests without a TSIG record.
-func (m Request) Check(raw []byte, keys Keyring, now time.Time) (string, Credential, *dns.Msg) {
+// requests without a TSIG record. The first source containing the name
+// determines both the algorithm and the secret.
+func (m Request) Check(raw []byte, now time.Time, sources ...Source) (string, Credential, *dns.Msg) {
 	sig := m.IsTsig()
 	if sig == nil {
 		return "", Credential{}, m.Reply(dns.RcodeNotAuth)
@@ -202,7 +203,16 @@ func (m Request) Check(raw []byte, keys Keyring, now time.Time) (string, Credent
 		}
 	}
 	name, err := dnsname.Canonical(sig.Hdr.Name)
-	key, known := keys[name]
+	var key Credential
+	var known bool
+	for _, source := range sources {
+		if source.lookup != nil {
+			key, known = source.lookup(name)
+			if known {
+				break
+			}
+		}
+	}
 	var code uint16
 	size := key.MACSize()
 	switch {
@@ -304,15 +314,49 @@ func signed(sig *dns.TSIG) bool {
 	return sig.Error != dns.RcodeBadKey && sig.Error != dns.RcodeBadSig
 }
 
+// WireLen counts the uncompressed TSIG appended by the signer, including
+// the MAC. Compression in the rest of the message is unchanged.
+func WireLen(m *dns.Msg) int {
+	sig := m.IsTsig()
+	if sig == nil || !signed(sig) {
+		return m.Len()
+	}
+	body := *m
+	body.Extra = body.Extra[:len(body.Extra)-1]
+	return body.Len() + dns.Len(sig) + Size(sig.Algorithm)
+}
+
+// PaddingBlock is the response block size for encrypted DNS.
+const PaddingBlock = 468
+
+// AddPadding reserves space for the signature and any records still being
+// assembled by a transfer. The OPT record precedes the final TSIG.
+func AddPadding(message *dns.Msg, body, limit int) {
+	opt := message.IsEdns0()
+	if opt == nil {
+		if WireLen(message)+body+11+4 > limit {
+			return
+		}
+		opt = &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+		opt.SetUDPSize(1232)
+		if sig := message.IsTsig(); sig != nil {
+			message.Extra = append(message.Extra[:len(message.Extra)-1], opt, sig)
+		} else {
+			message.Extra = append(message.Extra, opt)
+		}
+	}
+	n := WireLen(message) + body + 4
+	padding := (PaddingBlock - n%PaddingBlock) % PaddingBlock
+	if n+padding <= limit {
+		opt.Option = append(opt.Option, &dns.EDNS0_PADDING{Padding: make([]byte, padding)})
+	}
+}
+
 // Fit trims a message to its budget, reserving the final MAC.
 func Fit(m *dns.Msg, limit int) error {
 	sig := m.IsTsig()
-	extra := 0
-	if sig != nil && signed(sig) {
-		extra = Size(sig.Algorithm)
-	}
-	size := m.Len()
-	if size+extra <= limit {
+	size := WireLen(m)
+	if size <= limit {
 		return nil
 	}
 	m.Truncated = true
@@ -328,9 +372,9 @@ func Fit(m *dns.Msg, limit int) error {
 		// If the answer already needed truncation before signing, keep
 		// its cookie when possible. If TSIG causes truncation, RFC 8945
 		// section 5.3 requires only the question and TSIG.
-		if opt := m.IsEdns0(); opt != nil && size-dns.Len(sig) > limit &&
+		if opt := m.IsEdns0(); opt != nil && size-dns.Len(sig)-Size(sig.Algorithm) > limit &&
 			slices.ContainsFunc(opt.Option, func(o dns.EDNS0) bool { return o.Option() == dns.EDNS0COOKIE }) &&
-			m.Len()+extra <= limit {
+			WireLen(m) <= limit {
 			return nil
 		}
 		m.Extra = []dns.RR{sig}
@@ -338,7 +382,7 @@ func Fit(m *dns.Msg, limit int) error {
 			m.Rcode = dns.RcodeSuccess
 		}
 	}
-	if m.Len()+extra > limit {
+	if WireLen(m) > limit {
 		return dns.ErrBuf
 	}
 	return nil

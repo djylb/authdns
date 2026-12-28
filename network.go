@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/djylb/authdns/internal/deadline"
-	"github.com/djylb/authdns/internal/rrcheck"
 	"github.com/djylb/authdns/internal/transaction"
 	"github.com/djylb/authdns/transfer"
 	"github.com/miekg/dns"
@@ -25,6 +24,9 @@ import (
 // values are an error. Limits bounds connections and services.
 // Transfers, incoming NOTIFY and updates need an explicit handler. Replace the
 // policies of installed handlers with their SetPolicy methods while serving.
+// Ordinary queries use the TSIG keys of Transfers, then those of a local
+// *UpdateHandler for names absent from Transfers. Relays need no secrets.
+// A signature never grants access to more records.
 type NetworkOptions struct {
 	secure    Transport
 	Transfers *transfer.Handler
@@ -146,7 +148,7 @@ func (s *Server) Serve(ctx context.Context, udp net.PacketConn, tcp net.Listener
 		})
 		tcpServer.DecorateReader = func(r dns.Reader) dns.Reader { return wireReader{r} }
 		tcpServer.MsgAcceptFunc = func(h dns.Header) dns.MsgAcceptAction {
-			if h.Bits&0xf800 == 0 && h.Qdcount == 0 && h.Ancount == 0 && h.Nscount == 0 && h.Arcount == 1 {
+			if h.Bits&0xf800 == 0 && h.Qdcount == 0 && h.Ancount == 0 && h.Nscount == 0 && (h.Arcount == 1 || h.Arcount == 2) {
 				return dns.MsgAccept
 			}
 			// The 16-bit frame bounds the message. The service validates
@@ -242,7 +244,7 @@ func (s *Server) servePackets(ctx context.Context, conn net.PacketConn, options 
 			}})
 			continue
 		}
-		buffer, err = s.AppendReply(ctx, buffer[:0], packet[:n], client)
+		buffer, err = s.AppendReplyWithOptions(ctx, buffer[:0], packet[:n], client, options)
 		if err != nil {
 			continue
 		}
@@ -401,47 +403,28 @@ func (s *Server) runStreamService(ctx context.Context, request service) error {
 // serveStream handles one framed message. Requests with a transaction
 // signature are processed from their original bytes.
 func (s *Server) serveStream(ctx context.Context, writer dns.ResponseWriter, request *dns.Msg, options NetworkOptions) {
-	if addr, ok := writer.RemoteAddr().(*wireAddr); ok {
-		if serve, timeout := options.service(addr.packet, options.secure); serve != nil {
-			client := Client{Address: peerAddress(addr.Addr), Transport: options.secure}
-			err := s.runStreamService(ctx, service{serve: serve, timeout: timeout, packet: addr.packet, client: client, send: func(message []byte) error {
-				_, writeErr := writer.Write(message)
-				return writeErr
-			}})
-			if err != nil {
-				// A partial transfer must not look complete.
-				err = joinClose(err, writer.Close())
-				if options.OnError != nil {
-					options.OnError(err)
-				}
-			}
-			return
+	addr := writer.RemoteAddr().(*wireAddr)
+	client := Client{Address: peerAddress(addr.Addr), Transport: options.secure}
+	send := func(message []byte) error {
+		_, err := writer.Write(message)
+		return err
+	}
+	var err error
+	if serve, timeout := options.service(addr.packet, options.secure); serve != nil {
+		err = s.runStreamService(ctx, service{serve: serve, timeout: timeout, packet: addr.packet, client: client, send: send})
+		if err != nil {
+			// A partial transfer must not look complete.
+			err = joinClose(err, writer.Close())
+		}
+	} else {
+		var reply []byte
+		reply, err = s.appendReply(ctx, nil, addr.packet, client, options, request)
+		if err == nil {
+			err = send(reply)
 		}
 	}
-	s.serveMessage(ctx, writer, request, options)
-}
-
-func (s *Server) serveMessage(ctx context.Context, writer dns.ResponseWriter, request *dns.Msg, options NetworkOptions) {
-	onError := options.OnError
-	s.stats.queries.Add(1)
-	client := Client{Address: peerAddress(writer.RemoteAddr()), Transport: options.secure}
-	now := s.clock.Now()
-	a, ok := writer.RemoteAddr().(*wireAddr)
-	response, match := s.answerWire(ctx, s.view.Load(), request, client, now, !ok || rrcheck.ValidSubnetWire(a.packet))
-	if err := writer.WriteMsg(response); err != nil {
-		if onError != nil {
-			onError(err)
-		}
-		return
-	}
-	s.observe(response, match)
-	if s.wire != nil {
-		if raw, err := response.Pack(); err == nil {
-			s.reportWire(client, raw)
-		}
-	}
-	if s.metrics != nil || s.observer != nil {
-		s.report(now, client, response.Len(), response)
+	if err != nil && options.OnError != nil {
+		options.OnError(err)
 	}
 }
 

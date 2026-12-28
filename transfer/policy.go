@@ -63,6 +63,12 @@ func newPolicy(input Policy) (*policy, error) {
 	return p, nil
 }
 
+// QueryKeys pins the current TSIG keys for an ordinary query. Transfer
+// permissions apply only to transfers and notifications.
+func (h *Handler) QueryKeys() transaction.Source {
+	return h.policy.Load().keys.Source()
+}
+
 // authorized matches a verified canonical key name, or none for an unsigned
 // request, against the peers.
 func (p *policy) authorized(source netip.Addr, key, origin string) bool {

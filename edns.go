@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 
+	"github.com/djylb/authdns/internal/transaction"
 	"github.com/miekg/dns"
 )
 
@@ -13,10 +14,23 @@ type extensions struct {
 	ecs       *dns.EDNS0_SUBNET
 	prefix    netip.Prefix
 	errorCode uint16
-	padding   bool
 }
 
-func udpLimit(opt *dns.OPT) int { return min(1232, max(dns.MinMsgSize, int(opt.UDPSize()))) }
+func padReply(request, response *dns.Msg, transport Transport) {
+	if !transport.IsEncrypted() {
+		return
+	}
+	if transport == DoQ {
+		transaction.AddPadding(response, 0, dns.MaxMsgSize)
+	} else if opt := request.IsEdns0(); opt != nil && response.IsEdns0() != nil {
+		for _, option := range opt.Option {
+			if _, ok := option.(*dns.EDNS0_PADDING); ok {
+				transaction.AddPadding(response, 0, dns.MaxMsgSize)
+				return
+			}
+		}
+	}
+}
 
 func parseExtensions(message *dns.Msg) (extensions, int) {
 	var out extensions
@@ -30,17 +44,13 @@ func parseExtensions(message *dns.Msg) (extensions, int) {
 			return out, dns.RcodeBadVers
 		}
 		for _, option := range opt.Option {
-			switch value := option.(type) {
-			case *dns.EDNS0_COOKIE:
+			if value, ok := option.(*dns.EDNS0_COOKIE); ok {
 				if value == nil {
 					return out, dns.RcodeFormatError
 				}
 				if out.cookie == nil {
 					out.cookie = value
 				}
-				continue
-			case *dns.EDNS0_PADDING:
-				out.padding = true
 				continue
 			}
 			subnet, isSubnet := option.(*dns.EDNS0_SUBNET)

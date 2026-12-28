@@ -1,4 +1,4 @@
-// Package tsig describes the shared secrets that authenticate updates,
+// Package tsig describes the shared secrets that authenticate queries, updates,
 // transfers and notifications (RFC 8945).
 package tsig
 

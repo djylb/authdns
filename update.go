@@ -296,7 +296,7 @@ func (h *UpdateHandler) ServeUpdate(ctx context.Context, packet []byte, client C
 		return reply.Pack()
 	}
 	now := h.clock.Now()
-	key, credential, reply := request.Check(packet, policy.keys, now)
+	key, credential, reply := request.Check(packet, now, policy.keys.Source())
 	if reply == nil {
 		reply = request.Reply(h.process(ctx, policy, request, client, key))
 		reply.SetTsig(sig.Hdr.Name, credential.Algorithm, sig.Fudge, now.Unix())

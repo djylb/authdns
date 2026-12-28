@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/djylb/authdns/internal/dnsname"
+	"github.com/djylb/authdns/internal/transaction"
 	"github.com/djylb/timeshim"
 	"github.com/miekg/dns"
 )
@@ -207,7 +208,7 @@ func (h *Handler) notify(ctx context.Context, x *exchange, origin string) error 
 	response := x.reply(dns.RcodeSuccess)
 	response.Authoritative = true
 	if x.pad {
-		x.addPadding(response, 0)
+		transaction.AddPadding(response, 0, x.limit)
 	}
 	if err := x.write(response); err != nil {
 		h.stats.failed.Add(1)

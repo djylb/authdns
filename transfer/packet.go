@@ -11,7 +11,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-const paddingBlock = 468
+const paddingBlock = transaction.PaddingBlock
 
 // exchange is the state of one request. The credential it pins outlives any
 // policy change until the last response message is signed.
@@ -54,7 +54,7 @@ func (h *Handler) serve(ctx context.Context, raw []byte, peer netip.Addr, x exch
 	if sig := request.IsTsig(); sig != nil {
 		var failure *dns.Msg
 		x.mac = sig.MAC
-		key, x.credential, failure = x.request.Check(raw, policy.keys, h.config.Clock.Now())
+		key, x.credential, failure = x.request.Check(raw, h.config.Clock.Now(), policy.keys.Source())
 		if failure != nil {
 			return x.reject(failure)
 		}
@@ -87,7 +87,7 @@ func (x *exchange) refuse(rcode int) error { return x.reject(x.reply(rcode)) }
 func (x *exchange) reject(response *dns.Msg) error {
 	x.handler.stats.refused.Add(1)
 	if x.pad {
-		x.addPadding(response, 0)
+		transaction.AddPadding(response, 0, x.limit)
 	}
 	if err := x.write(response); err != nil {
 		x.handler.stats.failed.Add(1)
@@ -174,7 +174,7 @@ func (x *exchange) frames(ctx context.Context, plan transferPlan, deadline time.
 			return false, fmt.Errorf("%w: signature validity ended during the transfer", ErrSnapshot)
 		}
 		if x.pad {
-			x.addPadding(response, body)
+			transaction.AddPadding(response, body, x.limit)
 		}
 		length := response.Len() + macSize + body
 		if x.stream && length > x.limit {
@@ -230,26 +230,4 @@ func (x *exchange) frames(ctx context.Context, plan transferPlan, deadline time.
 	}
 	ok, err := flush()
 	return total, ok, err
-}
-
-func (x *exchange) addPadding(message *dns.Msg, body int) {
-	macSize := x.credential.MACSize()
-	opt := message.IsEdns0()
-	if opt == nil {
-		if message.Len()+body+macSize+11+4 > x.limit {
-			return
-		}
-		opt = &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
-		opt.SetUDPSize(1232)
-		if sig := message.IsTsig(); sig != nil {
-			message.Extra = append(message.Extra[:len(message.Extra)-1], opt, sig)
-		} else {
-			message.Extra = append(message.Extra, opt)
-		}
-	}
-	n := message.Len() + body + macSize + 4
-	padding := (paddingBlock - n%paddingBlock) % paddingBlock
-	if n+padding <= x.limit {
-		opt.Option = append(opt.Option, &dns.EDNS0_PADDING{Padding: make([]byte, padding)})
-	}
 }

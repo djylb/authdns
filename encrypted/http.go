@@ -23,6 +23,12 @@ const mediaType = "application/dns-message"
 // hosting server controls TLS, connection limits, timeouts and routing.
 // Only the socket peer is used for source-based decisions.
 func HTTPS(server *authdns.Server) http.Handler {
+	return HTTPSWithOptions(server, authdns.NetworkOptions{})
+}
+
+// HTTPSWithOptions uses the same TSIG keys as the specified listener.
+// It serves ordinary queries only.
+func HTTPSWithOptions(server *authdns.Server, options authdns.NetworkOptions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		addr, err := netip.ParseAddrPort(r.RemoteAddr)
@@ -68,7 +74,7 @@ func HTTPS(server *authdns.Server) http.Handler {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		reply, err := server.AppendReply(r.Context(), nil, packet, authdns.Client{Address: addr.Addr().Unmap(), Transport: authdns.DoH})
+		reply, err := server.AppendReplyWithOptions(r.Context(), nil, packet, authdns.Client{Address: addr.Addr().Unmap(), Transport: authdns.DoH}, options)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return

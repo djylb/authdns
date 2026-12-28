@@ -166,6 +166,8 @@ These are modules of their own, so you only take the dependencies you use:
 - Resolvers keep an answer for its TTL. Lower the TTL before you move a service.
 - `Answer` is for trusted calls inside your program. For packets from the
   network use the listeners or `AppendReply`, which apply the limits.
+- Listeners verify TSIG on ordinary queries and sign replies with the same key.
+  They use transfer keys first, then local update keys for other names.
 - By default a source prefix (IPv4 /24, IPv6 /56) gets 200 UDP queries per
   second. Change it with `Config.Limits`, or `SetLimits` while serving.
 - A signed zone stops answering when its signatures run out. Keep `RunSigner`
