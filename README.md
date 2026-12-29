@@ -126,8 +126,10 @@ fmt.Println(reply.Authoritative, reply.Answer[0].Header().Name, reply.Answer[0].
 ```
 
 To serve the network, call
-`server.ListenAndServe(ctx, "192.0.2.53:53", authdns.NetworkOptions{})`. Publish
-a changed zone at any time. Messages and records are the types of
+`server.ListenAndServe(ctx, "192.0.2.53:53", authdns.NetworkOptions{})`. Cancel
+the context to stop serving and wait for the call to return. If you pass your
+own sockets to `Serve`, it closes them before returning. Publish a changed zone
+at any time. Messages and records are the types of
 `github.com/miekg/dns`.
 
 `New` keeps zones in memory, for a program that has the records elsewhere. `Open`

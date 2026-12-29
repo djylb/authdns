@@ -13,6 +13,7 @@ import (
 // Error identifies a configuration or authoritative-data failure.
 type Error string
 
+// Error returns the failure text unchanged.
 func (e Error) Error() string { return string(e) }
 
 // Is groups configuration failures under authdns.ErrConfig.
