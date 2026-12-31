@@ -49,8 +49,11 @@ func (s *Server) appendReply(ctx context.Context, dst, packet []byte, client Cli
 			return dst, ErrLimited
 		}
 	}
-	rated := view != nil && !client.Transport.IsStream() && s.rrl.enabled.Load()
-	if request == nil && view != nil && !s.fastOff && client.Transport != DoQ && !rated {
+	var rated *catalog // the view when response limiting applies
+	if !client.Transport.IsStream() && s.rrl.enabled.Load() {
+		rated = view
+	}
+	if request == nil && view != nil && !s.fastOff && client.Transport != DoQ && rated == nil {
 		if out, ok := fastReply(view, dst, packet); ok {
 			dst = out
 			s.stats.fast.Add(1)
@@ -76,6 +79,10 @@ func (s *Server) appendReply(ctx context.Context, dst, packet []byte, client Cli
 	var key transaction.Credential
 	match := "tsig"
 	sig := request.IsTsig()
+	var mac string
+	if sig != nil {
+		mac = sig.MAC
+	}
 	if sig != nil && request.Opcode == dns.OpcodeQuery && len(request.Answer) == 0 && len(request.Ns) == 0 {
 		key, response = options.checkQuery(request, packet, now)
 		if response == nil {
@@ -85,11 +92,11 @@ func (s *Server) appendReply(ctx context.Context, dst, packet []byte, client Cli
 	}
 	if response == nil {
 		response, match = s.answerWire(ctx, view, request, client, now, valid)
-		if key.Secret != "" {
+		if sig != nil && key.Secret != "" {
 			response.SetTsig(sig.Hdr.Name, key.Algorithm, sig.Fudge, now.Unix())
 		}
 	}
-	if rated && !s.rrl.allow(now, view, client.Address, response, match) {
+	if rated != nil && !s.rrl.allow(now, rated, client.Address, response, match) {
 		return dst, ErrLimited
 	}
 	limit := dns.MaxMsgSize
@@ -103,7 +110,7 @@ func (s *Server) appendReply(ctx context.Context, dst, packet []byte, client Cli
 		if transaction.WireLen(response) > limit {
 			dropOptional(response)
 		}
-		packed, _, err = transaction.Encode(response, key.Secret, sig.MAC, false, limit)
+		packed, _, err = transaction.Encode(response, key.Secret, mac, false, limit)
 	} else {
 		packed, err = packReply(response, dst[start:cap(dst)], limit)
 	}
